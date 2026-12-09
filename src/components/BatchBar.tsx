@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api, type Tag } from "../lib/api";
+import { api, type Album, type Tag } from "../lib/api";
 import { Button, ConfirmDialog, Dialog, Input } from "./ui";
 
 /** 目标是否在某个库文件夹内（含其子目录）；Windows 路径大小写/斜杠不敏感。 */
@@ -21,6 +21,8 @@ export default function BatchBar({
   onClear,
   onError,
   personContext,
+  albums,
+  albumContext,
 }: {
   count: number;
   ids: number[];
@@ -29,6 +31,8 @@ export default function BatchBar({
   onClear: () => void;
   onError: (msg: string) => void;
   personContext?: { personId: number; personName: string } | null;
+  albums?: Album[];
+  albumContext?: { albumId: number; albumName: string } | null;
 }) {
   const [tagOpen, setTagOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -41,6 +45,9 @@ export default function BatchBar({
   const [addDestToLibrary, setAddDestToLibrary] = useState(true);
   const [xmpOpen, setXmpOpen] = useState(false);
   const [removePersonOpen, setRemovePersonOpen] = useState(false);
+  const [albumOpen, setAlbumOpen] = useState(false);
+  const [newAlbumName, setNewAlbumName] = useState("");
+  const [removeAlbumOpen, setRemoveAlbumOpen] = useState(false);
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -61,6 +68,14 @@ export default function BatchBar({
         <Button size="sm" onClick={() => setTagOpen(true)} disabled={busy}>
           打标签
         </Button>
+        <Button size="sm" variant="outline" onClick={() => setAlbumOpen(true)} disabled={busy}>
+          加入相簿
+        </Button>
+        {albumContext && (
+          <Button size="sm" variant="outline" onClick={() => setRemoveAlbumOpen(true)} disabled={busy}>
+            从相簿移除
+          </Button>
+        )}
         <Button
           size="sm"
           variant="outline"
@@ -141,6 +156,57 @@ export default function BatchBar({
           </Button>
         </div>
       </Dialog>
+
+      <Dialog open={albumOpen} onClose={() => setAlbumOpen(false)} title="加入相簿">
+        <p className="mb-3 text-[13px] text-[#86868B]">将选中的 {count} 项加入相簿（不移动真实文件，一张照片可进多个相簿）：</p>
+        <div className="mb-4 space-y-1">
+          {(albums ?? []).length === 0 && <span className="text-[13px] text-[#86868B]">暂无相簿，在下方新建。</span>}
+          {(albums ?? []).map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              disabled={busy}
+              onClick={() => run(async () => {
+                await api.addToAlbum(a.id, ids);
+                setAlbumOpen(false);
+              })}
+              className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-[13px] transition hover:bg-black/[0.05]"
+            >
+              <span className="truncate">{a.name}</span>
+              <span className="text-xs tabular-nums text-[#86868B]">{a.asset_count} 项</span>
+            </button>
+          ))}
+        </div>
+        <div className="flex gap-2 border-t border-black/[0.06] pt-3">
+          <Input className="flex-1" value={newAlbumName} onChange={(e) => setNewAlbumName(e.target.value)} placeholder="新建相簿名称" />
+          <Button
+            disabled={!newAlbumName.trim() || busy}
+            onClick={() => run(async () => {
+              const album = await api.createAlbum(newAlbumName.trim());
+              await api.addToAlbum(album.id, ids);
+              setNewAlbumName("");
+              setAlbumOpen(false);
+            })}
+          >
+            新建并加入
+          </Button>
+        </div>
+      </Dialog>
+
+      <ConfirmDialog
+        open={removeAlbumOpen}
+        title="从相簿移除"
+        message={<>确定将选中的 <b>{count}</b> 项从相簿「{albumContext?.albumName}」中移除吗？只解除相簿关联，不会删除照片文件，照片仍在图库中。</>}
+        confirmLabel="移除"
+        destructive
+        busy={busy}
+        onCancel={() => setRemoveAlbumOpen(false)}
+        onConfirm={() => run(async () => {
+          if (!albumContext) return;
+          await api.removeFromAlbum(albumContext.albumId, ids);
+          setRemoveAlbumOpen(false);
+        })}
+      />
 
       <Dialog open={renameOpen} onClose={() => setRenameOpen(false)} title="批量重命名">
         <p className="mb-2 text-[13px] text-[#86868B]">

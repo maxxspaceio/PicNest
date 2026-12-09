@@ -80,6 +80,15 @@ export interface AiTagCount {
   count: number;
 }
 
+export interface Album {
+  id: number;
+  name: string;
+  created_at: string;
+  asset_count: number;
+  cover_asset_id: number | null;
+  cover_thumb_small: string | null;
+}
+
 export interface SmartFolder {
   id: number;
   name: string;
@@ -134,6 +143,7 @@ export interface AssetFilter {
   smart_folder_id?: number | null;
   deleted_only?: boolean | null;
   ai_tag?: string | null;
+  album_id?: number | null;
   sort?: string | null;
   offset?: number;
   limit?: number;
@@ -306,6 +316,14 @@ export const api = {
   runOcrIndex: (ids?: number[] | null) =>
     invoke<OcrIndexResult>("run_ocr_index", { ids: ids ?? null }),
   clearOcrIndex: () => invoke<number>("clear_ocr_index"),
+  listAlbums: () => invoke<Album[]>("list_albums"),
+  createAlbum: (name: string) => invoke<Album>("create_album", { name }),
+  renameAlbum: (id: number, name: string) => invoke<boolean>("rename_album", { id, name }),
+  deleteAlbum: (id: number) => invoke<boolean>("delete_album", { id }),
+  addToAlbum: (album_id: number, asset_ids: number[]) =>
+    invoke<number>("add_to_album", { album_id, asset_ids }),
+  removeFromAlbum: (album_id: number, asset_ids: number[]) =>
+    invoke<number>("remove_from_album", { album_id, asset_ids }),
 };
 
 // ---------- Helpers ----------

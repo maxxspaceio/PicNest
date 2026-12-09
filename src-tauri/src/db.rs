@@ -73,6 +73,16 @@ pub struct DuplicateGroup {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Album {
+    pub id: i64,
+    pub name: String,
+    pub created_at: String,
+    pub asset_count: i64,
+    pub cover_asset_id: Option<i64>,
+    pub cover_thumb_small: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SmartFolder {
     pub id: i64,
     pub name: String,
@@ -203,6 +213,19 @@ CREATE TABLE IF NOT EXISTS smart_folders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     rules TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS albums (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS album_assets (
+    album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+    asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    added_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (album_id, asset_id)
 );
 
 CREATE TABLE IF NOT EXISTS folders (

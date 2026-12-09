@@ -92,3 +92,9 @@ interface ScanProgress { phase:string; done:number; total:number; added:number; 
 - `run_ocr_index(ids?: number[]|null) -> { indexed, with_text, skipped, errors, message }`（增量：只处理 ocr_text IS NULL；进度走 get_scan_progress，phase="OCR 索引"）
 - `clear_ocr_index() -> number`
 - 顶部搜索 query 同时匹配 ocr_text
+
+## 相簿（2026-12-10 追加）
+- `list_albums() -> Album[]`（含 asset_count 与封面 cover_asset_id/cover_thumb_small）
+- `create_album(name) / rename_album(id,name) / delete_album(id)`（删相簿不删照片）
+- `add_to_album(album_id, asset_ids) -> number / remove_from_album(album_id, asset_ids) -> number`
+- AssetFilter 增加 `album_id`

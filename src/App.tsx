@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   api,
+  convertFileSrc,
   formatSize,
   type AiTagCount,
+  type Album,
   type Asset,
   type AssetFilter,
   type LibraryStats,
@@ -11,8 +13,8 @@ import {
   type SmartFolder,
   type Tag,
 } from "./lib/api";
-import { Button, ConfirmDialog, ErrorBar, Input, Select, Spinner } from "./components/ui";
-import { IconCopy, IconFolder, IconGrid, IconHeart, IconImage, IconImport, IconPlus, IconSearch, IconSettings, IconSliders, IconSparkles, IconTag, IconTrash, IconUser, IconVideo, IconX } from "./components/icons";
+import { Button, ConfirmDialog, Dialog, ErrorBar, Input, Select, Spinner } from "./components/ui";
+import { IconAlbum, IconCopy, IconFolder, IconGrid, IconHeart, IconImage, IconImport, IconPlus, IconSearch, IconSettings, IconSliders, IconSparkles, IconTag, IconTrash, IconUser, IconVideo, IconX } from "./components/icons";
 import VirtualGrid from "./components/VirtualGrid";
 import DetailPanel from "./components/DetailPanel";
 import BatchBar from "./components/BatchBar";
@@ -29,6 +31,7 @@ type View =
   | { type: "favorites" }
   | { type: "tag"; tagId: number; name: string }
   | { type: "ai_tag"; name: string }
+  | { type: "album"; albumId: number; name: string }
   | { type: "persons" }
   | { type: "person"; personId: number; personName?: string }
   | { type: "duplicates" }
@@ -45,6 +48,11 @@ export default function App() {
   const [tags, setTags] = useState<Tag[]>([]);
   const [aiTags, setAiTags] = useState<AiTagCount[]>([]);
   const [smartFolders, setSmartFolders] = useState<SmartFolder[]>([]);
+  const [albums, setAlbums] = useState<Album[]>([]);
+  const [newAlbumName, setNewAlbumName] = useState("");
+  const [deleteAlbumTarget, setDeleteAlbumTarget] = useState<Album | null>(null);
+  const [renameAlbumTarget, setRenameAlbumTarget] = useState<Album | null>(null);
+  const [renameAlbumName, setRenameAlbumName] = useState("");
   const [folders, setFolders] = useState<string[]>([]);
   const [items, setItems] = useState<Asset[]>([]);
   const [total, setTotal] = useState(0);
@@ -106,6 +114,9 @@ export default function App() {
         case "ai_tag":
           f.ai_tag = view.name;
           break;
+        case "album":
+          f.album_id = view.albumId;
+          break;
         case "person":
           f.person_id = view.personId;
           break;
@@ -146,13 +157,15 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [s, t, sf, fo, at] = await Promise.all([
+      const [s, t, sf, fo, at, al] = await Promise.all([
         api.getLibraryStats(),
         api.listTags(),
         api.listSmartFolders(),
         api.getFolders(),
         api.listAiTags().catch(() => [] as AiTagCount[]),
+        api.listAlbums().catch(() => [] as Album[]),
       ]);
+      setAlbums(al);
       setStats(s);
       setTags(t);
       setAiTags(at);
@@ -297,6 +310,7 @@ export default function App() {
       case "favorites": return "收藏";
       case "tag": return `标签：${view.name}`;
       case "ai_tag": return `AI 标签：${view.name}`;
+      case "album": return `相簿：${view.name}`;
       case "persons": return "人物";
       case "person": return view.personName ?? `人物 #${view.personId}`;
       case "duplicates": return "重复文件";
@@ -436,6 +450,65 @@ export default function App() {
             </nav>
           )}
 
+          <p className={sectionLabel}>相簿</p>
+          <div className="space-y-px">
+            {albums.map((a) => {
+              const active = view.type === "album" && view.albumId === a.id;
+              return (
+                <div key={a.id} className={`group flex h-[30px] items-center rounded-lg pr-1 transition duration-150 ${active ? "bg-black/[0.08]" : "hover:bg-black/[0.04]"}`}>
+                  <button type="button" onClick={() => setView({ type: "album", albumId: a.id, name: a.name })} className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 text-left text-[13px]">
+                    {a.cover_thumb_small ? (
+                      <img src={convertFileSrc(a.cover_thumb_small)} alt="" className="h-[22px] w-[22px] shrink-0 rounded-[5px] object-cover" />
+                    ) : (
+                      <span className={active ? "text-[#007AFF]" : "text-[#86868B]"}><IconAlbum /></span>
+                    )}
+                    <span className={`min-w-0 flex-1 truncate ${active ? "font-medium" : ""}`}>{a.name}</span>
+                    <span className="text-xs tabular-nums text-[#86868B]">{a.asset_count.toLocaleString()}</span>
+                  </button>
+                  <button type="button" title={`重命名相簿 ${a.name}`} className="shrink-0 rounded-full px-1 text-xs text-[#86868B] opacity-0 transition hover:text-[#007AFF] group-hover:opacity-100"
+                    onClick={() => { setRenameAlbumTarget(a); setRenameAlbumName(a.name); }}>改名</button>
+                  <button type="button" title={`删除相簿 ${a.name}`} aria-label={`删除相簿 ${a.name}`} className="shrink-0 rounded-full p-1 text-[#86868B] opacity-0 transition hover:text-[#FF3B30] group-hover:opacity-100"
+                    onClick={() => setDeleteAlbumTarget(a)}>
+                    <IconX size={12} />
+                  </button>
+                </div>
+              );
+            })}
+            {albums.length === 0 && <p className="px-2.5 py-1 text-xs text-[#86868B]">暂无相簿</p>}
+          </div>
+          <div className="mt-1.5 flex items-center gap-1 px-0.5">
+            <Input
+              value={newAlbumName}
+              onChange={(e) => setNewAlbumName(e.target.value)}
+              placeholder="新建相簿"
+              className="h-7 min-w-0 flex-1 bg-black/[0.05] text-xs"
+              onKeyDown={async (e) => {
+                if (e.key === "Enter" && newAlbumName.trim()) {
+                  try {
+                    const album = await api.createAlbum(newAlbumName.trim());
+                    setNewAlbumName("");
+                    await refreshAll();
+                    setView({ type: "album", albumId: album.id, name: album.name });
+                  } catch (err) { setError(`创建相簿失败：${String(err)}`); }
+                }
+              }}
+            />
+            <button
+              type="button" aria-label="新建相簿" disabled={!newAlbumName.trim()}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[#007AFF] transition hover:bg-black/[0.05] disabled:opacity-30"
+              onClick={async () => {
+                try {
+                  const album = await api.createAlbum(newAlbumName.trim());
+                  setNewAlbumName("");
+                  await refreshAll();
+                  setView({ type: "album", albumId: album.id, name: album.name });
+                } catch (err) { setError(`创建相簿失败：${String(err)}`); }
+              }}
+            >
+              <IconPlus size={15} />
+            </button>
+          </div>
+
           <p className={sectionLabel}>智能文件夹</p>
           <div className="space-y-px">
             {smartFolders.map((f) =>
@@ -480,7 +553,7 @@ export default function App() {
             <header className="z-10 border-b border-black/[0.08] bg-white/80 px-5 pb-3 pt-4 backdrop-blur-xl">
               <div className="flex items-center gap-3">
                 <div className="min-w-0 shrink-0">
-                  <h2 className="truncate text-[22px] font-semibold leading-7 tracking-tight">{viewTitle().replace(/^(标签|智能文件夹|AI 标签)：/, "")}</h2>
+                  <h2 className="truncate text-[22px] font-semibold leading-7 tracking-tight">{viewTitle().replace(/^(标签|智能文件夹|AI 标签|相簿)：/, "")}</h2>
                   <p className="text-xs tabular-nums text-[#86868B]">{loading ? "正在加载" : `${total.toLocaleString()} 项`}</p>
                 </div>
                 <div className="flex-1" />
@@ -600,6 +673,8 @@ export default function App() {
               onClear={() => setSelectedIds(new Set())}
               onError={onError}
               personContext={view.type === "person" ? { personId: view.personId, personName: view.personName ?? `人物 #${view.personId}` } : null}
+              albums={albums}
+              albumContext={view.type === "album" ? { albumId: view.albumId, albumName: view.name } : null}
             />
           )}
         </main>
@@ -617,6 +692,40 @@ export default function App() {
           catch (err) { setError(`删除标签失败：${String(err)}`); }
         }}
       />
+      <ConfirmDialog
+        open={deleteAlbumTarget !== null}
+        title="删除相簿"
+        message={<>确定删除相簿「{deleteAlbumTarget?.name}」吗？只会删除相簿本身，不会删除任何照片、视频或真实文件，照片仍在图库中。</>}
+        confirmLabel="删除相簿"
+        destructive
+        onCancel={() => setDeleteAlbumTarget(null)}
+        onConfirm={async () => {
+          if (!deleteAlbumTarget) return;
+          try {
+            await api.deleteAlbum(deleteAlbumTarget.id);
+            if (view.type === "album" && view.albumId === deleteAlbumTarget.id) setView({ type: "all" });
+            setDeleteAlbumTarget(null);
+            await refreshAll();
+          } catch (err) { setError(`删除相簿失败：${String(err)}`); }
+        }}
+      />
+      <Dialog open={renameAlbumTarget !== null} onClose={() => setRenameAlbumTarget(null)} title="重命名相簿">
+        <Input className="w-full" value={renameAlbumName} onChange={(e) => setRenameAlbumName(e.target.value)} placeholder="相簿名称" />
+        <div className="mt-4 flex justify-end gap-2">
+          <Button variant="outline" onClick={() => setRenameAlbumTarget(null)}>取消</Button>
+          <Button disabled={!renameAlbumName.trim()} onClick={async () => {
+            if (!renameAlbumTarget) return;
+            try {
+              await api.renameAlbum(renameAlbumTarget.id, renameAlbumName.trim());
+              if (view.type === "album" && view.albumId === renameAlbumTarget.id) {
+                setView({ type: "album", albumId: renameAlbumTarget.id, name: renameAlbumName.trim() });
+              }
+              setRenameAlbumTarget(null);
+              await refreshAll();
+            } catch (err) { setError(`重命名相簿失败：${String(err)}`); }
+          }}>保存</Button>
+        </div>
+      </Dialog>
       <ConfirmDialog
         open={removeFolderTarget !== null}
         title="移除库文件夹"

@@ -1,7 +1,7 @@
 //! Tauri Commands：CONTRACT.md 的全部命令，名称与 JSON 字段必须完全一致。
 
 use crate::ai;
-use crate::db::{self, Asset, DuplicateGroup, Face, LibraryStats, Person, SmartFolder, Tag};
+use crate::db::{self, Album, Asset, DuplicateGroup, Face, LibraryStats, Person, SmartFolder, Tag};
 use crate::scanner;
 use crate::{AppState, ScanProgress};
 use rusqlite::types::Value;
@@ -61,6 +61,7 @@ pub struct AssetFilter {
     pub smart_folder_id: Option<i64>,
     pub deleted_only: Option<bool>,
     pub ai_tag: Option<String>,
+    pub album_id: Option<i64>,
     pub sort: Option<String>,
     pub offset: Option<i64>,
     pub limit: Option<i64>,
@@ -285,6 +286,12 @@ pub fn list_assets_impl(
             );
             values.push(Value::from(ai_tag.to_string()));
         }
+    }
+    if let Some(album_id) = filter.album_id {
+        conds.push(
+            "id IN (SELECT asset_id FROM album_assets WHERE album_id = ?)".to_string(),
+        );
+        values.push(Value::from(album_id));
     }
     if let Some(pid) = filter.person_id {
         conds.push(
@@ -1023,6 +1030,169 @@ pub fn ai_tag_counts(conn: &rusqlite::Connection) -> Result<Vec<AiTagCount>, Str
 pub fn list_ai_tags(state: State<'_, AppState>) -> Result<Vec<AiTagCount>, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     ai_tag_counts(&conn)
+}
+
+
+// ---------------------------------------------------------------------------
+// 相簿（用户手动建的相册；一张照片可进多个相簿，加入不移动真实文件）
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_albums(state: State<'_, AppState>) -> Result<Vec<Album>, String> {
+    list_albums_impl(&state)
+}
+
+pub fn list_albums_impl(state: &AppState) -> Result<Vec<Album>, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.name, a.created_at,              (SELECT COUNT(*) FROM album_assets aa JOIN assets s ON s.id = aa.asset_id               WHERE aa.album_id = a.id AND s.deleted_at IS NULL),              (SELECT aa.asset_id FROM album_assets aa JOIN assets s ON s.id = aa.asset_id               WHERE aa.album_id = a.id AND s.deleted_at IS NULL ORDER BY aa.added_at DESC, aa.asset_id DESC LIMIT 1)              FROM albums a ORDER BY a.created_at, a.id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(Album {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                created_at: r.get(2)?,
+                asset_count: r.get(3)?,
+                cover_asset_id: r.get(4)?,
+                cover_thumb_small: None,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut albums: Vec<Album> = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    for album in albums.iter_mut() {
+        if let Some(cover_id) = album.cover_asset_id {
+            let thumb = crate::thumbs::small_path(&state.library_dir, cover_id);
+            if thumb.exists() {
+                album.cover_thumb_small = Some(thumb.to_string_lossy().to_string());
+            }
+        }
+    }
+    Ok(albums)
+}
+
+#[tauri::command]
+pub fn create_album(state: State<'_, AppState>, name: String) -> Result<Album, String> {
+    create_album_impl(&state, name)
+}
+
+pub fn create_album_impl(state: &AppState, name: String) -> Result<Album, String> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return err("相簿名不能为空");
+    }
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    let created_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    conn.execute(
+        "INSERT INTO albums (name, created_at) VALUES (?1, ?2)",
+        params![name, created_at],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Album {
+        id: conn.last_insert_rowid(),
+        name,
+        created_at,
+        asset_count: 0,
+        cover_asset_id: None,
+        cover_thumb_small: None,
+    })
+}
+
+#[tauri::command]
+pub fn rename_album(state: State<'_, AppState>, id: i64, name: String) -> Result<bool, String> {
+    rename_album_impl(&state, id, name)
+}
+
+pub fn rename_album_impl(state: &AppState, id: i64, name: String) -> Result<bool, String> {
+    if name.trim().is_empty() {
+        return err("相簿名不能为空");
+    }
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    let n = conn
+        .execute("UPDATE albums SET name = ?1 WHERE id = ?2", params![name.trim(), id])
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
+/// 删除相簿：只删相簿与关联，不删照片文件/素材记录。
+#[tauri::command]
+pub fn delete_album(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+    delete_album_impl(&state, id)
+}
+
+pub fn delete_album_impl(state: &AppState, id: i64) -> Result<bool, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM album_assets WHERE album_id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    let n = conn
+        .execute("DELETE FROM albums WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
+/// 加入相簿（已在相簿内的自动跳过）。返回实际新增数。不移动真实文件。
+#[tauri::command]
+pub fn add_to_album(
+    state: State<'_, AppState>,
+    album_id: i64,
+    asset_ids: Vec<i64>,
+) -> Result<i64, String> {
+    add_to_album_impl(&state, album_id, asset_ids)
+}
+
+pub fn add_to_album_impl(
+    state: &AppState,
+    album_id: i64,
+    asset_ids: Vec<i64>,
+) -> Result<i64, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    let exists: i64 = conn
+        .query_row("SELECT COUNT(*) FROM albums WHERE id = ?1", params![album_id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if exists == 0 {
+        return err(format!("相簿不存在: {}", album_id));
+    }
+    let added_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    let mut added = 0i64;
+    for asset_id in asset_ids {
+        added += conn
+            .execute(
+                "INSERT OR IGNORE INTO album_assets (album_id, asset_id, added_at)                  SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM assets WHERE id = ?2 AND deleted_at IS NULL)",
+                params![album_id, asset_id, added_at],
+            )
+            .map_err(|e| e.to_string())? as i64;
+    }
+    Ok(added)
+}
+
+/// 从相簿移除（只解除关联，不删照片）。返回实际移除数。
+#[tauri::command]
+pub fn remove_from_album(
+    state: State<'_, AppState>,
+    album_id: i64,
+    asset_ids: Vec<i64>,
+) -> Result<i64, String> {
+    remove_from_album_impl(&state, album_id, asset_ids)
+}
+
+pub fn remove_from_album_impl(
+    state: &AppState,
+    album_id: i64,
+    asset_ids: Vec<i64>,
+) -> Result<i64, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    let mut removed = 0i64;
+    for asset_id in asset_ids {
+        removed += conn
+            .execute(
+                "DELETE FROM album_assets WHERE album_id = ?1 AND asset_id = ?2",
+                params![album_id, asset_id],
+            )
+            .map_err(|e| e.to_string())? as i64;
+    }
+    Ok(removed)
 }
 
 // ---------------------------------------------------------------------------
@@ -1844,5 +2014,68 @@ mod smart_folder_tests {
         let mut expect = vec![ids[0], ids[1]]; expect.sort();
         assert_eq!(smart_ids(&state, "{\"date_from\":\"2026-01-01\",\"date_to\":\"2026-06-15\"}"), expect);
         assert_eq!(smart_ids(&state, "{\"date_from\":\"2026-06-01\"}"), vec![ids[1]]);
+    }
+}
+
+#[cfg(test)]
+mod album_tests {
+    use super::*;
+    use crate::db::{self, NewAsset};
+
+    #[test]
+    fn album_crud_count_and_filter() {
+        let dir = std::env::temp_dir().join(format!("picnest-album-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(dir);
+        db::init_db(&state.db_path).unwrap();
+        let mut conn = db::connect(&state).unwrap();
+        let mk = |name: &str| NewAsset {
+            path: format!("/tmp/{}", name), filename: name.into(), format: "jpg".into(),
+            kind: "image".into(), size: 1, width: 10, height: 10, duration: 0.0,
+            taken_at: None, mtime: 1, sha256: None, phash: None, exif_json: "{}".into(),
+        };
+        let ids = db::insert_assets_batch(&mut conn, &[mk("x.jpg"), mk("y.jpg"), mk("z.jpg")]).unwrap();
+        drop(conn);
+
+        let album = create_album_impl(&state, "旅行相簿".into()).unwrap();
+        let album2 = create_album_impl(&state, "家人".into()).unwrap();
+        assert_eq!(add_to_album_impl(&state, album.id, vec![ids[0], ids[1]]).unwrap(), 2);
+        // 重复加入跳过
+        assert_eq!(add_to_album_impl(&state, album.id, vec![ids[0]]).unwrap(), 0);
+        // 一张照片可进多个相簿
+        assert_eq!(add_to_album_impl(&state, album2.id, vec![ids[0]]).unwrap(), 1);
+
+        let albums = list_albums_impl(&state).unwrap();
+        assert_eq!(albums.len(), 2);
+        assert_eq!(albums[0].asset_count, 2);
+        assert!(albums[0].cover_asset_id.is_some());
+
+        let out = list_assets_impl(&state, AssetFilter { album_id: Some(album.id), ..Default::default() }, 1000).unwrap();
+        assert_eq!(out.total, 2);
+        // 全选 id 同路径
+        let out_ids = list_assets_impl(&state, AssetFilter { album_id: Some(album.id), limit: Some(100_000), ..Default::default() }, 100_000).unwrap();
+        assert_eq!(out_ids.items.len(), 2);
+
+        // 改名
+        assert!(rename_album_impl(&state, album.id, "日本旅行".into()).unwrap());
+        assert_eq!(list_albums_impl(&state).unwrap()[0].name, "日本旅行");
+
+        // 最近删除排除计数与过滤
+        let conn = db::connect(&state).unwrap();
+        soft_delete_assets(&conn, &[ids[1]], "2026-12-10T00:00:00");
+        drop(conn);
+        assert_eq!(list_albums_impl(&state).unwrap()[0].asset_count, 1);
+        let out = list_assets_impl(&state, AssetFilter { album_id: Some(album.id), ..Default::default() }, 1000).unwrap();
+        assert_eq!(out.total, 1);
+
+        // 从相簿移除不删素材
+        assert_eq!(remove_from_album_impl(&state, album.id, vec![ids[0]]).unwrap(), 1);
+        // 删除相簿不删素材
+        assert!(delete_album_impl(&state, album.id).unwrap());
+        assert_eq!(list_albums_impl(&state).unwrap().len(), 1);
+        let conn = db::connect(&state).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
     }
 }

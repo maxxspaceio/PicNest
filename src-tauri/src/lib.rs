@@ -153,6 +153,12 @@ pub fn run() {
             commands::get_ocr_status,
             commands::run_ocr_index,
             commands::clear_ocr_index,
+            commands::list_albums,
+            commands::create_album,
+            commands::rename_album,
+            commands::delete_album,
+            commands::add_to_album,
+            commands::remove_from_album,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PicNest application");

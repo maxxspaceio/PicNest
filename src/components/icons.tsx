@@ -41,3 +41,4 @@ export const IconChevronDown = ({ size = 14, className = "" }: P) => base(size, 
 export const IconTrash = ({ size = 16, className = "" }: P) => base(size, className, <><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3" /></>);
 
 export const IconSparkles = ({ size = 16, className = "" }: P) => base(size, className, <><path d="M12 3l1.7 4.6L18 9l-4.3 1.4L12 15l-1.7-4.6L6 9l4.3-1.4Z" /><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8Z" /></>);
+export const IconAlbum = ({ size = 16, className = "" }: P) => base(size, className, <><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 9h18M7 5v14" /></>);
