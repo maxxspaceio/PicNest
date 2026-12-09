@@ -1,10 +1,14 @@
 import React, { useEffect, useState } from "react";
-import { api, type SmartFolder, type Tag } from "../lib/api";
+import { api, type AiTagCount, type SmartFolder, type Tag } from "../lib/api";
 import { Button, ConfirmDialog, Dialog, Input, Select, Spinner } from "./ui";
 import { IconFolder } from "./icons";
 
 export interface SmartRule {
+  tag_id?: number;
+  /** 旧规则兼容：曾保存标签名，后端按名称解析 */
   tag?: string;
+  ai_tag?: string;
+  favorite?: boolean;
   rating?: number;
   kind?: string;
   date_from?: string;
@@ -37,6 +41,9 @@ export default function SmartFoldersView({
   const [kind, setKind] = useState("");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  const [aiTag, setAiTag] = useState("");
+  const [favorite, setFavorite] = useState("");
+  const [aiTags, setAiTags] = useState<AiTagCount[]>([]);
   const [busy, setBusy] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<SmartFolder | null>(null);
 
@@ -44,6 +51,7 @@ export default function SmartFoldersView({
     setLoading(true);
     try {
       setFolders(await api.listSmartFolders());
+      setAiTags(await api.listAiTags().catch(() => []));
     } catch (e) {
       onError(`加载智能文件夹失败：${String(e)}`);
     } finally {
@@ -58,13 +66,15 @@ export default function SmartFoldersView({
 
   const create = async () => {
     const rules: SmartRule = {};
-    if (tag) rules.tag = tag;
+    if (tag) rules.tag_id = Number(tag);
+    if (aiTag) rules.ai_tag = aiTag;
+    if (favorite) rules.favorite = favorite === "true";
     if (rating) rules.rating = Number(rating);
     if (kind) rules.kind = kind;
     if (dateFrom) rules.date_from = dateFrom;
     if (dateTo) rules.date_to = dateTo;
     if (Object.keys(rules).length === 0) {
-      onError("请至少设置一条规则（标签 / 评分 / 类型 / 日期）。");
+      onError("请至少设置一条规则（标签 / AI 标签 / 收藏 / 评分 / 类型 / 日期）。");
       return;
     }
     setBusy(true);
@@ -77,6 +87,8 @@ export default function SmartFoldersView({
       setKind("");
       setDateFrom("");
       setDateTo("");
+      setAiTag("");
+      setFavorite("");
       await load();
     } catch (e) {
       onError(`创建智能文件夹失败：${String(e)}`);
@@ -163,11 +175,30 @@ export default function SmartFoldersView({
             <Select value={tag} onChange={(e) => setTag(e.target.value)} className="w-full">
               <option value="">不限</option>
               {tags.map((t) => (
-                <option key={t.id} value={t.name}>
+                <option key={t.id} value={t.id}>
                   {t.name}
                 </option>
               ))}
             </Select>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[#86868B]">AI 标签</label>
+              <Select value={aiTag} onChange={(e) => setAiTag(e.target.value)} className="w-full">
+                <option value="">不限</option>
+                {aiTags.map((t) => (
+                  <option key={t.name} value={t.name}>{t.name}（{t.count}）</option>
+                ))}
+              </Select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[#86868B]">收藏</label>
+              <Select value={favorite} onChange={(e) => setFavorite(e.target.value)} className="w-full">
+                <option value="">不限</option>
+                <option value="true">仅收藏</option>
+                <option value="false">未收藏</option>
+              </Select>
+            </div>
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -201,7 +232,7 @@ export default function SmartFoldersView({
             </div>
           </div>
           <p className="text-xs leading-relaxed text-[#86868B]">
-            规则以 JSON 保存：{"{tag, rating, kind, date_from, date_to}"} 的组合；留空的字段不限定。
+            规则以 JSON 保存：{"{tag_id, ai_tag, favorite, rating, kind, date_from, date_to}"} 的组合；留空的字段不限定。
           </p>
         </div>
         <div className="mt-4 flex justify-end gap-2">

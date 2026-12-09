@@ -179,6 +179,26 @@ pub fn list_assets_impl(
             if let Ok(rules) = serde_json::from_str::<serde_json::Value>(&sf.rules) {
                 if filter.tag_id.is_none() {
                     filter.tag_id = rules.get("tag_id").and_then(|v| v.as_i64());
+                    // 兼容旧规则：前端曾保存 rules.tag=标签名，按名称查 id
+                    if filter.tag_id.is_none() {
+                        if let Some(name) = rules.get("tag").and_then(|v| v.as_str()) {
+                            filter.tag_id = conn
+                                .query_row(
+                                    "SELECT id FROM tags WHERE name = ?1",
+                                    params![name],
+                                    |r| r.get::<_, i64>(0),
+                                )
+                                .optional()
+                                .ok()
+                                .flatten();
+                        }
+                    }
+                }
+                if filter.date_from.is_none() {
+                    filter.date_from = rules.get("date_from").and_then(|v| v.as_str()).map(|s| s.to_string());
+                }
+                if filter.date_to.is_none() {
+                    filter.date_to = rules.get("date_to").and_then(|v| v.as_str()).map(|s| s.to_string());
                 }
                 if filter.rating.is_none() {
                     filter.rating = rules.get("rating").and_then(|v| v.as_i64());
@@ -245,7 +265,9 @@ pub fn list_assets_impl(
     }
     if let Some(v) = &filter.date_to {
         conds.push("taken_at <= ?".to_string());
-        values.push(Value::from(v.clone()));
+        // 纯日期 (YYYY-MM-DD) 含当天全天
+        let v = if v.len() == 10 { format!("{}T23:59:59", v) } else { v.clone() };
+        values.push(Value::from(v));
     }
     if let Some(v) = filter.min_duration {
         conds.push("duration >= ?".to_string());
@@ -1765,3 +1787,62 @@ mod recently_deleted_tests {
     }
 }
 
+#[cfg(test)]
+mod smart_folder_tests {
+    use super::*;
+    use crate::db::{self, NewAsset};
+
+    fn setup() -> (AppState, Vec<i64>, i64) {
+        let dir = std::env::temp_dir().join(format!("picnest-smart-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(dir);
+        db::init_db(&state.db_path).unwrap();
+        let mut conn = db::connect(&state).unwrap();
+        let mk = |name: &str, taken: &str| NewAsset {
+            path: format!("/tmp/{}", name), filename: name.into(), format: "jpg".into(),
+            kind: "image".into(), size: 1, width: 10, height: 10, duration: 0.0,
+            taken_at: Some(taken.into()), mtime: 1, sha256: None, phash: None,
+            exif_json: "{}".into(),
+        };
+        let ids = db::insert_assets_batch(&mut conn, &[
+            mk("a.jpg", "2026-05-01T10:00:00"),
+            mk("b.jpg", "2026-06-15T10:00:00"),
+            mk("c.jpg", "2025-01-01T10:00:00"),
+        ]).unwrap();
+        conn.execute("INSERT INTO tags (name, color) VALUES ('旅行','#007AFF')", []).unwrap();
+        let tag_id = conn.last_insert_rowid();
+        conn.execute("INSERT INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)", params![ids[0], tag_id]).unwrap();
+        conn.execute("UPDATE assets SET ai_tags = '[\"风景\"]', favorite = 1 WHERE id = ?1", params![ids[1]]).unwrap();
+        conn.execute("UPDATE assets SET ai_tags = '[\"风景\"]' WHERE id = ?1", params![ids[2]]).unwrap();
+        (state, ids, tag_id)
+    }
+
+    fn smart_ids(state: &AppState, rules: &str) -> Vec<i64> {
+        let conn = db::connect(state).unwrap();
+        conn.execute("INSERT INTO smart_folders (name, rules) VALUES ('t', ?1)", params![rules]).unwrap();
+        let sf_id = conn.last_insert_rowid();
+        drop(conn);
+        let out = list_assets_impl(state, AssetFilter {
+            smart_folder_id: Some(sf_id), ..Default::default()
+        }, 1000).unwrap();
+        let mut got: Vec<i64> = out.items.iter().map(|a| a.id).collect();
+        got.sort();
+        got
+    }
+
+    #[test]
+    fn smart_folder_tag_id_legacy_tag_ai_tag_and_dates() {
+        let (state, ids, tag_id) = setup();
+        // 新 schema: tag_id
+        assert_eq!(smart_ids(&state, &format!("{{\"tag_id\":{}}}", tag_id)), vec![ids[0]]);
+        // 旧 schema: tag=标签名 兼容
+        assert_eq!(smart_ids(&state, "{\"tag\":\"旅行\"}"), vec![ids[0]]);
+        // AI 标签 + 收藏
+        assert_eq!(smart_ids(&state, "{\"ai_tag\":\"风景\",\"favorite\":true}"), vec![ids[1]]);
+        // 日期范围 (含 date_to 当天)
+        let mut expect = vec![ids[0], ids[1]]; expect.sort();
+        assert_eq!(smart_ids(&state, "{\"date_from\":\"2026-01-01\",\"date_to\":\"2026-06-15\"}"), expect);
+        assert_eq!(smart_ids(&state, "{\"date_from\":\"2026-06-01\"}"), vec![ids[1]]);
+    }
+}
