@@ -1,0 +1,91 @@
+//! 缩略图：rayon 线程池（线程数 = CPU 核数 - 1，最少 1），
+//! 生成 256px small + 1024px large 两档 JPEG 到 thumbs/。
+
+use rayon::prelude::*;
+use std::path::{Path, PathBuf};
+
+/// 线程池大小：CPU 核数 - 1，最少 1。
+pub fn pool_size() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).max(1))
+        .unwrap_or(1)
+}
+
+pub fn small_path(library_dir: &Path, asset_id: i64) -> PathBuf {
+    library_dir.join("thumbs").join("small").join(format!("{}.jpg", asset_id))
+}
+
+pub fn large_path(library_dir: &Path, asset_id: i64) -> PathBuf {
+    library_dir.join("thumbs").join("large").join(format!("{}.jpg", asset_id))
+}
+
+pub fn thumb_exists(library_dir: &Path, asset_id: i64) -> bool {
+    small_path(library_dir, asset_id).exists()
+}
+
+/// 为单个 asset 生成两档缩略图。
+/// 图片：image crate 直接解码缩放；视频：ffmpeg 抽首帧再缩放。
+/// 生成失败返回 Err，调用方记录错误但不中断导入。
+pub fn generate_thumb(library_dir: &Path, asset_id: i64, path: &Path, kind: &str) -> Result<(), String> {
+    let small = small_path(library_dir, asset_id);
+    let large = large_path(library_dir, asset_id);
+    if let Some(p) = small.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    if let Some(p) = large.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+
+    let img = if kind == "video" {
+        let frame = crate::video::first_frame_jpeg(path, library_dir)?;
+        let decoded = image::ImageReader::open(&frame)
+            .map_err(|e| e.to_string())?
+            .with_guessed_format()
+            .map_err(|e| e.to_string())?
+            .decode()
+            .map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&frame);
+        decoded
+    } else {
+        image::ImageReader::open(path)
+            .map_err(|e| e.to_string())?
+            .with_guessed_format()
+            .map_err(|e| e.to_string())?
+            .decode()
+            .map_err(|e| e.to_string())?
+    };
+
+    // thumbnail() 按长边等比缩放，不放大
+    let small_img = img.thumbnail(256, 256);
+    small_img
+        .save(&small)
+        .map_err(|e| format!("保存 small 缩略图失败: {}", e))?;
+    let large_img = img.thumbnail(1024, 1024);
+    large_img
+        .save(&large)
+        .map_err(|e| format!("保存 large 缩略图失败: {}", e))?;
+    Ok(())
+}
+
+/// 批量生成缩略图（rayon 并行）。返回 (成功数, 失败列表)。
+/// jobs: (asset_id, 原文件路径, kind)。
+pub fn generate_batch(library_dir: &Path, jobs: &[(i64, PathBuf, String)]) -> (usize, Vec<String>) {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(pool_size())
+        .build()
+        .unwrap_or_else(|_| rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
+    let results: Vec<Result<(), String>> = pool.install(|| {
+        jobs.par_iter()
+            .map(|(id, path, kind)| generate_thumb(library_dir, *id, path, kind))
+            .collect()
+    });
+    let mut ok = 0usize;
+    let mut errors = Vec::new();
+    for (job, r) in jobs.iter().zip(results) {
+        match r {
+            Ok(()) => ok += 1,
+            Err(e) => errors.push(format!("{}: {}", job.1.display(), e)),
+        }
+    }
+    (ok, errors)
+}

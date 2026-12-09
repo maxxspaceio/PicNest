@@ -1,0 +1,45 @@
+[package]
+name = "picnest-app"
+version = "0.1.0"
+description = "PicNest 图巢 — 本地优先的照片/视频管理桌面应用 (Tauri 2 + Rust 后端)"
+authors = ["MaxxSpace"]
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "picnest_app_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "picnest-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-shell = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+image = "0.25"
+sha2 = "0.10"
+hex = "0.4"
+rayon = "1"
+walkdir = "2"
+notify = "8"
+exif = { package = "kamadak-exif", version = "0.6" }
+chrono = { version = "0.4", features = ["serde"] }
+trash = "5"
+ndarray = "0.17"
+# ONNX Runtime: download-binaries 特性会在构建时下载官方预编译库。
+# 若构建机无法下载，见 ai.rs 顶部的说明：可用 feature 门控降级，但绝不删除依赖谎称已实现。
+ort = { version = "2.0.0-rc.15", features = ["download-binaries"] }
+ureq = { version = "3", features = ["rustls"] }
+
+[profile.dev]
+opt-level = 1
