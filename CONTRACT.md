@@ -1,0 +1,86 @@
+# PicNest — Frontend <-> Rust 契约（唯一接口定义，A/B 两 agent 都以此为准）
+
+库数据目录（运行时决定，默认 Tauri app_data_dir/picnest）：
+- `library.db` SQLite WAL，`thumbs/small/<id>.jpg` (256px), `thumbs/large/<id>.jpg` (1024px)
+- `models/` ONNX 模型目录，`exports/` 备份目录
+
+## Asset JSON（Rust -> TS）
+```ts
+interface Asset {
+  id: number; path: string; filename: string; format: string; // jpg/png/mp4/...
+  kind: "image" | "video" | "other";
+  size: number; width: number; height: number; duration: number; // 秒，图片为 0
+  taken_at: string | null; created_at: string; rating: number; // 0-5
+  favorite: boolean; color: string | null; // red|orange|green|blue|purple|null
+  sha256: string | null; phash: string | null;
+  ai_tags: string[]; exif: Record<string,string>;
+  thumb_small: string | null; thumb_large: string | null; // 绝对路径，前端用 convertFileSrc
+  missing: boolean;
+}
+interface Tag { id:number; name:string; color:string }
+interface Person { id:number; name:string; face_count:number; cover_asset_id:number|null }
+interface Face { id:number; asset_id:number; person_id:number|null; bbox:string; confidence:number }
+interface DuplicateGroup { group_id:string; kind:string; similarity:number; asset_ids:number[] }
+interface SmartFolder { id:number; name:string; rules:string; } // rules 为 JSON 字符串
+interface LibraryStats { total:number; images:number; videos:number; total_size:number; duplicates:number; tags:number; persons:number; scanned:number }
+interface AiStatus { clip_available:boolean; face_available:boolean; clip_path:string|null; face_path:string|null; ffmpeg_available:boolean; models_dir:string; note:string }
+interface ScanProgress { phase:string; done:number; total:number; added:number; updated:number; skipped:number; running:boolean }
+```
+
+## Tauri Commands（invoke 名称，必须完全一致）
+- `get_library_stats() -> LibraryStats`
+- `list_assets(filter: AssetFilter) -> { items: Asset[], total: number }`
+  AssetFilter: `{ query?: string|null, tag_id?: number|null, rating?: number|null, favorite?: boolean|null, kind?: string|null, min_size?: number|null, max_size?: number|null, date_from?: string|null, date_to?: string|null, min_duration?: number|null, max_duration?: number|null, person_id?: number|null, smart_folder_id?: number|null, sort?: string|null, offset?: number, limit?: number }`
+- `get_asset(id: number) -> Asset`
+- `import_folders(paths: string[]) -> { scanned:number, added:number, updated:number, skipped:number, errors:string[] }`（同步跑全量扫描+缩略图+哈希；内部批量事务每500条提交；后台队列限速 CPU核数-1）
+- `get_scan_progress() -> ScanProgress`
+- `list_tags() -> Tag[]`
+- `create_tag(name: string, color: string) -> Tag`
+- `delete_tag(id: number) -> boolean`
+- `set_rating(id: number, rating: number) -> boolean`
+- `set_favorite(id: number, favorite: boolean) -> boolean`
+- `set_color(id: number, color: string|null) -> boolean`
+- `add_tags_to_asset(id: number, tag_ids: number[]) -> boolean`
+- `remove_tag_from_asset(id: number, tag_id: number) -> boolean`
+- `list_asset_tags(id: number) -> Tag[]`（查询某素材已挂标签）
+- `batch_tag(ids: number[], tag_ids: number[]) -> number`（返回成功数）
+- `batch_move(ids: number[], dest_dir: string) -> { moved:number, errors:string[] }`
+- `batch_rename(ids: number[], pattern: string) -> { renamed:number, errors:string[] }`（pattern 含 {n} 序号、{name} 原名、{date} 拍摄日期）
+- `batch_delete(ids: number[]) -> { deleted:number, errors:string[] }`（移到系统回收站，用 trash crate；失败则返回错误不硬删）
+- `find_duplicates() -> DuplicateGroup[]`（SHA256 精确 + pHash 汉明距离<=8 近似）
+- `list_smart_folders() -> SmartFolder[]`
+- `create_smart_folder(name: string, rules: string) -> SmartFolder`
+- `delete_smart_folder(id: number) -> boolean`
+- `get_ai_status() -> AiStatus`
+- `download_model(kind: string) -> { ok:boolean, message:string }`（kind=clip|face；从 HuggingFace 下载到 models/；失败返回 ok:false+原因，不谎报成功）
+- `classify_assets(ids?: number[]|null) -> { classified:number, used_clip:boolean, fallback:boolean, message:string }`
+  - 有 CLIP 模型时用 ort 真跑；无模型时用本地启发式 fallback（EXIF/文件名/尺寸/长宽比），并在返回中明确 fallback:true，UI 必须显示“启发式分类，非 CLIP”
+- `detect_faces(ids?: number[]|null) -> { faces:number, used_model:boolean, message:string }`
+  - 无人脸模型时返回 faces:0, used_model:false，UI 显示“模型未下载”；绝不编造人脸
+- `list_persons() -> Person[]`
+- `rename_person(id: number, name: string) -> boolean`
+- `merge_persons(source_id: number, target_id: number) -> boolean`
+- `split_person(person_id: number, face_ids: number[]) -> number`（把指定 faces 拆为新人物，返回新人物 id）
+- `search_person_assets(person_id: number) -> Asset[]`
+- `write_xmp(ids: number[]) -> { written:number, errors:string[] }`（写 <path>.xmp sidecar，含标签/评分/描述）
+- `export_library(path: string) -> { ok:boolean, message:string }`（导出 library.db + 元数据 JSON）
+- `backup_library(path: string) -> { ok:boolean, message:string }`
+- `open_in_folder(id: number) -> boolean`（用系统文件管理器打开所在文件夹并选中文件，失败返回 false）
+- `get_folders() -> string[]`
+- `add_folder(path: string) -> boolean`
+- `remove_folder(path: string) -> boolean`
+- `list_faces() -> Face[]`
+
+## 内置 AI 标签词表（classify 用）
+风景/人像/美食/建筑/截图/文档/动物/夜景/植物/车辆
+自定义词表：前端设置页可编辑，存 localStorage `picnest.ai_labels`，classify 时把词表传给后端？简化：后端读 `models/ai_labels.json`（若存在），前端保存词表时调用 `save_ai_labels(labels: string[]) -> boolean`；后端 classify 优先读该文件。
+
+## 前端路由/视图（单页，左侧栏切换）
+全部/图片/视频/收藏/按标签/按人物/重复/智能文件夹/设置（AI模型状态、词表、缓存清理）
+详情面板右侧：EXIF、尺寸、路径、打开所在文件夹、标签编辑、评分、AI标签
+批量栏：选中后出现，批量打标签/移动/重命名/删除（删除需 confirm）
+
+## 性能约束
+- list_assets 默认 limit 200，offset 分页；网格虚拟化（只渲染可视行）
+- 导入批量事务 500 条/提交；缩略图 rayon 线程池，线程数 = CPU核数-1（最少1）
+- 视频：ffprobe 取时长/分辨率；缩略图只取首帧；去重只用关键帧 phash（首帧+中间帧），不全帧

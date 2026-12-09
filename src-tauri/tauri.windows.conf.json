@@ -1,0 +1,1 @@
+{"bundle":{"resources":{"resources/onnxruntime.dll":"onnxruntime.dll","resources/onnxruntime_providers_shared.dll":"onnxruntime_providers_shared.dll"},"targets":["nsis"],"windows":{"nsis":{"installMode":"currentUser"},"webviewInstallMode":{"type":"downloadBootstrapper"}}}}

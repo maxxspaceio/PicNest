@@ -1,0 +1,31 @@
+# build outputs
+target/
+dist/
+node_modules/
+*.exe
+*.msi
+*.dmg
+*.AppImage
+tsconfig.tsbuildinfo
+src-tauri/gen/
+
+# local data / models / caches
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+thumbs/
+models/
+*.onnx
+
+# local machine config (contains absolute paths)
+src-tauri/.cargo/
+
+# secrets / env
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+.DS_Store
