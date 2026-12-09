@@ -1,0 +1,1726 @@
+//! Tauri Commands：CONTRACT.md 的全部命令，名称与 JSON 字段必须完全一致。
+
+use crate::ai;
+use crate::db::{self, Asset, DuplicateGroup, Face, LibraryStats, Person, SmartFolder, Tag};
+use crate::scanner;
+use crate::{AppState, ScanProgress};
+use rusqlite::types::Value;
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use tauri::State;
+
+// ---------------------------------------------------------------------------
+// 内部辅助
+// ---------------------------------------------------------------------------
+
+fn err<T>(msg: impl Into<String>) -> Result<T, String> {
+    Err(msg.into())
+}
+
+/// 给 Asset 补上缩略图绝对路径（文件存在时才给）。
+fn with_thumbs(state: &AppState, mut asset: Asset) -> Asset {
+    let small = crate::thumbs::small_path(&state.library_dir, asset.id);
+    let large = crate::thumbs::large_path(&state.library_dir, asset.id);
+    if small.exists() {
+        asset.thumb_small = Some(small.to_string_lossy().to_string());
+    }
+    if large.exists() {
+        asset.thumb_large = Some(large.to_string_lossy().to_string());
+    }
+    asset
+}
+
+fn get_asset_or_err(conn: &rusqlite::Connection, id: i64) -> Result<Asset, String> {
+    db::get_asset_by_id(conn, id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("资产不存在: {}", id))
+}
+
+/// 资产列表返回体。
+#[derive(Serialize)]
+pub struct AssetListOut {
+    pub items: Vec<Asset>,
+    pub total: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct AssetFilter {
+    pub query: Option<String>,
+    pub tag_id: Option<i64>,
+    pub rating: Option<i64>,
+    pub favorite: Option<bool>,
+    pub kind: Option<String>,
+    pub min_size: Option<i64>,
+    pub max_size: Option<i64>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub min_duration: Option<f64>,
+    pub max_duration: Option<f64>,
+    pub person_id: Option<i64>,
+    pub smart_folder_id: Option<i64>,
+    pub deleted_only: Option<bool>,
+    pub ai_tag: Option<String>,
+    pub sort: Option<String>,
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+fn sort_sql(sort: &Option<String>) -> &'static str {
+    match sort.as_deref() {
+        Some("date_asc") => "taken_at ASC, id ASC",
+        Some("date_desc") => "taken_at DESC, id DESC",
+        Some("size_desc") => "size DESC, id DESC",
+        Some("size_asc") => "size ASC, id ASC",
+        Some("name_asc") => "filename ASC, id ASC",
+        Some("name_desc") => "filename DESC, id DESC",
+        _ => "taken_at DESC, id DESC",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 库统计 / 资产查询
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStats, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))
+        .unwrap_or(0);
+    let images: i64 = conn
+        .query_row("SELECT COUNT(*) FROM assets WHERE kind='image' AND deleted_at IS NULL", [], |r| r.get(0))
+        .unwrap_or(0);
+    let videos: i64 = conn
+        .query_row("SELECT COUNT(*) FROM assets WHERE kind='video' AND deleted_at IS NULL", [], |r| r.get(0))
+        .unwrap_or(0);
+    let total_size: i64 = conn
+        .query_row("SELECT COALESCE(SUM(size),0) FROM assets WHERE deleted_at IS NULL", [], |r| r.get(0))
+        .unwrap_or(0);
+    let duplicates: i64 = conn
+        .query_row("SELECT COUNT(*) FROM duplicates", [], |r| r.get(0))
+        .unwrap_or(0);
+    let tags: i64 = conn
+        .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))
+        .unwrap_or(0);
+    let persons: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT f.person_id) FROM faces f JOIN assets a ON a.id = f.asset_id \
+             WHERE f.person_id IS NOT NULL AND a.deleted_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let recently_deleted: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM assets WHERE deleted_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    Ok(LibraryStats {
+        total,
+        images,
+        videos,
+        total_size,
+        duplicates,
+        tags,
+        persons,
+        scanned: total,
+        recently_deleted,
+    })
+}
+
+#[tauri::command]
+pub fn list_assets(
+    state: State<'_, AppState>,
+    filter: AssetFilter,
+) -> Result<AssetListOut, String> {
+    list_assets_impl(&state, filter, 1000)
+}
+
+/// 当前筛选条件下的全部素材 id（含未分页加载的），供「全选当前视图」。
+/// 人物/标签/收藏/智能文件夹/搜索等 filter 与 list_assets 完全一致。
+#[tauri::command]
+pub fn list_asset_ids(
+    state: State<'_, AppState>,
+    filter: AssetFilter,
+) -> Result<Vec<i64>, String> {
+    let mut filter = filter;
+    filter.offset = Some(0);
+    filter.limit = Some(100_000);
+    let out = list_assets_impl(&state, filter, 100_000)?;
+    Ok(out.items.into_iter().map(|a| a.id).collect())
+}
+
+pub fn list_assets_impl(
+    state: &AppState,
+    filter: AssetFilter,
+    max_limit: i64,
+) -> Result<AssetListOut, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    // 智能文件夹规则 -> 展开为过滤条件
+    let mut filter = filter;
+    if let Some(sf_id) = filter.smart_folder_id {
+        if let Ok(Some(sf)) = conn
+            .query_row(
+                "SELECT id, name, rules FROM smart_folders WHERE id = ?1",
+                params![sf_id],
+                |r| {
+                    Ok(SmartFolder {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        rules: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+        {
+            if let Ok(rules) = serde_json::from_str::<serde_json::Value>(&sf.rules) {
+                if filter.tag_id.is_none() {
+                    filter.tag_id = rules.get("tag_id").and_then(|v| v.as_i64());
+                }
+                if filter.rating.is_none() {
+                    filter.rating = rules.get("rating").and_then(|v| v.as_i64());
+                }
+                if filter.kind.is_none() {
+                    filter.kind = rules
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                }
+                if filter.favorite.is_none() {
+                    filter.favorite = rules.get("favorite").and_then(|v| v.as_bool());
+                }
+                if filter.ai_tag.is_none() {
+                    filter.ai_tag = rules.get("ai_tag").and_then(|v| v.as_str()).map(|s| s.to_string());
+                }
+            }
+        }
+    }
+
+    let deleted_only = filter.deleted_only.unwrap_or(false);
+    let mut conds: Vec<String> = vec![if deleted_only { "deleted_at IS NOT NULL".to_string() } else { "deleted_at IS NULL".to_string() }];
+    let mut values: Vec<Value> = Vec::new();
+    let mut fts_query: Option<String> = None;
+
+    if let Some(q) = &filter.query {
+        let q = q.trim();
+        if !q.is_empty() {
+            // 先走 FTS5；语法失败时回退到 LIKE
+            fts_query = Some(format!("\"{}\"", q.replace('"', "")));
+        }
+    }
+    if let Some(tag_id) = filter.tag_id {
+        conds.push(
+            "id IN (SELECT asset_id FROM asset_tags WHERE tag_id = ?)".to_string(),
+        );
+        values.push(Value::from(tag_id));
+    }
+    if let Some(rating) = filter.rating {
+        conds.push("rating >= ?".to_string());
+        values.push(Value::from(rating));
+    }
+    if let Some(fav) = filter.favorite {
+        conds.push("favorite = ?".to_string());
+        values.push(Value::from(if fav { 1i64 } else { 0i64 }));
+    }
+    if let Some(kind) = &filter.kind {
+        if kind != "all" && !kind.is_empty() {
+            conds.push("kind = ?".to_string());
+            values.push(Value::from(kind.clone()));
+        }
+    }
+    if let Some(v) = filter.min_size {
+        conds.push("size >= ?".to_string());
+        values.push(Value::from(v));
+    }
+    if let Some(v) = filter.max_size {
+        conds.push("size <= ?".to_string());
+        values.push(Value::from(v));
+    }
+    if let Some(v) = &filter.date_from {
+        conds.push("taken_at >= ?".to_string());
+        values.push(Value::from(v.clone()));
+    }
+    if let Some(v) = &filter.date_to {
+        conds.push("taken_at <= ?".to_string());
+        values.push(Value::from(v.clone()));
+    }
+    if let Some(v) = filter.min_duration {
+        conds.push("duration >= ?".to_string());
+        values.push(Value::from(v));
+    }
+    if let Some(v) = filter.max_duration {
+        conds.push("duration <= ?".to_string());
+        values.push(Value::from(v));
+    }
+    if let Some(ai_tag) = &filter.ai_tag {
+        let ai_tag = ai_tag.trim();
+        if !ai_tag.is_empty() {
+            conds.push(
+                "EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value = ?)".to_string(),
+            );
+            values.push(Value::from(ai_tag.to_string()));
+        }
+    }
+    if let Some(pid) = filter.person_id {
+        conds.push(
+            "id IN (SELECT asset_id FROM faces WHERE person_id = ?)".to_string(),
+        );
+        values.push(Value::from(pid));
+    }
+
+    let where_sql = conds.join(" AND ");
+    let order = if deleted_only { "deleted_at DESC, id DESC" } else { sort_sql(&filter.sort) };
+    let limit = filter.limit.unwrap_or(200).clamp(1, max_limit);
+    let offset = filter.offset.unwrap_or(0).max(0);
+
+    let run = |use_fts: bool| -> Result<(Vec<Asset>, i64), rusqlite::Error> {
+        let mut c = where_sql.clone();
+        let mut vals = values.clone();
+        if use_fts {
+            if let Some(fq) = &fts_query {
+                c.push_str(" AND (id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?) OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?))");
+                vals.push(Value::from(fq.clone()));
+                let q = filter.query.as_deref().unwrap_or("").trim();
+                vals.push(Value::from(format!("%{}%", q.replace(['%', '_'], ""))));
+            }
+        } else if let Some(q) = &filter.query {
+            let q = q.trim();
+            if !q.is_empty() {
+                c.push_str(" AND (filename LIKE ? OR path LIKE ? OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?))");
+                let like = format!("%{}%", q.replace(['%', '_'], ""));
+                vals.push(Value::from(like.clone()));
+                vals.push(Value::from(like.clone()));
+                vals.push(Value::from(like));
+            }
+        }
+        let total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM assets WHERE {}", c),
+            rusqlite::params_from_iter(vals.iter()),
+            |r| r.get(0),
+        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM assets WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
+            db::ASSET_COLUMNS,
+            c,
+            order
+        ))?;
+        let mut qvals = vals.clone();
+        qvals.push(Value::from(limit));
+        qvals.push(Value::from(offset));
+        let rows = stmt.query_map(rusqlite::params_from_iter(qvals.iter()), db::asset_from_row)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok((items, total))
+    };
+
+    let (items, total) = match run(fts_query.is_some()) {
+        Ok(r) => r,
+        Err(e) => {
+            if fts_query.is_some() {
+                run(false).map_err(|e2| format!("查询失败: {} / 回退失败: {}", e, e2))?
+            } else {
+                return err(format!("查询失败: {}", e));
+            }
+        }
+    };
+    let items = items.into_iter().map(|a| with_thumbs(state, a)).collect();
+    Ok(AssetListOut { items, total })
+}
+
+#[tauri::command]
+pub fn get_asset(state: State<'_, AppState>, id: i64) -> Result<Asset, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let asset = get_asset_or_err(&conn, id)?;
+    Ok(with_thumbs(&state, asset))
+}
+
+// ---------------------------------------------------------------------------
+// 导入 / 扫描进度
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct ImportResult {
+    pub scanned: u64,
+    pub added: u64,
+    pub updated: u64,
+    pub skipped: u64,
+    pub errors: Vec<String>,
+}
+
+#[tauri::command]
+pub fn import_folders(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<ImportResult, String> {
+    let outcome = scanner::scan_folders(&state, &paths);
+    Ok(ImportResult {
+        scanned: outcome.scanned,
+        added: outcome.added,
+        updated: outcome.updated,
+        skipped: outcome.skipped,
+        errors: outcome.errors,
+    })
+}
+
+#[tauri::command]
+pub fn get_scan_progress(state: State<'_, AppState>) -> ScanProgress {
+    state.progress.lock().unwrap().clone()
+}
+
+// ---------------------------------------------------------------------------
+// 标签
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_tags(state: State<'_, AppState>) -> Result<Vec<Tag>, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT id, name, color FROM tags ORDER BY name")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(Tag {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                color: r.get(2)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_tag(state: State<'_, AppState>, name: String, color: String) -> Result<Tag, String> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return err("标签名不能为空");
+    }
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO tags (name, color) VALUES (?1, ?2) \
+         ON CONFLICT(name) DO UPDATE SET color=excluded.color",
+        params![name, color],
+    )
+    .map_err(|e| e.to_string())?;
+    let tag = conn
+        .query_row(
+            "SELECT id, name, color FROM tags WHERE name = ?1",
+            params![name],
+            |r| {
+                Ok(Tag {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    color: r.get(2)?,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(tag)
+}
+
+#[tauri::command]
+pub fn delete_tag(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM asset_tags WHERE tag_id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    let n = conn
+        .execute("DELETE FROM tags WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
+// ---------------------------------------------------------------------------
+// 评分 / 收藏 / 颜色
+// ---------------------------------------------------------------------------
+
+fn update_asset_field(
+    state: &State<'_, AppState>,
+    id: i64,
+    sql: &str,
+    param: Value,
+) -> Result<bool, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    if !db::asset_exists(&conn, id).map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+    conn.execute(sql, rusqlite::params_from_iter([param, Value::from(id)].iter()))
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn set_rating(state: State<'_, AppState>, id: i64, rating: i64) -> Result<bool, String> {
+    let rating = rating.clamp(0, 5);
+    update_asset_field(
+        &state,
+        id,
+        "UPDATE assets SET rating = ?1 WHERE id = ?2",
+        Value::from(rating),
+    )
+}
+
+#[tauri::command]
+pub fn set_favorite(state: State<'_, AppState>, id: i64, favorite: bool) -> Result<bool, String> {
+    update_asset_field(
+        &state,
+        id,
+        "UPDATE assets SET favorite = ?1 WHERE id = ?2",
+        Value::from(if favorite { 1i64 } else { 0i64 }),
+    )
+}
+
+#[tauri::command]
+pub fn set_color(
+    state: State<'_, AppState>,
+    id: i64,
+    color: Option<String>,
+) -> Result<bool, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    if !db::asset_exists(&conn, id).map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE assets SET color = ?1 WHERE id = ?2",
+        params![color, id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// 资产标签关联
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn add_tags_to_asset(
+    state: State<'_, AppState>,
+    id: i64,
+    tag_ids: Vec<i64>,
+) -> Result<bool, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    if !db::asset_exists(&conn, id).map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+    for tag_id in tag_ids {
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)",
+            params![id, tag_id],
+        );
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn remove_tag_from_asset(
+    state: State<'_, AppState>,
+    id: i64,
+    tag_id: i64,
+) -> Result<bool, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let n = conn
+        .execute(
+            "DELETE FROM asset_tags WHERE asset_id = ?1 AND tag_id = ?2",
+            params![id, tag_id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
+#[tauri::command]
+pub fn list_asset_tags(state: State<'_, AppState>, id: i64) -> Result<Vec<db::Tag>, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    db::tags_for_asset(&conn, id).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// 批量操作
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn batch_tag(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    tag_ids: Vec<i64>,
+) -> Result<i64, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let mut ok = 0i64;
+    for id in ids {
+        if !db::asset_exists(&conn, id).map_err(|e| e.to_string())? {
+            continue;
+        }
+        for tag_id in &tag_ids {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)",
+                params![id, tag_id],
+            );
+        }
+        ok += 1;
+    }
+    Ok(ok)
+}
+
+fn move_file_cross_device(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("目标已存在同名文件，跳过不覆盖: {}", to.display()),
+        ));
+    }
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            std::fs::copy(from, to)?;
+            std::fs::remove_file(from)?;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Serialize)]
+pub struct BatchResult {
+    pub moved: i64,
+    pub renamed: i64,
+    pub deleted: i64,
+    pub errors: Vec<String>,
+}
+
+#[tauri::command]
+pub fn batch_move(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    dest_dir: String,
+) -> Result<BatchResult, String> {
+    let dest = PathBuf::from(&dest_dir);
+    if !dest.is_dir() {
+        return err(format!("目标文件夹不存在: {}", dest_dir));
+    }
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let mut moved = 0i64;
+    let mut errors = Vec::new();
+    for id in ids {
+        let asset = match db::get_asset_by_id(&conn, id) {
+            Ok(Some(a)) => a,
+            _ => {
+                errors.push(format!("资产 {} 不存在", id));
+                continue;
+            }
+        };
+        if asset.deleted_at.is_some() {
+            errors.push(format!("{}: 已在最近删除中，请先恢复", asset.filename));
+            continue;
+        }
+        let target = dest.join(&asset.filename);
+        match move_file_cross_device(Path::new(&asset.path), &target) {
+            Ok(()) => {
+                let new_path = target.to_string_lossy().to_string();
+                if conn
+                    .execute(
+                        "UPDATE assets SET path = ?1, filename = ?2 WHERE id = ?3",
+                        params![new_path, asset.filename, id],
+                    )
+                    .is_ok()
+                {
+                    moved += 1;
+                }
+            }
+            Err(e) => errors.push(format!("{}: {}", asset.path, e)),
+        }
+    }
+    Ok(BatchResult {
+        moved,
+        renamed: 0,
+        deleted: 0,
+        errors,
+    })
+}
+
+#[tauri::command]
+pub fn batch_rename(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    pattern: String,
+) -> Result<BatchResult, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let mut renamed = 0i64;
+    let mut errors = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let asset = match db::get_asset_by_id(&conn, *id) {
+            Ok(Some(a)) => a,
+            _ => {
+                errors.push(format!("资产 {} 不存在", id));
+                continue;
+            }
+        };
+        if asset.deleted_at.is_some() {
+            errors.push(format!("{}: 已在最近删除中，请先恢复", asset.filename));
+            continue;
+        }
+        let stem = Path::new(&asset.filename)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ext = Path::new(&asset.filename)
+            .extension()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let date = asset
+            .taken_at
+            .clone()
+            .unwrap_or_else(|| asset.created_at.clone())
+            .chars()
+            .take(10)
+            .collect::<String>()
+            .replace('-', "");
+        let new_name = pattern
+            .replace("{n}", &format!("{}", i + 1))
+            .replace("{name}", &stem)
+            .replace("{date}", &date);
+        let new_name = if ext.is_empty() {
+            new_name
+        } else {
+            format!("{}.{}", new_name, ext)
+        };
+        let old_path = PathBuf::from(&asset.path);
+        let new_path = old_path.with_file_name(&new_name);
+        if new_path.exists() && new_path != old_path {
+            errors.push(format!("目标已存在，跳过: {}", new_name));
+            continue;
+        }
+        match std::fs::rename(&old_path, &new_path) {
+            Ok(()) => {
+                let new_path_s = new_path.to_string_lossy().to_string();
+                if conn
+                    .execute(
+                        "UPDATE assets SET path = ?1, filename = ?2 WHERE id = ?3",
+                        params![new_path_s, new_name, id],
+                    )
+                    .is_ok()
+                {
+                    renamed += 1;
+                }
+            }
+            Err(e) => errors.push(format!("{}: {}", asset.path, e)),
+        }
+    }
+    Ok(BatchResult {
+        moved: 0,
+        renamed,
+        deleted: 0,
+        errors,
+    })
+}
+
+#[tauri::command]
+pub fn batch_delete(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+) -> Result<BatchResult, String> {
+    // 普通删除 = 软删除：只标记 deleted_at，不动原文件/缩略图/标签评分。
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    let (deleted, errors) = soft_delete_assets(&conn, &ids, &now);
+    Ok(BatchResult { moved: 0, renamed: 0, deleted, errors })
+}
+
+/// 软删除（可测）：已删/不存在的跳过并记 error。
+pub fn soft_delete_assets(conn: &rusqlite::Connection, ids: &[i64], now: &str) -> (i64, Vec<String>) {
+    let mut deleted = 0i64;
+    let mut errors = Vec::new();
+    for id in ids {
+        match conn.execute(
+            "UPDATE assets SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+            params![now, id],
+        ) {
+            Ok(1) => {
+                deleted += 1;
+                // 重复组统计随之失效，find_duplicates 会重建（且排除已删）
+                let _ = conn.execute("DELETE FROM duplicates", []);
+            }
+            Ok(_) => errors.push(format!("资产 {} 不存在或已在最近删除中", id)),
+            Err(e) => errors.push(format!("资产 {}: {}", id, e)),
+        }
+    }
+    (deleted, errors)
+}
+
+/// 恢复（可测）：清空 deleted_at，标签/评分/收藏原样保留。
+pub fn restore_assets(conn: &rusqlite::Connection, ids: &[i64]) -> (i64, Vec<String>) {
+    let mut restored = 0i64;
+    let mut errors = Vec::new();
+    for id in ids {
+        match conn.execute(
+            "UPDATE assets SET deleted_at = NULL WHERE id = ?1 AND deleted_at IS NOT NULL",
+            params![id],
+        ) {
+            Ok(1) => restored += 1,
+            Ok(_) => errors.push(format!("资产 {} 不存在或不在最近删除中", id)),
+            Err(e) => errors.push(format!("资产 {}: {}", id, e)),
+        }
+    }
+    (restored, errors)
+}
+
+/// 彻底删除（可测，deleter 可注入）：先把原文件移入系统回收站，
+/// 成功（或文件已不存在）才删库记录与缩略图；失败保留库记录。
+pub fn permanent_delete_assets(
+    conn: &rusqlite::Connection,
+    library_dir: &Path,
+    ids: &[i64],
+    deleter: &dyn Fn(&Path) -> Result<(), String>,
+) -> (i64, Vec<String>) {
+    let mut deleted = 0i64;
+    let mut errors = Vec::new();
+    for id in ids {
+        let asset = match db::get_asset_by_id(conn, *id) {
+            Ok(Some(a)) => a,
+            _ => { errors.push(format!("资产 {} 不存在", id)); continue; }
+        };
+        if asset.deleted_at.is_none() {
+            errors.push(format!("{}: 不在最近删除中，不能彻底删除", asset.filename));
+            continue;
+        }
+        let path = Path::new(&asset.path);
+        let res = if path.exists() { deleter(path) } else { Ok(()) };
+        match res {
+            Ok(()) => {
+                let _ = conn.execute("DELETE FROM assets WHERE id = ?1", params![id]);
+                let _ = std::fs::remove_file(crate::thumbs::small_path(library_dir, *id));
+                let _ = std::fs::remove_file(crate::thumbs::large_path(library_dir, *id));
+                deleted += 1;
+            }
+            Err(e) => errors.push(format!("{}: 移入系统回收站失败 ({})，已保留记录", asset.path, e)),
+        }
+    }
+    (deleted, errors)
+}
+
+fn trash_deleter(path: &Path) -> Result<(), String> {
+    trash::delete(path).map_err(|e| e.to_string())
+}
+
+/// 清理超过保留期的最近删除（可测）：cutoff 为 ISO 时间字符串，
+/// deleted_at <= cutoff 的彻底删除；失败保留记录并记 error。
+pub fn purge_expired_deleted(
+    conn: &rusqlite::Connection,
+    library_dir: &Path,
+    cutoff: &str,
+    deleter: &dyn Fn(&Path) -> Result<(), String>,
+) -> (i64, Vec<String>) {
+    let ids: Vec<i64> = {
+        let mut stmt = match conn.prepare(
+            "SELECT id FROM assets WHERE deleted_at IS NOT NULL AND deleted_at <= ?1 ORDER BY deleted_at ASC",
+        ) { Ok(s) => s, Err(e) => return (0, vec![e.to_string()]) };
+        let rows = stmt.query_map(params![cutoff], |r| r.get::<_, i64>(0));
+        match rows { Ok(m) => m.filter_map(|r| r.ok()).collect(), Err(e) => return (0, vec![e.to_string()]) }
+    };
+    if ids.is_empty() { return (0, Vec::new()); }
+    permanent_delete_assets(conn, library_dir, &ids, deleter)
+}
+
+pub const RECENTLY_DELETED_RETENTION_DAYS: i64 = 30;
+
+/// 启动时清理过期最近删除（真实回收站删除）。返回 (清理数, errors)。
+pub fn purge_expired_on_startup(state: &AppState) -> (i64, Vec<String>) {
+    let conn = match db::connect(state) { Ok(c) => c, Err(e) => return (0, vec![e.to_string()]) };
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(RECENTLY_DELETED_RETENTION_DAYS))
+        .format("%Y-%m-%dT%H:%M:%S").to_string();
+    purge_expired_deleted(&conn, &state.library_dir, &cutoff, &trash_deleter)
+}
+
+#[derive(Serialize)]
+pub struct RestoreResult { pub restored: i64, pub errors: Vec<String> }
+
+#[tauri::command]
+pub fn restore_deleted(state: State<'_, AppState>, ids: Vec<i64>) -> Result<RestoreResult, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let (restored, errors) = restore_assets(&conn, &ids);
+    Ok(RestoreResult { restored, errors })
+}
+
+#[tauri::command]
+pub fn permanent_delete(state: State<'_, AppState>, ids: Vec<i64>) -> Result<BatchResult, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let (deleted, errors) = permanent_delete_assets(&conn, &state.library_dir, &ids, &trash_deleter);
+    Ok(BatchResult { moved: 0, renamed: 0, deleted, errors })
+}
+
+#[tauri::command]
+pub fn empty_recently_deleted(state: State<'_, AppState>) -> Result<BatchResult, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let ids: Vec<i64> = {
+        let mut stmt = conn.prepare("SELECT id FROM assets WHERE deleted_at IS NOT NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    let (deleted, errors) = permanent_delete_assets(&conn, &state.library_dir, &ids, &trash_deleter);
+    Ok(BatchResult { moved: 0, renamed: 0, deleted, errors })
+}
+
+// ---------------------------------------------------------------------------
+// 重复识别
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn find_duplicates(state: State<'_, AppState>) -> Result<Vec<DuplicateGroup>, String> {
+    let mut conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let mut groups: Vec<DuplicateGroup> = Vec::new();
+
+    // 1) SHA256 精确重复
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT sha256, GROUP_CONCAT(id) FROM assets \
+                 WHERE deleted_at IS NULL AND sha256 IS NOT NULL AND sha256 != '' \
+                 GROUP BY sha256 HAVING COUNT(*) > 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            let (sha, ids_s) = row;
+            let ids: Vec<i64> = ids_s
+                .split(',')
+                .filter_map(|s| s.parse::<i64>().ok())
+                .collect();
+            if ids.len() > 1 {
+                groups.push(DuplicateGroup {
+                    group_id: format!("exact-{}", &sha[..16.min(sha.len())]),
+                    kind: "exact".into(),
+                    similarity: 1.0,
+                    asset_ids: ids,
+                });
+            }
+        }
+    }
+
+    // 2) pHash 近似重复（汉明距离 <= 8）：按前 4 位 hex 分桶，桶内两两比较
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, phash FROM assets WHERE deleted_at IS NULL AND phash IS NOT NULL AND phash != ''")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut buckets: std::collections::HashMap<String, Vec<(i64, String)>> =
+            std::collections::HashMap::new();
+        for row in rows.flatten() {
+            let (id, ph) = row;
+            let key = ph.chars().take(4).collect::<String>();
+            buckets.entry(key).or_default().push((id, ph));
+        }
+        let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for (_key, items) in buckets.iter() {
+            if items.len() < 2 {
+                continue;
+            }
+            for i in 0..items.len() {
+                for j in (i + 1)..items.len() {
+                    let (id_a, ph_a) = &items[i];
+                    let (id_b, ph_b) = &items[j];
+                    let dist = crate::hash::hamming_distance_hex(ph_a, ph_b);
+                    if dist <= 8 {
+                        let sim = 1.0 - dist as f64 / 64.0;
+                        // 避免与精确组重复：同一对已在 exact 组里出现过则跳过
+                        if groups.iter().any(|g| {
+                            g.kind == "exact"
+                                && g.asset_ids.contains(id_a)
+                                && g.asset_ids.contains(id_b)
+                        }) {
+                            continue;
+                        }
+                        if seen.contains(id_a) || seen.contains(id_b) {
+                            continue;
+                        }
+                        seen.insert(*id_a);
+                        seen.insert(*id_b);
+                        groups.push(DuplicateGroup {
+                            group_id: format!("near-{}-{}", id_a, id_b),
+                            kind: "near".into(),
+                            similarity: sim,
+                            asset_ids: vec![*id_a, *id_b],
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 写回 duplicates 表（供统计用）
+    {
+        let _ = conn.execute("DELETE FROM duplicates", []);
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for g in &groups {
+            let ids_json = serde_json::to_string(&g.asset_ids).unwrap_or_else(|_| "[]".into());
+            let _ = tx.execute(
+                "INSERT INTO duplicates (group_id, asset_ids, similarity, kind) VALUES (?1, ?2, ?3, ?4)",
+                params![g.group_id, ids_json, g.similarity, g.kind],
+            );
+        }
+        let _ = tx.commit();
+    }
+    Ok(groups)
+}
+
+
+#[derive(Serialize)]
+pub struct AiTagCount {
+    pub name: String,
+    pub count: i64,
+}
+
+/// AI 标签及计数（排除最近删除），按计数倒序。
+pub fn ai_tag_counts(conn: &rusqlite::Connection) -> Result<Vec<AiTagCount>, String> {
+    let mut stmt = conn.prepare(
+        "SELECT je.value, COUNT(*) FROM assets a, json_each(a.ai_tags) je \
+         WHERE a.deleted_at IS NULL GROUP BY je.value ORDER BY COUNT(*) DESC, je.value ASC",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok(AiTagCount { name: r.get(0)?, count: r.get(1)? }))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_ai_tags(state: State<'_, AppState>) -> Result<Vec<AiTagCount>, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    ai_tag_counts(&conn)
+}
+
+// ---------------------------------------------------------------------------
+// 智能文件夹
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_smart_folders(state: State<'_, AppState>) -> Result<Vec<SmartFolder>, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT id, name, rules FROM smart_folders ORDER BY name")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(SmartFolder {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                rules: r.get(2)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_smart_folder(
+    state: State<'_, AppState>,
+    name: String,
+    rules: String,
+) -> Result<SmartFolder, String> {
+    if name.trim().is_empty() {
+        return err("智能文件夹名不能为空");
+    }
+    // rules 必须是合法 JSON 字符串
+    serde_json::from_str::<serde_json::Value>(&rules)
+        .map_err(|e| format!("rules 不是合法 JSON: {}", e))?;
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO smart_folders (name, rules) VALUES (?1, ?2)",
+        params![name, rules],
+    )
+    .map_err(|e| e.to_string())?;
+    let id = conn.last_insert_rowid();
+    Ok(SmartFolder { id, name, rules })
+}
+
+#[tauri::command]
+pub fn delete_smart_folder(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let n = conn
+        .execute("DELETE FROM smart_folders WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
+// ---------------------------------------------------------------------------
+// AI：状态 / 模型下载 / 分类 / 人脸
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_ai_status(state: State<'_, AppState>) -> Result<db::AiStatus, String> {
+    Ok(ai::ai_status(&state))
+}
+
+const CLIP_DOWNLOAD_URL: &str =
+    "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/model_quantized.onnx";
+const FACE_DET_DOWNLOAD_URL: &str =
+    "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx";
+
+#[derive(Serialize)]
+pub struct DownloadResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+#[tauri::command]
+pub fn download_model(state: State<'_, AppState>, kind: String) -> Result<DownloadResult, String> {
+    let (url, filename) = match kind.as_str() {
+        "clip" => (CLIP_DOWNLOAD_URL, ai::CLIP_MODEL_FILE),
+        "face" => (FACE_DET_DOWNLOAD_URL, ai::FACE_DET_MODEL_FILE),
+        _ => {
+            return Ok(DownloadResult {
+                ok: false,
+                message: format!("未知的模型类型: {}（仅支持 clip / face）", kind),
+            })
+        }
+    };
+    let dir = state.models_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return Ok(DownloadResult {
+            ok: false,
+            message: format!("创建 models 目录失败: {}", e),
+        });
+    }
+    let target = dir.join(filename);
+    let tmp = dir.join(format!("{}.download", filename));
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(1800)))
+        .build()
+        .new_agent();
+    let result: Result<(), String> = (|| {
+        let mut resp = agent.get(url).call().map_err(|e| e.to_string())?;
+        let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut reader = resp.body_mut().as_reader();
+        std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+            if size < 10_000 {
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(DownloadResult {
+                    ok: false,
+                    message: format!("下载文件过小（{} 字节），可能下载到了错误页面", size),
+                });
+            }
+            if let Err(e) = std::fs::rename(&tmp, &target) {
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(DownloadResult {
+                    ok: false,
+                    message: format!("保存模型失败: {}", e),
+                });
+            }
+            Ok(DownloadResult {
+                ok: true,
+                message: format!(
+                    "已下载 {}（{} 字节）到 {}",
+                    filename,
+                    size,
+                    target.display()
+                ),
+            })
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(DownloadResult {
+                ok: false,
+                message: format!("下载失败: {}", e),
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub fn classify_assets(
+    state: State<'_, AppState>,
+    ids: Option<Vec<i64>>,
+) -> Result<ai::ClassifyResult, String> {
+    Ok(ai::classify_assets(&state, ids))
+}
+
+#[tauri::command]
+pub fn detect_faces(
+    state: State<'_, AppState>,
+    ids: Option<Vec<i64>>,
+) -> Result<ai::DetectResult, String> {
+    Ok(ai::detect_faces(&state, ids))
+}
+
+#[tauri::command]
+pub fn save_ai_labels(state: State<'_, AppState>, labels: Vec<String>) -> Result<bool, String> {
+    let labels: Vec<String> = labels
+        .into_iter()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    ai::save_ai_labels(&state, &labels)?;
+    Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// 人物
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_persons(state: State<'_, AppState>) -> Result<Vec<Person>, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.id, p.name, COUNT(f.id), \
+             (SELECT f2.asset_id FROM faces f2 JOIN assets a2 ON a2.id = f2.asset_id \
+              WHERE f2.person_id = p.id AND a2.deleted_at IS NULL LIMIT 1) \
+             FROM persons p LEFT JOIN faces f ON f.person_id = p.id \
+             AND f.asset_id IN (SELECT id FROM assets WHERE deleted_at IS NULL) \
+             GROUP BY p.id HAVING COUNT(f.id) > 0 ORDER BY p.id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(Person {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                face_count: r.get(2)?,
+                cover_asset_id: r.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn rename_person(state: State<'_, AppState>, id: i64, name: String) -> Result<bool, String> {
+    if name.trim().is_empty() {
+        return err("人物名不能为空");
+    }
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let n = conn
+        .execute(
+            "UPDATE persons SET name = ?1 WHERE id = ?2",
+            params![name.trim(), id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
+#[tauri::command]
+pub fn merge_persons(
+    state: State<'_, AppState>,
+    source_id: i64,
+    target_id: i64,
+) -> Result<bool, String> {
+    if source_id == target_id {
+        return Ok(false);
+    }
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM persons WHERE id IN (?1, ?2)",
+            params![source_id, target_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if exists < 2 {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE faces SET person_id = ?1 WHERE person_id = ?2",
+        params![target_id, source_id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM persons WHERE id = ?1", params![source_id])
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn split_person(
+    state: State<'_, AppState>,
+    person_id: i64,
+    face_ids: Vec<i64>,
+) -> Result<i64, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let person_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM persons WHERE id = ?1",
+            params![person_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if person_exists == 0 {
+        return err(format!("人物不存在: {}", person_id));
+    }
+    if face_ids.is_empty() {
+        return err("请指定要拆分的人脸 id");
+    }
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM persons", [], |r| r.get(0))
+        .unwrap_or(0);
+    let name = format!("人物{}", n + 1);
+    conn.execute("INSERT INTO persons (name) VALUES (?1)", params![name])
+        .map_err(|e| e.to_string())?;
+    let new_id = conn.last_insert_rowid();
+    for fid in face_ids {
+        let _ = conn.execute(
+            "UPDATE faces SET person_id = ?1 WHERE id = ?2 AND person_id = ?3",
+            params![new_id, fid, person_id],
+        );
+    }
+    Ok(new_id)
+}
+
+#[tauri::command]
+pub fn search_person_assets(
+    state: State<'_, AppState>,
+    person_id: i64,
+) -> Result<Vec<Asset>, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {} FROM assets WHERE id IN \
+             (SELECT asset_id FROM faces WHERE person_id = ?1) AND deleted_at IS NULL ORDER BY taken_at DESC, id DESC",
+            db::ASSET_COLUMNS
+        ))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![person_id], db::asset_from_row)
+        .map_err(|e| e.to_string())?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(with_thumbs(&state, row.map_err(|e| e.to_string())?));
+    }
+    Ok(items)
+}
+
+#[tauri::command]
+pub fn list_faces(state: State<'_, AppState>) -> Result<Vec<Face>, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT f.id, f.asset_id, f.person_id, f.bbox, f.confidence, f.ignored, f.removed_person_id FROM faces f JOIN assets a ON a.id = f.asset_id WHERE a.deleted_at IS NULL AND f.ignored = 0 ORDER BY f.id LIMIT 5000")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(Face {
+                id: r.get(0)?,
+                asset_id: r.get(1)?,
+                person_id: r.get(2)?,
+                bbox: r.get(3)?,
+                confidence: r.get(4)?,
+                ignored: r.get::<_, i64>(5)? != 0,
+                removed_person_id: r.get(6)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+
+/// 从人物移除人脸（可测）：只解除关联并打 ignored 标记，
+/// 不删照片文件；重跑检测/聚类时 ignored 人脸不会被加回（见 ai::detect_faces）。
+pub fn remove_faces_from_person(
+    conn: &rusqlite::Connection,
+    person_id: i64,
+    asset_ids: &[i64],
+) -> (i64, Vec<String>) {
+    let mut removed = 0i64;
+    let mut errors = Vec::new();
+    for asset_id in asset_ids {
+        match conn.execute(
+            "UPDATE faces SET person_id = NULL, ignored = 1, removed_person_id = ?1 \
+             WHERE person_id = ?1 AND asset_id = ?2",
+            params![person_id, asset_id],
+        ) {
+            Ok(n) if n > 0 => removed += n as i64,
+            Ok(_) => errors.push(format!("素材 {} 不在此人物下", asset_id)),
+            Err(e) => errors.push(format!("素材 {}: {}", asset_id, e)),
+        }
+    }
+    (removed, errors)
+}
+
+#[derive(Serialize)]
+pub struct RemoveFacesResult { pub removed: i64, pub errors: Vec<String> }
+
+#[tauri::command]
+pub fn remove_from_person(
+    state: State<'_, AppState>,
+    person_id: i64,
+    asset_ids: Vec<i64>,
+) -> Result<RemoveFacesResult, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let (removed, errors) = remove_faces_from_person(&conn, person_id, &asset_ids);
+    Ok(RemoveFacesResult { removed, errors })
+}
+
+#[derive(Serialize)]
+pub struct AssetPerson {
+    pub face_id: i64,
+    pub person_id: Option<i64>,
+    pub person_name: Option<String>,
+    pub bbox: String,
+    pub confidence: f64,
+}
+
+#[tauri::command]
+pub fn list_asset_persons(
+    state: State<'_, AppState>,
+    asset_id: i64,
+) -> Result<Vec<AssetPerson>, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.person_id, p.name, f.bbox, f.confidence FROM faces f \
+         LEFT JOIN persons p ON p.id = f.person_id \
+         WHERE f.asset_id = ?1 AND f.ignored = 0 ORDER BY f.id",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![asset_id], |r| Ok(AssetPerson {
+        face_id: r.get(0)?, person_id: r.get(1)?, person_name: r.get(2)?,
+        bbox: r.get(3)?, confidence: r.get(4)?,
+    })).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// 改派人脸到其他人物（清除 ignored 标记）。
+#[tauri::command]
+pub fn assign_face_to_person(
+    state: State<'_, AppState>,
+    face_id: i64,
+    person_id: i64,
+) -> Result<bool, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let exists: i64 = conn.query_row("SELECT COUNT(*) FROM persons WHERE id = ?1", params![person_id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if exists == 0 { return err(format!("人物不存在: {}", person_id)); }
+    let n = conn.execute(
+        "UPDATE faces SET person_id = ?1, ignored = 0, removed_person_id = NULL WHERE id = ?2",
+        params![person_id, face_id],
+    ).map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
+// ---------------------------------------------------------------------------
+// XMP / 导出 / 备份 / 打开所在文件夹 / 文件夹管理
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct WriteXmpResult {
+    pub written: i64,
+    pub errors: Vec<String>,
+}
+
+#[tauri::command]
+pub fn write_xmp(state: State<'_, AppState>, ids: Vec<i64>) -> Result<WriteXmpResult, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let mut written = 0i64;
+    let mut errors = Vec::new();
+    for id in ids {
+        let asset = match db::get_asset_by_id(&conn, id) {
+            Ok(Some(a)) => a,
+            _ => {
+                errors.push(format!("资产 {} 不存在", id));
+                continue;
+            }
+        };
+        if asset.deleted_at.is_some() {
+            errors.push(format!("{}: 已在最近删除中，请先恢复", asset.filename));
+            continue;
+        }
+        let tags = db::tags_for_asset(&conn, id).unwrap_or_default();
+        let description = asset
+            .exif
+            .get("DateTimeOriginal")
+            .cloned()
+            .unwrap_or_default();
+        match crate::xmp::write_sidecar(&asset, &tags, &description) {
+            Ok(_) => written += 1,
+            Err(e) => errors.push(format!("{}: {}", asset.path, e)),
+        }
+    }
+    Ok(WriteXmpResult { written, errors })
+}
+
+#[derive(Serialize)]
+pub struct OkMessage {
+    pub ok: bool,
+    pub message: String,
+}
+
+#[tauri::command]
+pub fn export_library(state: State<'_, AppState>, path: String) -> Result<OkMessage, String> {
+    match crate::backup::export_library(&state, &path) {
+        Ok(msg) => Ok(OkMessage { ok: true, message: msg }),
+        Err(e) => Ok(OkMessage { ok: false, message: e }),
+    }
+}
+
+#[tauri::command]
+pub fn backup_library(state: State<'_, AppState>, path: String) -> Result<OkMessage, String> {
+    match crate::backup::backup_library(&state, &path) {
+        Ok(msg) => Ok(OkMessage { ok: true, message: msg }),
+        Err(e) => Ok(OkMessage { ok: false, message: e }),
+    }
+}
+
+#[tauri::command]
+pub fn open_in_folder(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let asset = get_asset_or_err(&conn, id)?;
+    let path = PathBuf::from(&asset.path);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let parent = path.parent().unwrap_or(Path::new("/"));
+    #[cfg(target_os = "windows")]
+    let result = std::process::Command::new("explorer")
+        .arg("/select,")
+        .arg(&path)
+        .status();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open")
+        .arg("-R")
+        .arg(&path)
+        .status();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open").arg(parent).status();
+    Ok(result.map(|s| s.success()).unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn get_folders(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT path FROM folders ORDER BY path")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn add_folder(state: State<'_, AppState>, path: String) -> Result<bool, String> {
+    if !Path::new(&path).is_dir() {
+        return Ok(false);
+    }
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let n = conn
+        .execute(
+            "INSERT OR IGNORE INTO folders (path) VALUES (?1)",
+            params![path],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
+#[tauri::command]
+pub fn remove_folder(state: State<'_, AppState>, path: String) -> Result<bool, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let n = conn
+        .execute("DELETE FROM folders WHERE path = ?1", params![path])
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
+
+#[cfg(test)]
+mod recently_deleted_tests {
+    use super::*;
+    use crate::db::{self, NewAsset};
+
+    fn setup(name: &str) -> (rusqlite::Connection, std::path::PathBuf, Vec<i64>, Vec<std::path::PathBuf>) {
+        let base = std::env::temp_dir().join(format!("picnest-trash-test-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src"); let lib = base.join("lib");
+        std::fs::create_dir_all(&src).unwrap(); std::fs::create_dir_all(lib.join("thumbs/small")).unwrap();
+        std::fs::create_dir_all(lib.join("thumbs/large")).unwrap();
+        db::init_db(&lib.join("library.db")).unwrap();
+        let mut conn = db::connect_path(&lib.join("library.db")).unwrap();
+        let mut paths = Vec::new(); let mut assets = Vec::new();
+        for i in 0..3 {
+            let p = src.join(format!("photo{}.jpg", i));
+            std::fs::write(&p, b"fake-jpeg").unwrap(); paths.push(p.clone());
+            assets.push(NewAsset { path: p.to_string_lossy().to_string(), filename: format!("photo{}.jpg", i),
+                format: "jpg".into(), kind: "image".into(), size: 9, width: 10, height: 10, duration: 0.0,
+                taken_at: None, mtime: 1700000000, sha256: Some(format!("{:064}", i)), phash: None, exif_json: "{}".into() });
+        }
+        let ids = db::insert_assets_batch(&mut conn, &assets).unwrap();
+        // 标签+评分+收藏，验证恢复保留
+        conn.execute("INSERT INTO tags (name, color) VALUES ('家人','#007AFF')", []).unwrap();
+        let tag_id = conn.last_insert_rowid();
+        conn.execute("INSERT INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)", params![ids[0], tag_id]).unwrap();
+        conn.execute("UPDATE assets SET rating=5, favorite=1 WHERE id=?1", params![ids[0]]).unwrap();
+        for id in &ids {
+            std::fs::write(crate::thumbs::small_path(&lib, *id), b"t").unwrap();
+            std::fs::write(crate::thumbs::large_path(&lib, *id), b"t").unwrap();
+        }
+        (conn, lib, ids, paths)
+    }
+    fn count(conn: &rusqlite::Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn soft_delete_restore_and_list_exclusion() {
+        let (conn, lib, ids, paths) = setup("soft");
+        let (deleted, errors) = soft_delete_assets(&conn, &[ids[0]], "2026-12-10T00:00:00");
+        assert_eq!((deleted, errors.len()), (1, 0));
+        // 原文件与缩略图不动
+        assert!(paths[0].exists());
+        assert!(crate::thumbs::small_path(&lib, ids[0]).exists());
+        // 正常列表排除、最近删除只含已删
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM assets WHERE deleted_at IS NULL"), 2);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM assets WHERE deleted_at IS NOT NULL"), 1);
+        // 重扫 upsert 不复活（insert_assets_batch 不清 deleted_at）
+        let mut conn2 = db::connect_path(&lib.join("library.db")).unwrap();
+        let again = vec![NewAsset { path: paths[0].to_string_lossy().to_string(), filename: "photo0.jpg".into(),
+            format: "jpg".into(), kind: "image".into(), size: 9, width: 10, height: 10, duration: 0.0,
+            taken_at: None, mtime: 1700000001, sha256: Some(format!("{:064}", 0)), phash: None, exif_json: "{}".into() }];
+        db::insert_assets_batch(&mut conn2, &again).unwrap();
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM assets WHERE deleted_at IS NOT NULL"), 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM assets"), 3, "no duplicate row");
+        // 恢复：标签评分收藏保留
+        let (restored, errors) = restore_assets(&conn, &[ids[0]]);
+        assert_eq!((restored, errors.len()), (1, 0));
+        let a = db::get_asset_by_id(&conn, ids[0]).unwrap().unwrap();
+        assert!(a.deleted_at.is_none() && a.rating == 5 && a.favorite);
+        assert_eq!(db::tags_for_asset(&conn, ids[0]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn permanent_delete_only_from_trash_and_failure_keeps_record() {
+        let (conn, lib, ids, paths) = setup("perm");
+        // 未软删不能彻底删除
+        let (d, e) = permanent_delete_assets(&conn, &lib, &[ids[1]], &|p| std::fs::remove_file(p).map_err(|x| x.to_string()));
+        assert_eq!(d, 0); assert_eq!(e.len(), 1); assert!(paths[1].exists());
+        soft_delete_assets(&conn, &[ids[1], ids[2]], "2026-12-10T00:00:00");
+        // 回收站失败：保留库记录与文件
+        let (d, e) = permanent_delete_assets(&conn, &lib, &[ids[1]], &|_| Err("trash full".into()));
+        assert_eq!(d, 0); assert_eq!(e.len(), 1);
+        assert!(db::get_asset_by_id(&conn, ids[1]).unwrap().is_some());
+        assert!(paths[1].exists());
+        // 成功：文件删、库记录删、缩略图删
+        let (d, e) = permanent_delete_assets(&conn, &lib, &[ids[2]], &|p| std::fs::remove_file(p).map_err(|x| x.to_string()));
+        assert_eq!((d, e.len()), (1, 0));
+        assert!(!paths[2].exists());
+        assert!(db::get_asset_by_id(&conn, ids[2]).unwrap().is_none());
+        assert!(!crate::thumbs::small_path(&lib, ids[2]).exists());
+    }
+
+    #[test]
+    fn purge_expired_after_30_days() {
+        let (conn, lib, ids, paths) = setup("purge");
+        soft_delete_assets(&conn, &[ids[0]], "2026-11-01T00:00:00"); // 39天前（相对cutoff）
+        soft_delete_assets(&conn, &[ids[1]], "2026-12-09T00:00:00"); // 未过期
+        let (d, e) = purge_expired_deleted(&conn, &lib, "2026-11-10T00:00:00",
+            &|p| std::fs::remove_file(p).map_err(|x| x.to_string()));
+        assert_eq!((d, e.len()), (1, 0));
+        assert!(!paths[0].exists() && paths[1].exists());
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM assets WHERE deleted_at IS NOT NULL"), 1);
+    }
+
+    #[test]
+    fn migration_adds_deleted_at_to_old_db() {
+        let dir = std::env::temp_dir().join(format!("picnest-old-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE assets (id INTEGER PRIMARY KEY, path TEXT UNIQUE, filename TEXT); INSERT INTO assets VALUES (1,'/tmp/a.jpg','a.jpg');").unwrap();
+        }
+        // init_db 建其余表 + 迁移补列（旧 assets 表缺很多列时 SCHEMA 的 CREATE IF NOT EXISTS 不会改它，
+        // 故这里只验证 migrate 本身）
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        db::migrate(&conn).unwrap();
+        db::migrate(&conn).unwrap(); // 幂等
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM assets WHERE deleted_at IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn list_asset_ids_covers_full_filter_beyond_page() {
+        let (conn, lib, ids, _paths) = setup("ids");
+        soft_delete_assets(&conn, &[ids[2]], "2026-12-10T00:00:00");
+        let state = crate::AppState::new(lib.clone());
+        // 正常视图全选：排除最近删除
+        let all = list_assets_impl(&state, AssetFilter { limit: Some(100_000), ..Default::default() }, 100_000).unwrap();
+        assert_eq!(all.total, 2);
+        assert_eq!(all.items.len(), 2);
+        // 最近删除全选
+        let trash = list_assets_impl(&state, AssetFilter { deleted_only: Some(true), limit: Some(100_000), ..Default::default() }, 100_000).unwrap();
+        assert_eq!(trash.items.iter().map(|a| a.id).collect::<Vec<_>>(), vec![ids[2]]);
+        // 移动同名冲突不覆盖
+        let dir = lib.join("dest"); std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("photo0.jpg"); std::fs::write(&existing, b"keep-me").unwrap();
+        let src = std::path::PathBuf::from(db::get_asset_by_id(&conn, ids[0]).unwrap().unwrap().path);
+        let r = move_file_cross_device(&src, &existing);
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+        assert!(src.exists());
+    }
+
+    #[test]
+    fn remove_from_person_excludes_from_person_queries() {
+        let (conn, _lib, ids, paths) = setup("face-remove");
+        conn.execute("INSERT INTO persons (name) VALUES ('妈妈')", []).unwrap();
+        let pid = conn.last_insert_rowid();
+        for id in &ids[..2] {
+            conn.execute(
+                "INSERT INTO faces (asset_id, bbox, person_id, confidence) VALUES (?1, '{}', ?2, 0.95)",
+                params![id, pid],
+            ).unwrap();
+        }
+        let person_assets = |c: &rusqlite::Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM assets WHERE id IN (SELECT asset_id FROM faces WHERE person_id = ?1 AND ignored = 0) AND deleted_at IS NULL",
+                params![pid], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(person_assets(&conn), 2);
+        let (removed, errors) = remove_faces_from_person(&conn, pid, &[ids[0]]);
+        assert_eq!((removed, errors.len()), (1, 0));
+        assert_eq!(person_assets(&conn), 1, "removed photo no longer under person");
+        assert!(paths[0].exists(), "photo file untouched");
+        // ignored 标记保留，供重跑检测防复活
+        let ignored = crate::ai::load_ignored_faces(&conn, ids[0]);
+        assert_eq!(ignored.len(), 1);
+        assert_eq!(ignored[0].removed_person_id, Some(pid));
+        // 重复移除报错不误伤
+        let (removed, errors) = remove_faces_from_person(&conn, pid, &[ids[0]]);
+        assert_eq!(removed, 0); assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn ai_tag_filter_counts_and_search() {
+        let (conn, lib, ids, _paths) = setup("ai-tag");
+        conn.execute("UPDATE assets SET ai_tags = '[\"风景\",\"旅行\"]' WHERE id = ?1", params![ids[0]]).unwrap();
+        conn.execute("UPDATE assets SET ai_tags = '[\"风景\"]' WHERE id = ?1", params![ids[1]]).unwrap();
+        conn.execute("UPDATE assets SET ai_tags = '[\"美食\"]' WHERE id = ?1", params![ids[2]]).unwrap();
+        // 计数
+        let counts = ai_tag_counts(&conn).unwrap();
+        assert_eq!(counts.iter().map(|c| (c.name.as_str(), c.count)).collect::<Vec<_>>(),
+                   vec![("风景", 2), ("旅行", 1), ("美食", 1)]);
+        let state = crate::AppState::new(lib.clone());
+        // ai_tag 过滤（全选 id 同路径）
+        let out = list_assets_impl(&state, AssetFilter { ai_tag: Some("风景".into()), limit: Some(100_000), ..Default::default() }, 100_000).unwrap();
+        assert_eq!(out.total, 2);
+        // 搜索命中 ai_tags（文件名不含“风景”）
+        let out = list_assets_impl(&state, AssetFilter { query: Some("风景".into()), ..Default::default() }, 1000).unwrap();
+        assert_eq!(out.total, 2, "search should match ai_tags");
+        // 最近删除排除：删掉一张风景后计数与过滤都减少
+        soft_delete_assets(&conn, &[ids[0]], "2026-12-10T00:00:00");
+        let counts = ai_tag_counts(&conn).unwrap();
+        assert_eq!(counts.iter().find(|c| c.name == "风景").unwrap().count, 1);
+        let out = list_assets_impl(&state, AssetFilter { ai_tag: Some("风景".into()), ..Default::default() }, 1000).unwrap();
+        assert_eq!(out.total, 1);
+    }
+}
+

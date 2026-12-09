@@ -1,0 +1,159 @@
+//! PicNest 图巢 — Rust 后端入口。
+//!
+//! 只负责后端：Tauri commands、SQLite 索引、扫描/缩略图/哈希/视频/AI/监听。
+//! 前端在 `../src/`，后端不得修改前端文件。
+
+pub mod ai;
+pub mod backup;
+pub mod commands;
+pub mod db;
+pub mod hash;
+pub mod scanner;
+pub mod thumbs;
+pub mod video;
+pub mod watcher;
+pub mod xmp;
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use tauri::Manager;
+
+/// 扫描进度（前端轮询 `get_scan_progress`）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ScanProgress {
+    pub phase: String,
+    pub done: u64,
+    pub total: u64,
+    pub added: u64,
+    pub updated: u64,
+    pub skipped: u64,
+    pub running: bool,
+}
+
+/// 全局应用状态：库目录 + 数据库路径 + 扫描进度。
+pub struct AppState {
+    pub library_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub progress: Mutex<ScanProgress>,
+}
+
+impl AppState {
+    pub fn new(library_dir: PathBuf) -> Self {
+        let db_path = library_dir.join("library.db");
+        Self {
+            library_dir,
+            db_path,
+            progress: Mutex::new(ScanProgress::default()),
+        }
+    }
+
+    pub fn models_dir(&self) -> PathBuf {
+        self.library_dir.join("models")
+    }
+
+    pub fn thumbs_dir(&self) -> PathBuf {
+        self.library_dir.join("thumbs")
+    }
+
+    pub fn exports_dir(&self) -> PathBuf {
+        self.library_dir.join("exports")
+    }
+}
+
+/// 库目录解析：环境变量 PICNEST_DATA_DIR 优先（便于测试），
+/// 否则用 Tauri app_data_dir/picnest。
+pub fn resolve_library_dir(app: &tauri::AppHandle) -> PathBuf {
+    if let Ok(d) = std::env::var("PICNEST_DATA_DIR") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    app.path()
+        .app_data_dir()
+        .map(|p| p.join("picnest"))
+        .unwrap_or_else(|_| PathBuf::from("picnest"))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_shell::init())
+        .setup(|app| {
+            let library_dir = resolve_library_dir(app.handle());
+            for sub in ["", "thumbs/small", "thumbs/large", "models", "exports"] {
+                let _ = std::fs::create_dir_all(library_dir.join(sub));
+            }
+            let db_path = library_dir.join("library.db");
+            db::init_db(&db_path).map_err(|e| anyhow_err(&e.to_string()))?;
+            let state = AppState::new(library_dir.clone());
+            // 启动清理超过30天的最近删除（移入系统回收站；失败保留记录）
+            let (purged, purge_errors) = commands::purge_expired_on_startup(&state);
+            if purged > 0 || !purge_errors.is_empty() {
+                eprintln!("[picnest] 最近删除过期清理 {} 项，错误 {:?}", purged, purge_errors);
+            }
+            // 文件监听失败不崩溃：watcher 内部自行吞错并重试。
+            watcher::start_watcher(library_dir, db_path);
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_library_stats,
+            commands::list_assets,
+            commands::list_asset_ids,
+            commands::get_asset,
+            commands::import_folders,
+            commands::get_scan_progress,
+            commands::list_tags,
+            commands::create_tag,
+            commands::delete_tag,
+            commands::set_rating,
+            commands::set_favorite,
+            commands::set_color,
+            commands::add_tags_to_asset,
+            commands::remove_tag_from_asset,
+            commands::list_asset_tags,
+            commands::batch_tag,
+            commands::batch_move,
+            commands::batch_rename,
+            commands::batch_delete,
+            commands::restore_deleted,
+            commands::permanent_delete,
+            commands::empty_recently_deleted,
+            commands::find_duplicates,
+            commands::list_ai_tags,
+            commands::list_smart_folders,
+            commands::create_smart_folder,
+            commands::delete_smart_folder,
+            commands::get_ai_status,
+            commands::download_model,
+            commands::classify_assets,
+            commands::detect_faces,
+            commands::list_persons,
+            commands::rename_person,
+            commands::merge_persons,
+            commands::split_person,
+            commands::search_person_assets,
+            commands::write_xmp,
+            commands::export_library,
+            commands::backup_library,
+            commands::open_in_folder,
+            commands::get_folders,
+            commands::add_folder,
+            commands::remove_folder,
+            commands::list_faces,
+            commands::remove_from_person,
+            commands::list_asset_persons,
+            commands::assign_face_to_person,
+            commands::save_ai_labels,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running PicNest application");
+}
+
+fn anyhow_err(msg: &str) -> Box<dyn std::error::Error> {
+    Box::new(std::io::Error::new(std::io::ErrorKind::Other, msg.to_string()))
+}
