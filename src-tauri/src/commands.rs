@@ -281,16 +281,19 @@ pub fn list_assets_impl(
         let mut vals = values.clone();
         if use_fts {
             if let Some(fq) = &fts_query {
-                c.push_str(" AND (id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?) OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?))");
+                c.push_str(" AND (id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?) OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?) OR ocr_text LIKE ?)");
                 vals.push(Value::from(fq.clone()));
                 let q = filter.query.as_deref().unwrap_or("").trim();
-                vals.push(Value::from(format!("%{}%", q.replace(['%', '_'], ""))));
+                let like = format!("%{}%", q.replace(['%', '_'], ""));
+                vals.push(Value::from(like.clone()));
+                vals.push(Value::from(like));
             }
         } else if let Some(q) = &filter.query {
             let q = q.trim();
             if !q.is_empty() {
-                c.push_str(" AND (filename LIKE ? OR path LIKE ? OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?))");
+                c.push_str(" AND (filename LIKE ? OR path LIKE ? OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?) OR ocr_text LIKE ?)");
                 let like = format!("%{}%", q.replace(['%', '_'], ""));
+                vals.push(Value::from(like.clone()));
                 vals.push(Value::from(like.clone()));
                 vals.push(Value::from(like.clone()));
                 vals.push(Value::from(like));
@@ -1073,25 +1076,10 @@ pub struct DownloadResult {
     pub message: String,
 }
 
-#[tauri::command]
-pub fn download_model(state: State<'_, AppState>, kind: String) -> Result<DownloadResult, String> {
-    let (url, filename) = match kind.as_str() {
-        "clip" => (CLIP_DOWNLOAD_URL, ai::CLIP_MODEL_FILE),
-        "face" => (FACE_DET_DOWNLOAD_URL, ai::FACE_DET_MODEL_FILE),
-        _ => {
-            return Ok(DownloadResult {
-                ok: false,
-                message: format!("未知的模型类型: {}（仅支持 clip / face）", kind),
-            })
-        }
-    };
+/// 下载单个模型文件到 models/（临时文件 + 大小校验 + 原子改名）。返回字节数。
+fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, String> {
     let dir = state.models_dir();
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return Ok(DownloadResult {
-            ok: false,
-            message: format!("创建 models 目录失败: {}", e),
-        });
-    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 models 目录失败: {}", e))?;
     let target = dir.join(filename);
     let tmp = dir.join(format!("{}.download", filename));
     let agent = ureq::Agent::config_builder()
@@ -1108,38 +1096,91 @@ pub fn download_model(state: State<'_, AppState>, kind: String) -> Result<Downlo
     match result {
         Ok(()) => {
             let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-            if size < 10_000 {
+            if size < 1_000 {
                 let _ = std::fs::remove_file(&tmp);
-                return Ok(DownloadResult {
-                    ok: false,
-                    message: format!("下载文件过小（{} 字节），可能下载到了错误页面", size),
-                });
+                return Err(format!(
+                    "下载文件过小（{} 字节），可能下载到了错误页面",
+                    size
+                ));
             }
-            if let Err(e) = std::fs::rename(&tmp, &target) {
+            std::fs::rename(&tmp, &target).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);
-                return Ok(DownloadResult {
-                    ok: false,
-                    message: format!("保存模型失败: {}", e),
-                });
-            }
-            Ok(DownloadResult {
-                ok: true,
-                message: format!(
-                    "已下载 {}（{} 字节）到 {}",
-                    filename,
-                    size,
-                    target.display()
-                ),
-            })
+                format!("保存模型失败: {}", e)
+            })?;
+            Ok(size)
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
-            Ok(DownloadResult {
-                ok: false,
-                message: format!("下载失败: {}", e),
-            })
+            Err(format!("下载失败: {}", e))
         }
     }
+}
+
+#[tauri::command]
+pub fn download_model(state: State<'_, AppState>, kind: String) -> Result<DownloadResult, String> {
+    // kind -> [(url, filename)]；ocr 需检测+识别+字典三件套
+    let files: Vec<(&str, &str)> = match kind.as_str() {
+        "clip" => vec![(CLIP_DOWNLOAD_URL, ai::CLIP_MODEL_FILE)],
+        "face" => vec![(FACE_DET_DOWNLOAD_URL, ai::FACE_DET_MODEL_FILE)],
+        "ocr" => vec![
+            (crate::ocr::OCR_DET_URL, crate::ocr::OCR_DET_FILE),
+            (crate::ocr::OCR_REC_URL, crate::ocr::OCR_REC_FILE),
+            (crate::ocr::OCR_KEYS_URL, crate::ocr::OCR_KEYS_FILE),
+        ],
+        _ => {
+            return Ok(DownloadResult {
+                ok: false,
+                message: format!("未知的模型类型: {}（仅支持 clip / face / ocr）", kind),
+            })
+        }
+    };
+    let mut total = 0u64;
+    let mut names = Vec::new();
+    for (url, filename) in files {
+        match download_one(&state, url, filename) {
+            Ok(size) => {
+                total += size;
+                names.push(filename.to_string());
+            }
+            Err(e) => {
+                return Ok(DownloadResult {
+                    ok: false,
+                    message: format!("{} 下载失败: {}（已下载: {}）", filename, e, names.join(", ")),
+                })
+            }
+        }
+    }
+    Ok(DownloadResult {
+        ok: true,
+        message: format!(
+            "已下载 {}（共 {} 字节）到 {}",
+            names.join(", "),
+            total,
+            state.models_dir().display()
+        ),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// OCR 文字搜索
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_ocr_status(state: State<'_, AppState>) -> Result<crate::ocr::OcrStatus, String> {
+    Ok(crate::ocr::ocr_status(&state))
+}
+
+#[tauri::command]
+pub fn run_ocr_index(
+    state: State<'_, AppState>,
+    ids: Option<Vec<i64>>,
+) -> Result<crate::ocr::OcrIndexResult, String> {
+    Ok(crate::ocr::run_ocr_index(&state, ids))
+}
+
+#[tauri::command]
+pub fn clear_ocr_index(state: State<'_, AppState>) -> Result<i64, String> {
+    crate::ocr::clear_ocr_index(&state)
 }
 
 #[tauri::command]

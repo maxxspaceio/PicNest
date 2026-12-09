@@ -34,6 +34,8 @@ pub struct Asset {
     pub thumb_large: Option<String>,
     pub missing: bool,
     pub deleted_at: Option<String>,
+    /// OCR 识别文本（已脱敏）；None=未索引，Some("")=已索引无文字
+    pub ocr_text: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -156,7 +158,8 @@ CREATE TABLE IF NOT EXISTS assets (
     exif TEXT NOT NULL DEFAULT '{}',
     mtime INTEGER NOT NULL DEFAULT 0,
     missing INTEGER NOT NULL DEFAULT 0,
-    deleted_at TEXT
+    deleted_at TEXT,
+    ocr_text TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -254,6 +257,9 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
     if !cols.iter().any(|c| c == "deleted_at") {
         conn.execute("ALTER TABLE assets ADD COLUMN deleted_at TEXT", [])?;
     }
+    if !cols.iter().any(|c| c == "ocr_text") {
+        conn.execute("ALTER TABLE assets ADD COLUMN ocr_text TEXT", [])?;
+    }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_assets_deleted_at ON assets(deleted_at)",
         [],
@@ -321,11 +327,12 @@ pub fn asset_from_row(row: &rusqlite::Row) -> rusqlite::Result<Asset> {
         thumb_large: None,
         missing: row.get::<_, i64>("missing")? != 0,
         deleted_at: row.get("deleted_at")?,
+        ocr_text: row.get("ocr_text").unwrap_or(None),
     })
 }
 
 pub const ASSET_COLUMNS: &str = "id, path, filename, format, kind, size, width, height, \
-    duration, taken_at, created_at, rating, favorite, color, sha256, phash, ai_tags, exif, missing, deleted_at";
+    duration, taken_at, created_at, rating, favorite, color, sha256, phash, ai_tags, exif, missing, deleted_at, ocr_text";
 
 /// 批量 upsert：每 500 条一个事务提交。返回每条记录的 asset id（与输入顺序一致）。
 pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlResult<Vec<i64>> {
@@ -342,7 +349,7 @@ pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlRes
                  ON CONFLICT(path) DO UPDATE SET filename=excluded.filename, format=excluded.format, \
                  kind=excluded.kind, size=excluded.size, width=excluded.width, height=excluded.height, \
                  duration=excluded.duration, taken_at=excluded.taken_at, mtime=excluded.mtime, \
-                 sha256=excluded.sha256, phash=excluded.phash, exif=excluded.exif, missing=0 /* deleted_at 不动：最近删除中的文件重扫不复活 */",
+                 sha256=excluded.sha256, phash=excluded.phash, exif=excluded.exif, missing=0, ocr_text=NULL /* 文件已变更，OCR 索引失效待重跑；deleted_at 不动：最近删除中的文件重扫不复活 */",
             )?;
             for a in &assets[offset..end] {
                 let created_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();

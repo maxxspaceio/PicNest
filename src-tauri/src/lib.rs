@@ -8,6 +8,7 @@ pub mod backup;
 pub mod commands;
 pub mod db;
 pub mod hash;
+pub mod ocr;
 pub mod scanner;
 pub mod thumbs;
 pub mod video;
@@ -149,6 +150,9 @@ pub fn run() {
             commands::list_asset_persons,
             commands::assign_face_to_person,
             commands::save_ai_labels,
+            commands::get_ocr_status,
+            commands::run_ocr_index,
+            commands::clear_ocr_index,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PicNest application");

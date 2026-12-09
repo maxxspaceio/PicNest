@@ -38,7 +38,9 @@ trash = "5"
 ndarray = "0.17"
 # ONNX Runtime: download-binaries 特性会在构建时下载官方预编译库。
 # 若构建机无法下载，见 ai.rs 顶部的说明：可用 feature 门控降级，但绝不删除依赖谎称已实现。
-ort = { version = "2.0.0-rc.15", features = ["download-binaries"] }
+# api-23 与随包分发的 ONNX Runtime 1.23.2 对齐：ort 默认 api-31 会在运行时
+# 因 "requested API version [31] is not available" 直接 panic（真实模型实测发现）。
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-native", "copy-dylibs", "api-23"] }
 ureq = { version = "3", features = ["rustls"] }
 
 [profile.dev]

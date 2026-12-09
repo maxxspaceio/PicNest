@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { api, formatSize, loadAiLabels, saveAiLabelsLocal, type AiStatus, type LibraryStats } from "../lib/api";
-import { Badge, Button, Input, Spinner } from "./ui";
+import { api, formatSize, loadAiLabels, saveAiLabelsLocal, type AiStatus, type LibraryStats, type OcrStatus } from "../lib/api";
+import { Badge, Button, ConfirmDialog, Input, Spinner } from "./ui";
 
 export default function SettingsView({ onError }: { onError: (msg: string) => void }) {
   const [ai, setAi] = useState<AiStatus | null>(null);
@@ -12,13 +12,18 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
   const [newLabel, setNewLabel] = useState("");
   const [classifyMsg, setClassifyMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [ocr, setOcr] = useState<OcrStatus | null>(null);
+  const [ocrMsg, setOcrMsg] = useState<string | null>(null);
+  const [ocrProgress, setOcrProgress] = useState<string | null>(null);
+  const [clearOcrOpen, setClearOcrOpen] = useState(false);
 
   const load = async () => {
     setLoading(true);
     try {
-      const [a, s] = await Promise.all([api.getAiStatus(), api.getLibraryStats()]);
+      const [a, s, o] = await Promise.all([api.getAiStatus(), api.getLibraryStats(), api.getOcrStatus()]);
       setAi(a);
       setStats(s);
+      setOcr(o);
     } catch (e) {
       onError(`加载设置失败：${String(e)}`);
     } finally {
@@ -31,12 +36,12 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const download = async (kind: "clip" | "face") => {
+  const download = async (kind: "clip" | "face" | "ocr") => {
     setDownloading(kind);
     try {
       const r = await api.downloadModel(kind);
       if (!r.ok) {
-        onError(`下载${kind === "clip" ? "CLIP" : "人脸"}模型失败：${r.message}`);
+        onError(`下载${kind === "clip" ? "CLIP" : kind === "face" ? "人脸" : "OCR"}模型失败：${r.message}`);
       }
       await load();
     } catch (e) {
@@ -181,6 +186,92 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
           {classifyMsg && (
             <p className="mb-3 rounded-lg bg-[#F5F5F7] p-2.5 text-xs text-[#86868B]">{classifyMsg}</p>
           )}
+        </section></div>
+
+
+        {/* OCR 文字搜索 */}
+        <div><h3 className="mb-1.5 px-1 text-xs font-medium uppercase tracking-[0.04em] text-[#86868B]">OCR 文字搜索</h3>
+        <section className="rounded-[10px] bg-white px-4 py-1">
+          <dl className="text-[13px]">
+            <div className="flex min-h-[44px] items-center justify-between gap-3 border-b border-black/[0.06] py-2 last:border-0">
+              <dt>PP-OCRv4 中文模型（检测+识别+字典，约 15.6MB）</dt>
+              <dd className="flex items-center gap-2">
+                {ocr?.model_available ? <Badge color="green">已下载</Badge> : <Badge color="orange">未下载</Badge>}
+                {!ocr?.model_available && (
+                  <Button size="sm" disabled={downloading !== null} onClick={() => download("ocr")}>
+                    {downloading === "ocr" ? "下载中…" : "下载"}
+                  </Button>
+                )}
+              </dd>
+            </div>
+            <div className="flex min-h-[44px] items-center justify-between gap-3 border-b border-black/[0.06] py-2 last:border-0">
+              <dt>已索引图片</dt>
+              <dd className="tabular-nums text-[#86868B]">{ocr ? `${ocr.indexed.toLocaleString()} / ${ocr.total_images.toLocaleString()}` : "—"}</dd>
+            </div>
+          </dl>
+          <p className="mt-3 border-t border-black/[0.06] pt-3 text-xs leading-relaxed text-[#86868B]">
+            {ocr?.note ?? ""} 索引后可在顶部搜索图片里的文字（如搜「银行卡」）；银行卡号、身份证号等长数字串脱敏后才存入索引，不存完整号码。索引增量运行，已识别的图片自动跳过。
+          </p>
+          <div className="flex flex-wrap items-center gap-2 border-t border-black/[0.06] py-3">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || !ocr?.model_available}
+              title={ocr?.model_available ? "" : "需先下载 OCR 模型"}
+              onClick={async () => {
+                setBusy(true);
+                setOcrMsg(null);
+                const timer = window.setInterval(async () => {
+                  try {
+                    const pr = await api.getScanProgress();
+                    if (pr.running && pr.phase.includes("OCR")) {
+                      setOcrProgress(`OCR 索引中：${pr.done.toLocaleString()} / ${pr.total.toLocaleString()}`);
+                    }
+                  } catch { /* 进度轮询失败不打断索引 */ }
+                }, 800);
+                try {
+                  const r = await api.runOcrIndex(null);
+                  setOcrMsg(r.errors.length > 0 ? `${r.message} 部分失败：${r.errors.slice(0, 3).join("；")}` : r.message);
+                  await load();
+                } catch (e) {
+                  onError(`OCR 索引失败：${String(e)}`);
+                } finally {
+                  window.clearInterval(timer);
+                  setOcrProgress(null);
+                  setBusy(false);
+                }
+              }}
+            >
+              运行 OCR 索引
+            </Button>
+            <Button size="sm" variant="outline" disabled={busy || !ocr || ocr.indexed === 0} onClick={() => setClearOcrOpen(true)}>
+              清除 OCR 索引
+            </Button>
+            {ocrProgress && <span className="text-xs tabular-nums text-[#86868B]">{ocrProgress}</span>}
+          </div>
+          {ocrMsg && <p className="mb-3 rounded-lg bg-[#F5F5F7] p-2.5 text-xs text-[#86868B]">{ocrMsg}</p>}
+          <ConfirmDialog
+            open={clearOcrOpen}
+            title="清除 OCR 索引"
+            message={<>确定清除全部 OCR 索引吗？已识别的图片文字将从搜索索引中移除，照片文件本身不受影响；之后可重新运行 OCR 索引。</>}
+            confirmLabel="清除索引"
+            destructive
+            busy={busy}
+            onCancel={() => setClearOcrOpen(false)}
+            onConfirm={async () => {
+              setBusy(true);
+              try {
+                const n = await api.clearOcrIndex();
+                setOcrMsg(`已清除 ${n.toLocaleString()} 条 OCR 索引。`);
+                setClearOcrOpen(false);
+                await load();
+              } catch (e) {
+                onError(`清除 OCR 索引失败：${String(e)}`);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          />
         </section></div>
 
         {/* AI 标签词表 */}

@@ -282,6 +282,13 @@ export default function DetailPanel({
           </div>
         )}
 
+        {asset.ocr_text && asset.ocr_text.trim() && (
+          <div>
+            <p className="mb-1.5 text-xs font-medium text-[#86868B]">图片文字（OCR）</p>
+            <p className="whitespace-pre-wrap break-all rounded-lg bg-[#F5F5F7] p-2.5 text-xs leading-relaxed text-[#1D1D1F]">{asset.ocr_text}</p>
+          </div>
+        )}
+
         <dl className="space-y-0 border-t border-black/[0.08] pt-1 text-xs">
           <Row k="类型" v={`${asset.kind} · ${asset.format.toUpperCase()}`} />
           <Row k="尺寸" v={`${asset.width} × ${asset.height}`} />

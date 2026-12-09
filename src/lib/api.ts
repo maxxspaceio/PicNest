@@ -29,6 +29,7 @@ export interface Asset {
   thumb_large: string | null; // absolute paths, use convertFileSrc
   missing: boolean;
   deleted_at: string | null;
+  ocr_text: string | null; // OCR 识别文本（已脱敏）；null=未索引
 }
 
 export interface Tag {
@@ -159,6 +160,21 @@ export interface DetectFacesResult {
   message: string;
 }
 
+export interface OcrStatus {
+  model_available: boolean;
+  indexed: number;
+  total_images: number;
+  note: string;
+}
+
+export interface OcrIndexResult {
+  indexed: number;
+  with_text: number;
+  skipped: number;
+  errors: string[];
+  message: string;
+}
+
 export interface DownloadModelResult {
   ok: boolean;
   message: string;
@@ -286,6 +302,10 @@ export const api = {
     invoke<boolean>("remove_folder", { path }),
   saveAiLabels: (labels: string[]) =>
     invoke<boolean>("save_ai_labels", { labels }),
+  getOcrStatus: () => invoke<OcrStatus>("get_ocr_status"),
+  runOcrIndex: (ids?: number[] | null) =>
+    invoke<OcrIndexResult>("run_ocr_index", { ids: ids ?? null }),
+  clearOcrIndex: () => invoke<number>("clear_ocr_index"),
 };
 
 // ---------- Helpers ----------

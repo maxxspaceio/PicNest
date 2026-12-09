@@ -84,3 +84,11 @@ interface ScanProgress { phase:string; done:number; total:number; added:number; 
 - list_assets 默认 limit 200，offset 分页；网格虚拟化（只渲染可视行）
 - 导入批量事务 500 条/提交；缩略图 rayon 线程池，线程数 = CPU核数-1（最少1）
 - 视频：ffprobe 取时长/分辨率；缩略图只取首帧；去重只用关键帧 phash（首帧+中间帧），不全帧
+
+## OCR 文字搜索（2026-12-10 追加）
+- Asset 增加 `ocr_text: string|null`（已脱敏；null=未索引）
+- `download_model(kind)` kind 增加 `ocr`（PP-OCRv4 检测+识别+字典三件套，约 15.6MB，HuggingFace webnn/PP-OCRv4-ONNX）
+- `get_ocr_status() -> { model_available, indexed, total_images, note }`
+- `run_ocr_index(ids?: number[]|null) -> { indexed, with_text, skipped, errors, message }`（增量：只处理 ocr_text IS NULL；进度走 get_scan_progress，phase="OCR 索引"）
+- `clear_ocr_index() -> number`
+- 顶部搜索 query 同时匹配 ocr_text
