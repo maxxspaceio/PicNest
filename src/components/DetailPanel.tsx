@@ -1,0 +1,345 @@
+import React, { useEffect, useState } from "react";
+import { api, formatDate, formatDuration, formatSize, thumbUrl, type Asset, type AssetPerson, type Person, type Tag } from "../lib/api";
+import { Badge, Button, ConfirmDialog, Stars } from "./ui";
+import { IconHeart, IconX } from "./icons";
+
+const COLOR_OPTIONS: { value: string | null; label: string; swatch: string }[] = [
+  { value: null, label: "无", swatch: "bg-white border" },
+  { value: "red", label: "红", swatch: "bg-red-500" },
+  { value: "orange", label: "橙", swatch: "bg-orange-500" },
+  { value: "green", label: "绿", swatch: "bg-green-500" },
+  { value: "blue", label: "蓝", swatch: "bg-blue-500" },
+  { value: "purple", label: "紫", swatch: "bg-purple-500" },
+];
+
+export default function DetailPanel({
+  asset,
+  tags,
+  assetTagIds,
+  onClose,
+  onChanged,
+  onError,
+  onAiTagClick,
+}: {
+  asset: Asset;
+  tags: Tag[];
+  /** tag ids currently attached to this asset (tracked by App via get_asset refresh) */
+  assetTagIds: number[];
+  onClose: () => void;
+  onChanged: (updated: Asset) => void;
+  onError: (msg: string) => void;
+  onAiTagClick?: (name: string) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [xmpOpen, setXmpOpen] = useState(false);
+  const [assetPersons, setAssetPersons] = useState<AssetPerson[]>([]);
+  const [allPersons, setAllPersons] = useState<Person[]>([]);
+  const [removeTarget, setRemoveTarget] = useState<AssetPerson | null>(null);
+  const [reassign, setReassign] = useState<Record<number, string>>({});
+  const loadPersons = async () => {
+    try {
+      const [ap, ps] = await Promise.all([api.listAssetPersons(asset.id), api.listPersons()]);
+      setAssetPersons(ap);
+      setAllPersons(ps);
+    } catch { setAssetPersons([]); }
+  };
+  useEffect(() => { loadPersons(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [asset.id]);
+  // 已挂标签从后端真实读取（list_asset_tags），刷新后也不丢失。
+  const [attachedIds, setAttachedIds] = useState<number[]>(assetTagIds);
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .listAssetTags(asset.id)
+      .then((ts) => {
+        if (!cancelled) setAttachedIds(ts.map((t) => t.id));
+      })
+      .catch(() => {
+        if (!cancelled) setAttachedIds(assetTagIds);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [asset.id]);
+  const largeUrl = thumbUrl(asset, true);
+  const attached = tags.filter((t) => attachedIds.includes(t.id));
+
+  const refresh = async () => {
+    try {
+      const updated = await api.getAsset(asset.id);
+      onChanged(updated);
+    } catch (e) {
+      onError(`刷新详情失败：${String(e)}`);
+    }
+  };
+
+  const mutate = async (fn: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await fn();
+      await refresh();
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const exifEntries = Object.entries(asset.exif ?? {});
+
+  return (
+    <aside className="flex h-full w-[320px] shrink-0 flex-col overflow-y-auto border-l border-black/[0.08] bg-white">
+      <div className="sticky top-0 z-10 flex items-center justify-between border-b border-black/[0.08] bg-white/80 px-4 py-3 backdrop-blur-xl">
+        <h2 className="truncate text-[13px] font-semibold">信息</h2>
+        <button onClick={onClose} className="flex h-6 w-6 items-center justify-center rounded-full bg-black/[0.06] text-[#86868B] transition hover:text-[#1D1D1F]" aria-label="关闭详情"><IconX size={12} /></button>
+      </div>
+
+      <div className="bg-[#F5F5F7] px-4 py-4">
+        {largeUrl ? (
+          <img src={largeUrl} alt={asset.filename} className="max-h-[300px] w-full rounded-lg object-contain" />
+        ) : (
+          <div className="flex h-40 items-center justify-center text-[13px] text-[#86868B]">无预览</div>
+        )}
+      </div>
+
+      <div className="space-y-5 p-4 text-[13px]">
+        <div>
+          <p className="break-all text-[15px] font-semibold tracking-tight">{asset.filename}</p>
+          <p className="mt-1 break-all text-xs leading-relaxed text-[#86868B]">{asset.path}</p>
+          {asset.missing && (
+            <p className="mt-1 text-xs text-[#FF9500]">文件离线（原路径不可访问）</p>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant={asset.favorite ? "default" : "outline"}
+            disabled={busy}
+            onClick={() => mutate(() => api.setFavorite(asset.id, !asset.favorite))}
+          >
+            <IconHeart size={13} filled={asset.favorite} />{asset.favorite ? "已收藏" : "收藏"}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={async () => {
+              try {
+                const ok = await api.openInFolder(asset.id);
+                if (!ok) onError("打开所在文件夹失败");
+              } catch (e) {
+                onError(`打开所在文件夹失败：${String(e)}`);
+              }
+            }}
+          >
+            打开所在文件夹
+          </Button>
+        </div>
+
+        <div>
+          <p className="mb-1.5 text-xs font-medium text-[#86868B]">评分</p>
+          <Stars
+            value={asset.rating}
+            onChange={(v) => mutate(() => api.setRating(asset.id, v))}
+          />
+        </div>
+
+        <div>
+          <p className="mb-1.5 text-xs font-medium text-[#86868B]">颜色标记</p>
+          <div className="flex gap-1.5">
+            {COLOR_OPTIONS.map((c) => (
+              <button
+                key={c.label}
+                type="button"
+                title={c.label}
+                onClick={() => mutate(() => api.setColor(asset.id, c.value))}
+                className={`h-6 w-6 rounded-full ${c.swatch} ${
+                  asset.color === c.value ? "ring-2 ring-[#007AFF] ring-offset-2" : "ring-1 ring-black/10"
+                }`}
+              />
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <p className="mb-1.5 text-xs font-medium text-[#86868B]">标签</p>
+          <div className="mb-2 flex flex-wrap gap-1.5">
+            {attached.length === 0 && <span className="text-xs text-[#86868B]">暂无标签</span>}
+            {attached.map((t) => (
+              <Badge
+                key={t.id}
+                color={t.color}
+                onRemove={() => {
+                  setAttachedIds((prev) => prev.filter((x) => x !== t.id));
+                  mutate(() => api.removeTagFromAsset(asset.id, t.id));
+                }}
+              >
+                {t.name}
+              </Badge>
+            ))}
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {tags
+              .filter((t) => !attachedIds.includes(t.id))
+              .map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => {
+                    setAttachedIds((prev) => [...prev, t.id]);
+                    mutate(() => api.addTagsToAsset(asset.id, [t.id]));
+                  }}
+                  className="rounded-full bg-black/[0.05] px-2.5 py-1 text-xs text-[#86868B] transition hover:text-[#007AFF]"
+                >
+                  {t.name}
+                </button>
+              ))}
+          </div>
+        </div>
+
+        {assetPersons.length > 0 && (
+          <div>
+            <p className="mb-1.5 text-xs font-medium text-[#86868B]">识别到的人物</p>
+            <div className="space-y-2">
+              {assetPersons.map((ap) => (
+                <div key={ap.face_id} className="rounded-[10px] bg-[#F5F5F7] p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="min-w-0 truncate text-[13px] font-medium">{ap.person_name ?? "未命名人物"}</span>
+                    <span className="shrink-0 text-xs tabular-nums text-[#86868B]">{Math.round(ap.confidence * 100)}%</span>
+                  </div>
+                  <div className="mt-2 flex items-center gap-1.5">
+                    <select
+                      value={reassign[ap.face_id] ?? ""}
+                      onChange={(e) => setReassign((m) => ({ ...m, [ap.face_id]: e.target.value }))}
+                      className="h-7 min-w-0 flex-1 rounded-full bg-white px-2 text-xs outline-none shadow-[inset_0_0_0_0.5px_rgba(0,0,0,0.12)]"
+                      aria-label="改派到其他人物"
+                    >
+                      <option value="">改派到…</option>
+                      {allPersons.filter((p) => p.id !== ap.person_id).map((p) => (
+                        <option key={p.id} value={p.id}>{p.name}</option>
+                      ))}
+                    </select>
+                    <Button size="sm" variant="outline" disabled={busy || !reassign[ap.face_id]}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          await api.assignFaceToPerson(ap.face_id, Number(reassign[ap.face_id]));
+                          await loadPersons();
+                          await refresh();
+                        } catch (e) { onError(`改派失败：${String(e)}`); }
+                        finally { setBusy(false); }
+                      }}>
+                      改派
+                    </Button>
+                    <Button size="sm" variant="outline" disabled={busy} onClick={() => setRemoveTarget(ap)}>
+                      不是他
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <ConfirmDialog
+              open={removeTarget !== null}
+              title="从此人物移除"
+              message={<>确定将这张照片从「{removeTarget?.person_name ?? "此人物"}」中移除吗？只解除人物关联，不会删除照片文件；之后重新运行人脸检测也不会自动加回此人物。</>}
+              confirmLabel="移除"
+              destructive
+              busy={busy}
+              onCancel={() => setRemoveTarget(null)}
+              onConfirm={async () => {
+                if (!removeTarget?.person_id) return;
+                setBusy(true);
+                try {
+                  const r = await api.removeFromPerson(removeTarget.person_id, [asset.id]);
+                  if (r.errors.length > 0) onError(`移除部分失败：${r.errors.join("; ")}`);
+                  setRemoveTarget(null);
+                  await loadPersons();
+                  await refresh();
+                } catch (e) { onError(`移除失败：${String(e)}`); }
+                finally { setBusy(false); }
+              }}
+            />
+          </div>
+        )}
+
+        {asset.ai_tags.length > 0 && (
+          <div>
+            <p className="mb-1.5 text-xs font-medium text-[#86868B]">AI 标签</p>
+            <div className="flex flex-wrap gap-1.5">
+              {asset.ai_tags.map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => onAiTagClick?.(t)}
+                  title={`查看 AI 标签「${t}」的全部素材`}
+                  className="transition hover:opacity-70"
+                >
+                  <Badge color="indigo">{t}</Badge>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <dl className="space-y-0 border-t border-black/[0.08] pt-1 text-xs">
+          <Row k="类型" v={`${asset.kind} · ${asset.format.toUpperCase()}`} />
+          <Row k="尺寸" v={`${asset.width} × ${asset.height}`} />
+          <Row k="大小" v={formatSize(asset.size)} />
+          {asset.duration > 0 && <Row k="时长" v={formatDuration(asset.duration)} />}
+          <Row k="拍摄时间" v={formatDate(asset.taken_at)} />
+          <Row k="导入时间" v={formatDate(asset.created_at)} />
+          {asset.sha256 && <Row k="SHA256" v={`${asset.sha256.slice(0, 16)}…`} />}
+          {asset.phash && <Row k="pHash" v={asset.phash} />}
+        </dl>
+
+        {exifEntries.length > 0 && (
+          <div>
+            <p className="mb-1.5 text-xs font-medium text-[#86868B]">EXIF</p>
+            <dl className="space-y-1 text-xs">
+              {exifEntries.map(([k, v]) => (
+                <Row key={k} k={k} v={v} />
+              ))}
+            </dl>
+          </div>
+        )}
+
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => setXmpOpen(true)}
+        >
+          写回 XMP sidecar
+        </Button>
+        <ConfirmDialog
+          open={xmpOpen}
+          title="写回 XMP"
+          message={<>确定为「{asset.filename}」写回 XMP sidecar 吗？将在原文件旁生成或覆盖同名 .xmp 文件，原照片/视频本身不会被修改。</>}
+          confirmLabel="写回 XMP"
+          busy={busy}
+          onCancel={() => setXmpOpen(false)}
+          onConfirm={async () => {
+            setBusy(true);
+            try {
+              const r = await api.writeXmp([asset.id]);
+              if (r.errors.length > 0) onError(`写 XMP 部分失败：${r.errors.join("; ")}`);
+              setXmpOpen(false);
+            } catch (e) {
+              onError(`写 XMP 失败：${String(e)}`);
+            } finally { setBusy(false); }
+          }}
+        />
+      </div>
+    </aside>
+  );
+}
+
+function Row({ k, v }: { k: string; v: string }) {
+  return (
+    <div className="flex justify-between gap-3 border-b border-black/[0.05] py-[7px] last:border-0">
+      <dt className="shrink-0 text-[#86868B]">{k}</dt>
+      <dd className="break-all text-right tabular-nums text-[#1D1D1F]">{v}</dd>
+    </div>
+  );
+}
