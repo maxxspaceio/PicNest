@@ -1,0 +1,288 @@
+import React, { useEffect, useState } from "react";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { api, formatSize, loadAiLabels, saveAiLabelsLocal, type AiStatus, type LibraryStats } from "../lib/api";
+import { Badge, Button, Input, Spinner } from "./ui";
+
+export default function SettingsView({ onError }: { onError: (msg: string) => void }) {
+  const [ai, setAi] = useState<AiStatus | null>(null);
+  const [stats, setStats] = useState<LibraryStats | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [downloading, setDownloading] = useState<string | null>(null);
+  const [labels, setLabels] = useState<string[]>(() => loadAiLabels());
+  const [newLabel, setNewLabel] = useState("");
+  const [classifyMsg, setClassifyMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const [a, s] = await Promise.all([api.getAiStatus(), api.getLibraryStats()]);
+      setAi(a);
+      setStats(s);
+    } catch (e) {
+      onError(`加载设置失败：${String(e)}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const download = async (kind: "clip" | "face") => {
+    setDownloading(kind);
+    try {
+      const r = await api.downloadModel(kind);
+      if (!r.ok) {
+        onError(`下载${kind === "clip" ? "CLIP" : "人脸"}模型失败：${r.message}`);
+      }
+      await load();
+    } catch (e) {
+      onError(`下载模型失败：${String(e)}`);
+    } finally {
+      setDownloading(null);
+    }
+  };
+
+  const persistLabels = async (next: string[]) => {
+    setLabels(next);
+    saveAiLabelsLocal(next);
+    try {
+      const ok = await api.saveAiLabels(next);
+      if (!ok) onError("保存 AI 标签词表到后端失败（已保存到本地，分类时可能仍用旧词表）。");
+    } catch (e) {
+      onError(`保存 AI 标签词表失败：${String(e)}（已保存到本地）`);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="flex h-full items-center justify-center">
+        <Spinner label="正在加载设置…" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-full overflow-y-auto bg-[#F5F5F7] px-6 py-5">
+      <h2 className="mb-5 text-[22px] font-semibold tracking-tight">设置</h2>
+      <div className="max-w-2xl space-y-7">
+        {/* AI 模型状态 */}
+        <div><h3 className="mb-1.5 px-1 text-xs font-medium uppercase tracking-[0.04em] text-[#86868B]">AI 模型</h3>
+        <section className="rounded-[10px] bg-white px-4 py-1">
+          <dl className="text-[13px]">
+            <div className="flex min-h-[44px] items-center justify-between gap-3 border-b border-black/[0.06] py-2 last:border-0">
+              <dt>CLIP 分类模型（ViT-B/32，约 350MB）</dt>
+              <dd className="flex items-center gap-2">
+                {ai?.clip_available ? (
+                  <Badge color="green">已下载</Badge>
+                ) : (
+                  <Badge color="orange">未下载</Badge>
+                )}
+                {!ai?.clip_available && (
+                  <Button
+                    size="sm"
+                    disabled={downloading !== null}
+                    onClick={() => download("clip")}
+                  >
+                    {downloading === "clip" ? "下载中…" : "下载"}
+                  </Button>
+                )}
+              </dd>
+            </div>
+            <div className="flex min-h-[44px] items-center justify-between gap-3 border-b border-black/[0.06] py-2 last:border-0">
+              <dt>人脸模型（检测 + 识别，约 100–250MB）</dt>
+              <dd className="flex items-center gap-2">
+                {ai?.face_available ? (
+                  <Badge color="green">已下载</Badge>
+                ) : (
+                  <Badge color="orange">未下载</Badge>
+                )}
+                {!ai?.face_available && (
+                  <Button
+                    size="sm"
+                    disabled={downloading !== null}
+                    onClick={() => download("face")}
+                  >
+                    {downloading === "face" ? "下载中…" : "下载"}
+                  </Button>
+                )}
+              </dd>
+            </div>
+            <div className="flex min-h-[44px] items-center justify-between gap-3 border-b border-black/[0.06] py-2 last:border-0">
+              <dt>ffmpeg（视频元数据 / 首帧缩略图）</dt>
+              <dd>{ai?.ffmpeg_available ? <Badge color="green">可用</Badge> : <Badge color="orange">不可用</Badge>}</dd>
+            </div>
+          </dl>
+          <p className="mt-3 border-t border-black/[0.06] pt-3 text-xs leading-relaxed text-[#86868B]">
+            模型目录：{ai?.models_dir ?? "—"}
+            {ai?.note ? ` · ${ai.note}` : ""}
+          </p>
+          {!ai?.clip_available && (
+            <p className="mt-2 rounded-lg bg-[#FFF7E8] p-2.5 text-xs leading-relaxed text-[#8A5A00]">
+              未下载 CLIP 模型时，自动分类为“启发式分类，非 CLIP”（按 EXIF / 文件名 / 尺寸 / 长宽比推断），结果仅供参考；可后台下载模型后重新分类。
+            </p>
+          )}
+          {!ai?.face_available && (
+            <p className="mt-2 rounded-lg bg-[#FFF7E8] p-2.5 text-xs leading-relaxed text-[#8A5A00]">
+              人脸模型未下载，可后台下载 / 跳过：未下载时人脸检测返回 0 张，不会编造人脸；跳过不影响浏览、标签与去重。
+            </p>
+          )}
+          <div className="flex flex-wrap gap-2 border-t border-black/[0.06] py-3">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                setClassifyMsg(null);
+                try {
+                  const r = await api.classifyAssets(null);
+                  setClassifyMsg(
+                    r.fallback
+                      ? `启发式分类，非 CLIP：已分类 ${r.classified} 项。${r.message}`
+                      : `CLIP 分类完成：${r.classified} 项。${r.message}`,
+                  );
+                } catch (e) {
+                  onError(`分类失败：${String(e)}`);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              对全部素材运行自动分类
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || !ai?.face_available}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const r = await api.detectFaces(null);
+                  setClassifyMsg(
+                    r.used_model
+                      ? `人脸检测完成：${r.faces} 张人脸。${r.message}`
+                      : `模型未下载：人脸检测返回 0 张。${r.message}`,
+                  );
+                } catch (e) {
+                  onError(`人脸检测失败：${String(e)}`);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              title={ai?.face_available ? "" : "需先下载人脸模型"}
+            >
+              运行人脸检测
+            </Button>
+          </div>
+          {classifyMsg && (
+            <p className="mb-3 rounded-lg bg-[#F5F5F7] p-2.5 text-xs text-[#86868B]">{classifyMsg}</p>
+          )}
+        </section></div>
+
+        {/* AI 标签词表 */}
+        <div><h3 className="mb-1.5 px-1 text-xs font-medium uppercase tracking-[0.04em] text-[#86868B]">自定义 AI 标签词表</h3>
+        <section className="rounded-[10px] bg-white p-4">
+          <p className="mb-3 text-xs leading-relaxed text-[#86868B]">
+            分类时使用的候选标签。保存在本地 localStorage（picnest.ai_labels），并同步写入后端 models/ai_labels.json。
+          </p>
+          <div className="mb-3 flex flex-wrap gap-1.5">
+            {labels.map((l) => (
+              <Badge
+                key={l}
+                color="indigo"
+                onRemove={() => persistLabels(labels.filter((x) => x !== l))}
+              >
+                {l}
+              </Badge>
+            ))}
+            {labels.length === 0 && <span className="text-xs text-[#86868B]">词表为空，将使用内置默认词表。</span>}
+          </div>
+          <div className="flex gap-2">
+            <Input className="flex-1"
+              value={newLabel}
+              onChange={(e) => setNewLabel(e.target.value)}
+              placeholder="输入新标签，回车添加"
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && newLabel.trim() && !labels.includes(newLabel.trim())) {
+                  persistLabels([...labels, newLabel.trim()]);
+                  setNewLabel("");
+                }
+              }}
+            />
+            <Button
+              variant="outline"
+              disabled={!newLabel.trim() || labels.includes(newLabel.trim())}
+              onClick={() => {
+                persistLabels([...labels, newLabel.trim()]);
+                setNewLabel("");
+              }}
+            >
+              添加
+            </Button>
+          </div>
+        </section></div>
+
+        {/* 库 / 缓存信息 */}
+        <div><h3 className="mb-1.5 px-1 text-xs font-medium uppercase tracking-[0.04em] text-[#86868B]">库与缓存</h3>
+        <section className="rounded-[10px] bg-white px-4 py-1">
+          {stats && (
+            <dl className="text-[13px]">
+              <div className="flex min-h-[40px] items-center justify-between border-b border-black/[0.06] py-2 last:border-0"><dt>素材总数</dt><dd className="tabular-nums text-[#86868B]">{stats.total}（图片 {stats.images} / 视频 {stats.videos}）</dd></div>
+              <div className="flex min-h-[40px] items-center justify-between border-b border-black/[0.06] py-2 last:border-0"><dt>占用体积</dt><dd className="tabular-nums text-[#86868B]">{formatSize(stats.total_size)}</dd></div>
+              <div className="flex min-h-[40px] items-center justify-between border-b border-black/[0.06] py-2 last:border-0"><dt>已扫描</dt><dd className="tabular-nums text-[#86868B]">{stats.scanned}</dd></div>
+              <div className="flex min-h-[40px] items-center justify-between border-b border-black/[0.06] py-2 last:border-0"><dt>标签 / 人物 / 重复组</dt><dd className="tabular-nums text-[#86868B]">{stats.tags} / {stats.persons} / {stats.duplicates}</dd></div>
+            </dl>
+          )}
+          <p className="border-t border-black/[0.06] py-3 text-xs leading-relaxed text-[#86868B]">
+            缩略图缓存：thumbs/small（256px，网格）与 thumbs/large（1024px，预览）两档，约 3–6GB / 3万张；
+            可配置缓存上限 + LRU 清理（后端实现后在此处提供清理入口）。
+          </p>
+          <div className="flex flex-wrap gap-2 border-t border-black/[0.06] py-3">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={async () => {
+                try {
+                  const path = await saveDialog({
+                    title: "导出库备份",
+                    defaultPath: "picnest-backup.zip",
+                  });
+                  if (!path) return;
+                  const r = await api.backupLibrary(path);
+                  if (!r.ok) onError(`备份失败：${r.message}`);
+                } catch (e) {
+                  onError(`备份失败：${String(e)}`);
+                }
+              }}
+            >
+              备份库
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={async () => {
+                try {
+                  const path = await saveDialog({
+                    title: "导出库（library.db + 元数据 JSON）",
+                    defaultPath: "picnest-export",
+                  });
+                  if (!path) return;
+                  const r = await api.exportLibrary(path);
+                  if (!r.ok) onError(`导出失败：${r.message}`);
+                } catch (e) {
+                  onError(`导出失败：${String(e)}`);
+                }
+              }}
+            >
+              导出库
+            </Button>
+          </div>
+        </section></div>
+      </div>
+    </div>
+  );
+}
