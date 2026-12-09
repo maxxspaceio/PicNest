@@ -29,3 +29,6 @@ src-tauri/.cargo/
 *.key
 
 .DS_Store
+
+# bundled runtime binaries (fetched at build time)
+*.dll
