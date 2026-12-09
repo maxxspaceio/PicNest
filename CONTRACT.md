@@ -98,3 +98,9 @@ interface ScanProgress { phase:string; done:number; total:number; added:number; 
 - `create_album(name) / rename_album(id,name) / delete_album(id)`（删相簿不删照片）
 - `add_to_album(album_id, asset_ids) -> number / remove_from_album(album_id, asset_ids) -> number`
 - AssetFilter 增加 `album_id`
+
+## 语义搜索（2026-12-10 追加）
+- Asset 增加 `semantic_score: number|null`（语义补充结果相似度）
+- `download_model(kind)` kind 增加 `cnclip`（Chinese-CLIP 量化模型+词表，约 190.8MB，HuggingFace Xenova/chinese-clip-vit-base-patch16）
+- `get_semantic_status() / run_semantic_index(ids?) / clear_semantic_index()`
+- 顶部搜索：精确命中（文件名/路径/AI标签/OCR）在前，语义结果按相似度补充在后；搜索框麦克风走 WebView 语音识别，不可用时提示 Win+H

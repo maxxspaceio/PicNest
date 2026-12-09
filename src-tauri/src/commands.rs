@@ -305,7 +305,7 @@ pub fn list_assets_impl(
     let limit = filter.limit.unwrap_or(200).clamp(1, max_limit);
     let offset = filter.offset.unwrap_or(0).max(0);
 
-    let run = |use_fts: bool| -> Result<(Vec<Asset>, i64), rusqlite::Error> {
+    let run = |use_fts: bool| -> Result<(Vec<Asset>, i64, String, Vec<Value>), rusqlite::Error> {
         let mut c = where_sql.clone();
         let mut vals = values.clone();
         if use_fts {
@@ -347,10 +347,10 @@ pub fn list_assets_impl(
         for row in rows {
             items.push(row?);
         }
-        Ok((items, total))
+        Ok((items, total, c, vals))
     };
 
-    let (items, total) = match run(fts_query.is_some()) {
+    let (items, total, exact_where, exact_vals) = match run(fts_query.is_some()) {
         Ok(r) => r,
         Err(e) => {
             if fts_query.is_some() {
@@ -360,6 +360,88 @@ pub fn list_assets_impl(
             }
         }
     };
+
+    // 语义补充：有搜索词且不在最近删除时，精确命中（文件名/路径/AI标签/OCR）
+    // 排前面，Chinese-CLIP 语义结果按相似度补充在后并标 semantic_score。
+    let query_text = filter.query.as_deref().unwrap_or("").trim().to_string();
+    if !query_text.is_empty() && !deleted_only {
+        let hits = crate::semantic::semantic_search(state, &query_text);
+        if !hits.is_empty() {
+            // 精确命中 id 集合（去重用）
+            let mut exact_ids = std::collections::HashSet::new();
+            if let Ok(mut stmt) = conn.prepare(&format!(
+                "SELECT id FROM assets WHERE {}",
+                exact_where
+            )) {
+                if let Ok(rows) = stmt.query_map(
+                    rusqlite::params_from_iter(exact_vals.iter()),
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    for id in rows.flatten() {
+                        exact_ids.insert(id);
+                    }
+                }
+            }
+            // 语义候选仍须满足其它筛选条件（where_sql 不含搜索词条件）
+            let cand_ids: Vec<i64> = hits
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| !exact_ids.contains(id))
+                .collect();
+            if !cand_ids.is_empty() {
+                let in_list = cand_ids
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut by_id: std::collections::HashMap<i64, Asset> =
+                    std::collections::HashMap::new();
+                if let Ok(mut stmt) = conn.prepare(&format!(
+                    "SELECT {} FROM assets WHERE {} AND id IN ({})",
+                    db::ASSET_COLUMNS,
+                    where_sql,
+                    in_list
+                )) {
+                    if let Ok(rows) = stmt.query_map(
+                        rusqlite::params_from_iter(values.iter()),
+                        db::asset_from_row,
+                    ) {
+                        for asset in rows.flatten() {
+                            by_id.insert(asset.id, asset);
+                        }
+                    }
+                }
+                let score_of: std::collections::HashMap<i64, f32> =
+                    hits.into_iter().collect();
+                let mut extra: Vec<Asset> = cand_ids
+                    .iter()
+                    .filter_map(|id| by_id.remove(id))
+                    .map(|mut a| {
+                        a.semantic_score = score_of.get(&a.id).cloned();
+                        a
+                    })
+                    .collect();
+                let merged_total = total + extra.len() as i64;
+                // 当前页在精确结果范围内时不混入语义；超出部分由语义结果补齐
+                let page_start = offset;
+                let page_end = offset + limit;
+                let mut page_items = items;
+                if page_end > total {
+                    let extra_skip = (page_start - total).max(0) as usize;
+                    let extra_take = (page_end - total.max(page_start)).max(0) as usize;
+                    page_items.extend(
+                        extra.drain(..).skip(extra_skip).take(extra_take),
+                    );
+                }
+                let page_items =
+                    page_items.into_iter().map(|a| with_thumbs(state, a)).collect();
+                return Ok(AssetListOut {
+                    items: page_items,
+                    total: merged_total,
+                });
+            }
+        }
+    }
     let items = items.into_iter().map(|a| with_thumbs(state, a)).collect();
     Ok(AssetListOut { items, total })
 }
@@ -1314,6 +1396,10 @@ pub fn download_model(state: State<'_, AppState>, kind: String) -> Result<Downlo
     let files: Vec<(&str, &str)> = match kind.as_str() {
         "clip" => vec![(CLIP_DOWNLOAD_URL, ai::CLIP_MODEL_FILE)],
         "face" => vec![(FACE_DET_DOWNLOAD_URL, ai::FACE_DET_MODEL_FILE)],
+        "cnclip" => vec![
+            (crate::semantic::CNCLIP_MODEL_URL, crate::semantic::CNCLIP_MODEL_FILE),
+            (crate::semantic::CNCLIP_VOCAB_URL, crate::semantic::CNCLIP_VOCAB_FILE),
+        ],
         "ocr" => vec![
             (crate::ocr::OCR_DET_URL, crate::ocr::OCR_DET_FILE),
             (crate::ocr::OCR_REC_URL, crate::ocr::OCR_REC_FILE),
@@ -1322,7 +1408,7 @@ pub fn download_model(state: State<'_, AppState>, kind: String) -> Result<Downlo
         _ => {
             return Ok(DownloadResult {
                 ok: false,
-                message: format!("未知的模型类型: {}（仅支持 clip / face / ocr）", kind),
+                message: format!("未知的模型类型: {}（仅支持 clip / face / ocr / cnclip）", kind),
             })
         }
     };
@@ -1373,6 +1459,30 @@ pub fn run_ocr_index(
 #[tauri::command]
 pub fn clear_ocr_index(state: State<'_, AppState>) -> Result<i64, String> {
     crate::ocr::clear_ocr_index(&state)
+}
+
+// ---------------------------------------------------------------------------
+// 语义搜索（Chinese-CLIP）
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_semantic_status(
+    state: State<'_, AppState>,
+) -> Result<crate::semantic::SemanticStatus, String> {
+    Ok(crate::semantic::semantic_status(&state))
+}
+
+#[tauri::command]
+pub fn run_semantic_index(
+    state: State<'_, AppState>,
+    ids: Option<Vec<i64>>,
+) -> Result<crate::semantic::SemanticIndexResult, String> {
+    Ok(crate::semantic::run_semantic_index(&state, ids))
+}
+
+#[tauri::command]
+pub fn clear_semantic_index(state: State<'_, AppState>) -> Result<i64, String> {
+    crate::semantic::clear_semantic_index(&state)
 }
 
 #[tauri::command]

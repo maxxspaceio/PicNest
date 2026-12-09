@@ -283,14 +283,11 @@ fn load_engine(state: &AppState) -> Result<OcrEngine, String> {
     while keys.last().map(|s| s.is_empty()).unwrap_or(false) {
         keys.pop();
     }
-    let env = ort::init()
-        .with_name("picnest")
-        .build()
-        .map_err(|e| format!("创建 ONNX 环境失败: {}", e))?;
-    let det = ort::session::Session::builder(&env)
+    let env = crate::ort_env()?;
+    let det = ort::session::Session::builder(env)
         .and_then(|mut b| b.commit_from_file(&det_path))
         .map_err(|e| format!("OCR 检测模型加载失败: {}", e))?;
-    let rec = ort::session::Session::builder(&env)
+    let rec = ort::session::Session::builder(env)
         .and_then(|mut b| b.commit_from_file(&rec_path))
         .map_err(|e| format!("OCR 识别模型加载失败: {}", e))?;
     Ok(OcrEngine { det, rec, keys })

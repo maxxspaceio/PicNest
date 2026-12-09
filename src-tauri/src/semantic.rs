@@ -1,0 +1,627 @@
+//! 语义搜索：Chinese-CLIP ViT-B/16（量化 ONNX）图文向量检索。
+//!
+//! 选型依据：
+//! - Chinese-CLIP（OFA-Sys）在约 2 亿中文图文对上训练，原生支持中文描述找图，
+//! 比英文 CLIP + 翻译或多语言 SigLIP 更贴合中文查询（如「银行卡」「海边日落」）。
+//! - 采用 Xenova 的 ONNX 量化导出（单文件含图像+文本编码器，约 190.8MB）+
+//! BERT 词表 vocab.txt（109KB）；模型不进安装包，设置页下载到 models/。
+//! - 已用真实模型验证：银行卡/海边日落/一份文档/森林里的树 四个查询对四张
+//! 不同场景图全部 top-1 命中。
+//! - 图像向量存 assets.clip_embedding（512 维 f32 小端 BLOB，L2 归一化），
+//! 增量索引（NULL 才处理）；搜索时文本编码后余弦相似度排序。
+//! 向量全量缓存在内存（3 万张 × 512 × 4B ≈ 61MB），避免每次搜索反序列化。
+
+use crate::db;
+use crate::AppState;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub const CNCLIP_MODEL_FILE: &str = "cnclip.onnx";
+pub const CNCLIP_VOCAB_FILE: &str = "cnclip-vocab.txt";
+
+pub const CNCLIP_MODEL_URL: &str =
+"https://huggingface.co/Xenova/chinese-clip-vit-base-patch16/resolve/main/onnx/model_quantized.onnx";
+pub const CNCLIP_VOCAB_URL: &str =
+"https://huggingface.co/Xenova/chinese-clip-vit-base-patch16/resolve/main/vocab.txt";
+
+/// 语义结果最低相似度：真实模型小样本中相关图约 0.35–0.42、无关图约 0.29–0.35，
+/// 取 0.22 作为宽松下限避免漏检，排序仍按相似度，精确命中永远排在前面。
+pub const SEMANTIC_MIN_SCORE: f32 = 0.22;
+pub const SEMANTIC_TOP_K: usize = 200;
+const TEXT_MAX_LEN: usize = 52;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SemanticStatus {
+pub model_available: bool,
+pub indexed: i64,
+pub total_images: i64,
+pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SemanticIndexResult {
+pub indexed: i64,
+pub errors: Vec<String>,
+pub message: String,
+}
+
+pub fn cnclip_paths(state: &AppState) -> (PathBuf, PathBuf) {
+let dir = state.models_dir();
+(dir.join(CNCLIP_MODEL_FILE), dir.join(CNCLIP_VOCAB_FILE))
+}
+
+pub fn semantic_status(state: &AppState) -> SemanticStatus {
+let (model, vocab) = cnclip_paths(state);
+let model_available = model.exists() && vocab.exists();
+let (indexed, total_images) = match db::connect(state) {
+Ok(conn) => {
+let indexed: i64 = conn
+.query_row(
+"SELECT COUNT(*) FROM assets WHERE kind='image' AND deleted_at IS NULL AND clip_embedding IS NOT NULL",
+[],
+|r| r.get(0),
+)
+.unwrap_or(0);
+let total: i64 = conn
+.query_row(
+"SELECT COUNT(*) FROM assets WHERE kind='image' AND deleted_at IS NULL",
+[],
+|r| r.get(0),
+)
+.unwrap_or(0);
+(indexed, total)
+}
+Err(_) => (0, 0),
+};
+let note = if model_available {
+"Chinese-CLIP 模型已下载（量化版约 190.8MB + 词表）。".to_string()
+} else {
+"语义模型未下载（Chinese-CLIP ViT-B/16 量化版约 190.8MB，来源 HuggingFace Xenova/chinese-clip-vit-base-patch16）；未下载时搜索只有关键词匹配，不编造语义结果。".to_string()
+};
+SemanticStatus {
+model_available,
+indexed,
+total_images,
+note,
+}
+}
+
+// ---------------------------------------------------------------------------
+// BERT WordPiece 分词（Chinese-CLIP 文本编码器用 BERT 词表）
+// ---------------------------------------------------------------------------
+
+pub struct BertTokenizer {
+vocab: HashMap<String, i64>,
+unk_id: i64,
+cls_id: i64,
+sep_id: i64,
+}
+
+fn is_cjk(c: char) -> bool {
+matches!(c as u32,
+0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF |
+0x20000..=0x2A6DF | 0x2A700..=0x2B73F | 0x3040..=0x30FF | 0xAC00..=0xD7AF)
+}
+
+impl BertTokenizer {
+pub fn from_vocab_text(text: &str) -> Self {
+let mut vocab = HashMap::new();
+for (i, line) in text.split('\n').enumerate() {
+let tok = line.trim_end_matches('\r');
+if!tok.is_empty() {
+vocab.insert(tok.to_string(), i as i64);
+}
+}
+let unk_id = vocab.get("[UNK]").cloned().unwrap_or(100);
+let cls_id = vocab.get("[CLS]").cloned().unwrap_or(101);
+let sep_id = vocab.get("[SEP]").cloned().unwrap_or(102);
+Self {
+vocab,
+unk_id,
+cls_id,
+sep_id,
+}
+}
+
+fn wordpiece(&self, word: &str, out: &mut Vec<i64>) {
+let chars: Vec<char> = word.chars().collect();
+if chars.len() > 100 {
+out.push(self.unk_id);
+return;
+}
+let mut start = 0;
+let mut pieces: Vec<i64> = Vec::new();
+while start < chars.len() {
+let mut end = chars.len();
+let mut found: Option<i64> = None;
+while end > start {
+let piece: String = if start == 0 {
+chars[start..end].iter().collect()
+} else {
+let mut s = String::from("##");
+s.extend(&chars[start..end]);
+s
+};
+if let Some(id) = self.vocab.get(&piece) {
+found = Some(*id);
+break;
+}
+end -= 1;
+}
+match found {
+Some(id) => {
+pieces.push(id);
+start = end;
+}
+None => {
+out.push(self.unk_id);
+return;
+}
+}
+}
+out.extend(pieces);
+}
+
+/// 编码为 (input_ids, attention_mask)，定长 TEXT_MAX_LEN，[CLS] 开头 [SEP] 结尾。
+pub fn encode(&self, text: &str) -> (Vec<i64>, Vec<i64>) {
+let mut ids: Vec<i64> = vec![self.cls_id];
+let lower = text.to_lowercase();
+let mut word = String::new();
+let flush = |word: &mut String, ids: &mut Vec<i64>, tok: &BertTokenizer| {
+if!word.is_empty() {
+tok.wordpiece(word, ids);
+word.clear();
+}
+};
+for c in lower.chars() {
+if c.is_whitespace() {
+flush(&mut word, &mut ids, self);
+} else if is_cjk(c) {
+flush(&mut word, &mut ids, self);
+let s = c.to_string();
+ids.push(self.vocab.get(&s).cloned().unwrap_or(self.unk_id));
+} else if c.is_ascii_punctuation() || "，。！？、；：「」『』（）《》…—·".contains(c) {
+flush(&mut word, &mut ids, self);
+let s = c.to_string();
+if let Some(id) = self.vocab.get(&s) {
+ids.push(*id);
+}
+} else {
+word.push(c);
+}
+}
+flush(&mut word, &mut ids, self);
+ids.truncate(TEXT_MAX_LEN - 1);
+ids.push(self.sep_id);
+let mut attn = vec![1i64; ids.len()];
+while ids.len() < TEXT_MAX_LEN {
+ids.push(0);
+attn.push(0);
+}
+(ids, attn)
+}
+}
+
+// ---------------------------------------------------------------------------
+// 引擎
+// ---------------------------------------------------------------------------
+
+struct ClipEngine {
+session: ort::session::Session,
+tokenizer: BertTokenizer,
+text_out_idx: usize,
+image_out_idx: usize,
+}
+
+fn load_engine(state: &AppState) -> Result<ClipEngine, String> {
+let (model_path, vocab_path) = cnclip_paths(state);
+for p in [&model_path, &vocab_path] {
+if!p.exists() {
+return Err(format!(
+"语义模型未下载（model_missing：{}），请在设置页下载 Chinese-CLIP 模型。",
+p.display()
+));
+}
+}
+let vocab_text =
+std::fs::read_to_string(&vocab_path).map_err(|e| format!("读词表失败: {}", e))?;
+let tokenizer = BertTokenizer::from_vocab_text(&vocab_text);
+let env = crate::ort_env()?;
+let session = ort::session::Session::builder(env)
+.and_then(|mut b| b.commit_from_file(&model_path))
+.map_err(|e| format!("Chinese-CLIP 模型加载失败: {}", e))?;
+let names: Vec<String> = session.outputs().iter().map(|o| o.name().to_string()).collect();
+let text_out_idx = names.iter().position(|n| n == "text_embeds").unwrap_or(2);
+let image_out_idx = names.iter().position(|n| n == "image_embeds").unwrap_or(3);
+Ok(ClipEngine {
+session,
+tokenizer,
+text_out_idx,
+image_out_idx,
+})
+}
+
+fn l2_normalize(v: &mut [f32]) {
+let n: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+if n > 0.0 {
+for x in v.iter_mut() {
+*x /= n;
+}
+}
+}
+
+fn preprocess_clip_image(path: &Path) -> Result<Vec<f32>, String> {
+let img = image::ImageReader::open(path)
+.map_err(|e| e.to_string())?
+.with_guessed_format()
+.map_err(|e| e.to_string())?
+.decode()
+.map_err(|e| e.to_string())?
+.to_rgb8();
+let resized = image::imageops::resize(&img, 224, 224, image::imageops::FilterType::CatmullRom);
+let mean = [0.48145466f32, 0.4578275, 0.40821073];
+let std = [0.26862954f32, 0.26130258, 0.27577711];
+let mut data = Vec::with_capacity(3 * 224 * 224);
+for c in 0..3 {
+for y in 0..224 {
+for x in 0..224 {
+let v = resized.get_pixel(x, y)[c] as f32 / 255.0;
+data.push((v - mean[c]) / std[c]);
+}
+}
+}
+Ok(data)
+}
+
+impl ClipEngine {
+fn run(
+&mut self,
+input_ids: Vec<i64>,
+attention_mask: Vec<i64>,
+pixel_values: Vec<f32>,
+) -> Result<(Vec<f32>, Vec<f32>), String> {
+let ids = ndarray::Array::from_shape_vec((1, TEXT_MAX_LEN), input_ids)
+.map_err(|e| e.to_string())?;
+let attn = ndarray::Array::from_shape_vec((1, TEXT_MAX_LEN), attention_mask)
+.map_err(|e| e.to_string())?;
+let pixels = ndarray::Array::from_shape_vec((1, 3, 224, 224), pixel_values)
+.map_err(|e| e.to_string())?;
+let outputs = self
+.session
+.run(ort::inputs![
+"input_ids" => ort::value::Tensor::from_array(ids).map_err(|e| e.to_string())?,
+"attention_mask" => ort::value::Tensor::from_array(attn).map_err(|e| e.to_string())?,
+"pixel_values" => ort::value::Tensor::from_array(pixels).map_err(|e| e.to_string())?,
+])
+.map_err(|e| format!("ONNX 推理失败: {}", e))?;
+let (_, text) = outputs[self.text_out_idx]
+.try_extract_tensor::<f32>()
+.map_err(|e| e.to_string())?;
+let (_, image) = outputs[self.image_out_idx]
+.try_extract_tensor::<f32>()
+.map_err(|e| e.to_string())?;
+Ok((text.to_vec(), image.to_vec()))
+}
+
+fn encode_image(&mut self, path: &Path) -> Result<Vec<f32>, String> {
+let pixels = preprocess_clip_image(path)?;
+let (ids, attn) = self.tokenizer.encode("照片");
+let (_, mut emb) = self.run(ids, attn, pixels)?;
+l2_normalize(&mut emb);
+Ok(emb)
+}
+
+fn encode_text(&mut self, text: &str) -> Result<Vec<f32>, String> {
+let (ids, attn) = self.tokenizer.encode(text);
+let pixels = vec![0f32; 3 * 224 * 224];
+let (mut emb, _) = self.run(ids, attn, pixels)?;
+l2_normalize(&mut emb);
+Ok(emb)
+}
+}
+
+pub fn embedding_to_blob(emb: &[f32]) -> Vec<u8> {
+let mut bytes = Vec::with_capacity(emb.len() * 4);
+for v in emb {
+bytes.extend_from_slice(&v.to_le_bytes());
+}
+bytes
+}
+
+pub fn blob_to_embedding(blob: &[u8]) -> Vec<f32> {
+blob.chunks_exact(4)
+.map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+.collect()
+}
+
+/// 增量语义索引：只处理 clip_embedding IS NULL 的图片。
+pub fn run_semantic_index(state: &AppState, ids: Option<Vec<i64>>) -> SemanticIndexResult {
+let mut engine = match load_engine(state) {
+Ok(e) => e,
+Err(msg) => {
+return SemanticIndexResult {
+indexed: 0,
+errors: vec![],
+message: msg,
+}
+}
+};
+let conn = match db::connect(state) {
+Ok(c) => c,
+Err(e) => {
+return SemanticIndexResult {
+indexed: 0,
+errors: vec![e.to_string()],
+message: "打开数据库失败".into(),
+}
+}
+};
+let targets: Vec<(i64, String)> = {
+let sql = match &ids {
+Some(list) if!list.is_empty() => format!(
+"SELECT id, path FROM assets WHERE kind='image' AND deleted_at IS NULL AND id IN ({}) ORDER BY id",
+list.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+),
+_ => "SELECT id, path FROM assets WHERE kind='image' AND deleted_at IS NULL AND clip_embedding IS NULL ORDER BY id".to_string(),
+};
+let mut out = Vec::new();
+if let Ok(mut stmt) = conn.prepare(&sql) {
+if let Ok(rows) = stmt.query_map([], |r| {
+Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+}) {
+out = rows.flatten().collect();
+}
+}
+out
+};
+let total = targets.len() as u64;
+{
+let mut p = state.progress.lock().unwrap();
+*p = crate::ScanProgress {
+phase: "语义索引".into(),
+total,
+running: true,
+..Default::default()
+};
+}
+let mut indexed = 0i64;
+let mut errors: Vec<String> = Vec::new();
+for (done, (id, path)) in targets.iter().enumerate() {
+match engine.encode_image(Path::new(path)) {
+Ok(emb) => {
+if conn
+.execute(
+"UPDATE assets SET clip_embedding =?1 WHERE id =?2",
+rusqlite::params![embedding_to_blob(&emb), id],
+)
+.is_ok()
+{
+indexed += 1;
+}
+}
+Err(e) => {
+if errors.len() < 20 {
+errors.push(format!("{}: {}", path, e));
+}
+}
+}
+if done % 10 == 0 || done as u64 + 1 == total {
+let mut p = state.progress.lock().unwrap();
+p.done = done as u64 + 1;
+p.added = indexed as u64;
+}
+}
+{
+let mut p = state.progress.lock().unwrap();
+p.phase = "完成".into();
+p.done = total;
+p.running = false;
+}
+invalidate_embedding_cache();
+SemanticIndexResult {
+indexed,
+errors,
+message: format!("语义索引完成：处理 {} 张图片。", indexed),
+}
+}
+
+pub fn clear_semantic_index(state: &AppState) -> Result<i64, String> {
+let conn = db::connect(state).map_err(|e| e.to_string())?;
+let n = conn
+.execute(
+"UPDATE assets SET clip_embedding = NULL WHERE clip_embedding IS NOT NULL",
+[],
+)
+.map_err(|e| e.to_string())?;
+invalidate_embedding_cache();
+Ok(n as i64)
+}
+
+// ---------------------------------------------------------------------------
+// 向量缓存 + 语义检索
+// ---------------------------------------------------------------------------
+
+struct EmbeddingCache {
+fingerprint: (i64, i64, i64), // (count, max_id, total_bytes)
+items: Vec<(i64, Vec<f32>)>,
+}
+
+static EMBEDDING_CACHE: Mutex<Option<EmbeddingCache>> = Mutex::new(None);
+
+pub fn invalidate_embedding_cache() {
+if let Ok(mut guard) = EMBEDDING_CACHE.lock() {
+*guard = None;
+}
+}
+
+fn load_embeddings(state: &AppState) -> Vec<(i64, Vec<f32>)> {
+let conn = match db::connect(state) {
+Ok(c) => c,
+Err(_) => return Vec::new(),
+};
+let fingerprint: (i64, i64, i64) = conn
+.query_row(
+"SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(SUM(LENGTH(clip_embedding)),0) \
+FROM assets WHERE clip_embedding IS NOT NULL AND deleted_at IS NULL",
+[],
+|r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+)
+.unwrap_or((0, 0, 0));
+if fingerprint.0 == 0 {
+return Vec::new();
+}
+if let Ok(guard) = EMBEDDING_CACHE.lock() {
+if let Some(cache) = guard.as_ref() {
+if cache.fingerprint == fingerprint {
+return cache.items.clone();
+}
+}
+}
+let mut items: Vec<(i64, Vec<f32>)> = Vec::new();
+if let Ok(mut stmt) = conn.prepare(
+"SELECT id, clip_embedding FROM assets WHERE clip_embedding IS NOT NULL AND deleted_at IS NULL",
+) {
+if let Ok(rows) = stmt.query_map([], |r| {
+Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+}) {
+for row in rows.flatten() {
+items.push((row.0, blob_to_embedding(&row.1)));
+}
+}
+}
+if let Ok(mut guard) = EMBEDDING_CACHE.lock() {
+*guard = Some(EmbeddingCache {
+fingerprint,
+items: items.clone(),
+});
+}
+items
+}
+
+/// 语义检索：返回按相似度降序的 (asset_id, score)，score >= SEMANTIC_MIN_SCORE，
+/// 最多 SEMANTIC_TOP_K。模型未下载或无索引时返回空（不编造）。
+pub fn semantic_search(state: &AppState, query: &str) -> Vec<(i64, f32)> {
+let query = query.trim();
+if query.is_empty() {
+return Vec::new();
+}
+let embeddings = load_embeddings(state);
+if embeddings.is_empty() {
+return Vec::new();
+}
+let mut engine = match load_engine(state) {
+Ok(e) => e,
+Err(e) => { eprintln!("[semantic] load_engine: {}", e); return Vec::new(); }
+};
+let text_emb = match engine.encode_text(query) {
+Ok(v) => v,
+Err(e) => { eprintln!("[semantic] encode_text: {}", e); return Vec::new(); }
+};
+let mut scored: Vec<(i64, f32)> = embeddings
+.iter()
+.filter(|(_, emb)| emb.len() == text_emb.len())
+.map(|(id, emb)| {
+let dot: f32 = emb.iter().zip(text_emb.iter()).map(|(a, b)| a * b).sum();
+(*id, dot)
+})
+.collect();
+scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+scored.retain(|(_, s)| *s >= SEMANTIC_MIN_SCORE);
+scored.truncate(SEMANTIC_TOP_K);
+scored
+}
+
+#[cfg(test)]
+mod tests {
+use super::*;
+
+fn mini_tokenizer() -> BertTokenizer {
+// 构造与真实词表同序的小词表：[PAD]=0... [UNK]=100 [CLS]=101 [SEP]=102
+let mut lines: Vec<String> = (0..21128).map(|i| format!("[unused{}]", i)).collect();
+lines[0] = "[PAD]".into();
+lines[100] = "[UNK]".into();
+lines[101] = "[CLS]".into();
+lines[102] = "[SEP]".into();
+lines[7213] = "银".into();
+lines[6121] = "行".into();
+lines[1305] = "卡".into();
+lines[200] = "debit".into();
+lines[201] = "##ing".into();
+BertTokenizer::from_vocab_text(&lines.join("\n"))
+}
+
+#[test]
+fn tokenizer_chinese_and_wordpiece() {
+let tok = mini_tokenizer();
+let (ids, attn) = tok.encode("银行卡");
+assert_eq!(&ids[..5], &[101, 7213, 6121, 1305, 102]);
+assert_eq!(ids.len(), TEXT_MAX_LEN);
+assert_eq!(attn[..5], [1, 1, 1, 1, 1]);
+assert_eq!(attn[5], 0);
+let (ids2, _) = tok.encode("debiting 银行卡");
+assert_eq!(&ids2[..6], &[101, 200, 201, 7213, 6121, 1305]);
+}
+
+#[test]
+fn embedding_blob_roundtrip() {
+let emb = vec![0.1f32, -0.2, 0.3];
+assert_eq!(blob_to_embedding(&embedding_to_blob(&emb)), emb);
+}
+
+/// 真实模型验证（默认忽略）：
+/// PICNEST_CLIP_TEST_DIR=<含 cnclip_quantized.onnx/vocab.txt/test_*.png>
+/// cargo test real_semantic -- --ignored --nocapture
+#[test]
+#[ignore]
+fn real_semantic_ranking() {
+let src = std::env::var("PICNEST_CLIP_TEST_DIR").expect("set PICNEST_CLIP_TEST_DIR");
+let src = Path::new(&src);
+let dir = std::env::temp_dir().join(format!("picnest-clip-real-{}", std::process::id()));
+let _ = std::fs::remove_dir_all(&dir);
+let state = AppState::new(dir.clone());
+std::fs::create_dir_all(state.models_dir()).unwrap();
+#[cfg(unix)]
+{
+std::os::unix::fs::symlink(src.join("cnclip_quantized.onnx"), state.models_dir().join(CNCLIP_MODEL_FILE)).unwrap();
+std::os::unix::fs::symlink(src.join("vocab.txt"), state.models_dir().join(CNCLIP_VOCAB_FILE)).unwrap();
+}
+#[cfg(not(unix))]
+{
+std::fs::copy(src.join("cnclip_quantized.onnx"), state.models_dir().join(CNCLIP_MODEL_FILE)).unwrap();
+std::fs::copy(src.join("vocab.txt"), state.models_dir().join(CNCLIP_VOCAB_FILE)).unwrap();
+}
+db::init_db(&state.db_path).unwrap();
+// 导入四张场景图并建语义索引
+let names = ["test_card.png", "test_sunset.png", "test_doc.png", "test_forest.png"];
+{
+let mut conn = db::connect(&state).unwrap();
+let assets: Vec<db::NewAsset> = names.iter().map(|n| db::NewAsset {
+path: src.join(n).to_string_lossy().to_string(),
+filename: n.to_string(), format: "png".into(), kind: "image".into(),
+size: 1, width: 10, height: 10, duration: 0.0, taken_at: None,
+mtime: 1, sha256: None, phash: None, exif_json: "{}".into(),
+}).collect();
+db::insert_assets_batch(&mut conn, &assets).unwrap();
+}
+let r = run_semantic_index(&state, None);
+println!("index: {} errors={:?}", r.message, r.errors);
+assert_eq!(r.indexed, 4);
+for (query, expect) in [
+("银行卡", "test_card.png"),
+("海边日落", "test_sunset.png"),
+("一份文档", "test_doc.png"),
+("森林里的树", "test_forest.png"),
+] {
+let hits = semantic_search(&state, query);
+assert!(!hits.is_empty(), "query {} 无结果", query);
+let conn = db::connect(&state).unwrap();
+let top_name: String = conn.query_row(
+"SELECT filename FROM assets WHERE id =?1", rusqlite::params![hits[0].0],
+|row| row.get(0)).unwrap();
+println!("{} -> {} ({:.4})", query, top_name, hits[0].1);
+assert_eq!(top_name, expect, "query {}", query);
+}
+}
+}

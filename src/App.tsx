@@ -14,7 +14,7 @@ import {
   type Tag,
 } from "./lib/api";
 import { Button, ConfirmDialog, Dialog, ErrorBar, Input, Select, Spinner } from "./components/ui";
-import { IconAlbum, IconCopy, IconFolder, IconGrid, IconHeart, IconImage, IconImport, IconPlus, IconSearch, IconSettings, IconSliders, IconSparkles, IconTag, IconTrash, IconUser, IconVideo, IconX } from "./components/icons";
+import { IconAlbum, IconCopy, IconFolder, IconGrid, IconHeart, IconImage, IconImport, IconMic, IconPlus, IconSearch, IconSettings, IconSliders, IconSparkles, IconTag, IconTrash, IconUser, IconVideo, IconX } from "./components/icons";
 import VirtualGrid from "./components/VirtualGrid";
 import DetailPanel from "./components/DetailPanel";
 import BatchBar from "./components/BatchBar";
@@ -65,6 +65,50 @@ export default function App() {
   // filters
   const [query, setQuery] = useState("");
   const [queryInput, setQueryInput] = useState("");
+  const [listening, setListening] = useState(false);
+
+  // 语音搜索：WebView 语音识别（webkitSpeechRecognition），不可用时明确提示
+  const startVoiceSearch = () => {
+    const w = window as unknown as Record<string, unknown>;
+    const Ctor = (w.SpeechRecognition ?? w.webkitSpeechRecognition) as
+      | (new () => {
+          lang: string;
+          interimResults: boolean;
+          maxAlternatives: number;
+          onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+          onerror: ((e: { error?: string }) => void) | null;
+          onend: (() => void) | null;
+          start: () => void;
+        })
+      | undefined;
+    if (!Ctor) {
+      setError("当前 WebView 不支持语音识别，请打字搜索，或用 Windows 语音输入（Win+H）输入描述。");
+      return;
+    }
+    try {
+      const rec = new Ctor();
+      rec.lang = "zh-CN";
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      rec.onresult = (e) => {
+        const text = e.results?.[0]?.[0]?.transcript?.trim() ?? "";
+        if (text) {
+          setQueryInput(text);
+          setQuery(text);
+        }
+      };
+      rec.onerror = (e) => {
+        setListening(false);
+        setError(`语音识别失败${e.error ? `（${e.error}）` : ""}，请打字搜索或用 Windows 语音输入（Win+H）。`);
+      };
+      rec.onend = () => setListening(false);
+      setListening(true);
+      rec.start();
+    } catch (err) {
+      setListening(false);
+      setError(`语音识别不可用：${String(err)}。请打字搜索或用 Windows 语音输入（Win+H）。`);
+    }
+  };
   const [rating, setRating] = useState("");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
@@ -565,9 +609,18 @@ export default function App() {
                   <input
                     value={queryInput}
                     onChange={(e) => setQueryInput(e.target.value)}
-                    placeholder="搜索"
-                    className="h-8 w-full rounded-full bg-black/[0.06] pl-8 pr-3 text-[13px] outline-none transition duration-150 placeholder:text-[#86868B] focus:bg-white focus:shadow-[0_0_0_3px_rgba(0,122,255,0.25)]"
+                    placeholder="搜索文件名、图片文字或描述"
+                    className="h-8 w-full rounded-full bg-black/[0.06] pl-8 pr-9 text-[13px] outline-none transition duration-150 placeholder:text-[#86868B] focus:bg-white focus:shadow-[0_0_0_3px_rgba(0,122,255,0.25)]"
                   />
+                  <button
+                    type="button"
+                    onClick={startVoiceSearch}
+                    title={listening ? "正在聆听…" : "语音搜索（说出描述，如「银行卡」）"}
+                    aria-label="语音搜索"
+                    className={`absolute right-1.5 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-full transition ${listening ? "bg-[#FF3B30] text-white" : "text-[#86868B] hover:bg-black/[0.06] hover:text-[#1D1D1F]"}`}
+                  >
+                    <IconMic size={14} />
+                  </button>
                 </form>
                 <Select value={sort} onChange={(e) => setSort(e.target.value)} title="排序" className="h-8 shrink-0 rounded-full bg-black/[0.06] px-3 text-[13px]">
                   <option value="taken_at_desc">拍摄时间 ↓</option>
@@ -640,7 +693,7 @@ export default function App() {
               ) : loading ? (
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : (
-                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openDetail} onLoadMore={loadMore} hasMore={items.length < total} loadingMore={loadingMore} />
+                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openDetail} onLoadMore={loadMore} hasMore={items.length < total} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)} />
               )}
             </div>
 

@@ -9,6 +9,7 @@ pub mod commands;
 pub mod db;
 pub mod hash;
 pub mod ocr;
+pub mod semantic;
 pub mod scanner;
 pub mod thumbs;
 pub mod video;
@@ -19,6 +20,22 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::Manager;
+
+/// 全进程共享的 ONNX Runtime 环境：ort 只允许创建一次 environment，
+/// AI 分类/人脸/OCR/语义搜索必须共用，否则第二个功能会报
+/// "only one environment is allowed per process"。
+pub fn ort_env() -> Result<&'static ort::environment::Environment, String> {
+    static ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
+        std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        ort::init()
+            .with_name("picnest")
+            .build()
+            .map_err(|e| format!("创建 ONNX 环境失败: {}", e))
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
 
 /// 扫描进度（前端轮询 `get_scan_progress`）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -159,6 +176,9 @@ pub fn run() {
             commands::delete_album,
             commands::add_to_album,
             commands::remove_from_album,
+            commands::get_semantic_status,
+            commands::run_semantic_index,
+            commands::clear_semantic_index,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PicNest application");

@@ -327,8 +327,8 @@ pub fn classify_assets(state: &AppState, ids: Option<Vec<i64>>) -> ClassifyResul
     let mut clip_verified = false;
     let mut clip_note = String::new();
     if clip_path.exists() {
-        match ort::init().with_name("picnest").build() {
-            Ok(env) => match ort::session::Session::builder(&env) {
+        match crate::ort_env() {
+            Ok(env) => match ort::session::Session::builder(env) {
                 Ok(mut builder) => match builder.commit_from_file(&clip_path) {
                     Ok(mut session) => {
                         let has_text_input = session.inputs().iter().any(|o| {
@@ -602,7 +602,7 @@ pub fn detect_faces(state: &AppState, ids: Option<Vec<i64>>) -> DetectResult {
         }
     };
 
-    let env = match ort::init().with_name("picnest").build() {
+    let env = match crate::ort_env() {
         Ok(e) => e,
         Err(e) => {
             return DetectResult {
@@ -612,7 +612,7 @@ pub fn detect_faces(state: &AppState, ids: Option<Vec<i64>>) -> DetectResult {
             }
         }
     };
-    let mut det_session = match ort::session::Session::builder(&env)
+    let mut det_session = match ort::session::Session::builder(env)
         .and_then(|mut b| b.commit_from_file(&det_path))
     {
         Ok(s) => s,
@@ -625,7 +625,7 @@ pub fn detect_faces(state: &AppState, ids: Option<Vec<i64>>) -> DetectResult {
         }
     };
     let mut rec_session = if has_rec {
-        ort::session::Session::builder(&env)
+        ort::session::Session::builder(env)
             .and_then(|mut b| b.commit_from_file(&rec_path))
             .ok()
     } else {

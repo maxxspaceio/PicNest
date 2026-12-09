@@ -30,6 +30,7 @@ export interface Asset {
   missing: boolean;
   deleted_at: string | null;
   ocr_text: string | null; // OCR 识别文本（已脱敏）；null=未索引
+  semantic_score: number | null; // 语义补充结果相似度，精确命中为 null
 }
 
 export interface Tag {
@@ -185,6 +186,19 @@ export interface OcrIndexResult {
   message: string;
 }
 
+export interface SemanticStatus {
+  model_available: boolean;
+  indexed: number;
+  total_images: number;
+  note: string;
+}
+
+export interface SemanticIndexResult {
+  indexed: number;
+  errors: string[];
+  message: string;
+}
+
 export interface DownloadModelResult {
   ok: boolean;
   message: string;
@@ -324,6 +338,10 @@ export const api = {
     invoke<number>("add_to_album", { album_id, asset_ids }),
   removeFromAlbum: (album_id: number, asset_ids: number[]) =>
     invoke<number>("remove_from_album", { album_id, asset_ids }),
+  getSemanticStatus: () => invoke<SemanticStatus>("get_semantic_status"),
+  runSemanticIndex: (ids?: number[] | null) =>
+    invoke<SemanticIndexResult>("run_semantic_index", { ids: ids ?? null }),
+  clearSemanticIndex: () => invoke<number>("clear_semantic_index"),
 };
 
 // ---------- Helpers ----------
