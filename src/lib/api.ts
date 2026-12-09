@@ -1,0 +1,351 @@
+import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc } from "@tauri-apps/api/core";
+
+/** Re-exported so views can build thumbnail URLs from absolute paths. */
+export { convertFileSrc };
+
+// ---------- Types (must match CONTRACT.md exactly) ----------
+
+export interface Asset {
+  id: number;
+  path: string;
+  filename: string;
+  format: string;
+  kind: "image" | "video" | "other";
+  size: number;
+  width: number;
+  height: number;
+  duration: number; // seconds, 0 for images
+  taken_at: string | null;
+  created_at: string;
+  rating: number; // 0-5
+  favorite: boolean;
+  color: string | null; // red|orange|green|blue|purple|null
+  sha256: string | null;
+  phash: string | null;
+  ai_tags: string[];
+  exif: Record<string, string>;
+  thumb_small: string | null;
+  thumb_large: string | null; // absolute paths, use convertFileSrc
+  missing: boolean;
+  deleted_at: string | null;
+}
+
+export interface Tag {
+  id: number;
+  name: string;
+  color: string;
+}
+
+export interface Person {
+  id: number;
+  name: string;
+  face_count: number;
+  cover_asset_id: number | null;
+}
+
+export interface Face {
+  id: number;
+  asset_id: number;
+  person_id: number | null;
+  bbox: string;
+  confidence: number;
+  ignored: boolean;
+  removed_person_id: number | null;
+}
+
+export interface AssetPerson {
+  face_id: number;
+  person_id: number | null;
+  person_name: string | null;
+  bbox: string;
+  confidence: number;
+}
+
+export interface RemoveFacesResult {
+  removed: number;
+  errors: string[];
+}
+
+export interface DuplicateGroup {
+  group_id: string;
+  kind: string;
+  similarity: number;
+  asset_ids: number[];
+}
+
+export interface AiTagCount {
+  name: string;
+  count: number;
+}
+
+export interface SmartFolder {
+  id: number;
+  name: string;
+  rules: string; // JSON string
+}
+
+export interface LibraryStats {
+  total: number;
+  images: number;
+  videos: number;
+  total_size: number;
+  duplicates: number;
+  tags: number;
+  persons: number;
+  scanned: number;
+  recently_deleted: number;
+}
+
+export interface AiStatus {
+  clip_available: boolean;
+  face_available: boolean;
+  clip_path: string | null;
+  face_path: string | null;
+  ffmpeg_available: boolean;
+  models_dir: string;
+  note: string;
+}
+
+export interface ScanProgress {
+  phase: string;
+  done: number;
+  total: number;
+  added: number;
+  updated: number;
+  skipped: number;
+  running: boolean;
+}
+
+export interface AssetFilter {
+  query?: string | null;
+  tag_id?: number | null;
+  rating?: number | null;
+  favorite?: boolean | null;
+  kind?: string | null;
+  min_size?: number | null;
+  max_size?: number | null;
+  date_from?: string | null;
+  date_to?: string | null;
+  min_duration?: number | null;
+  max_duration?: number | null;
+  person_id?: number | null;
+  smart_folder_id?: number | null;
+  deleted_only?: boolean | null;
+  ai_tag?: string | null;
+  sort?: string | null;
+  offset?: number;
+  limit?: number;
+}
+
+export interface ImportResult {
+  scanned: number;
+  added: number;
+  updated: number;
+  skipped: number;
+  errors: string[];
+}
+
+export interface ClassifyResult {
+  classified: number;
+  used_clip: boolean;
+  fallback: boolean;
+  message: string;
+}
+
+export interface DetectFacesResult {
+  faces: number;
+  used_model: boolean;
+  message: string;
+}
+
+export interface DownloadModelResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface BatchMoveResult {
+  moved: number;
+  errors: string[];
+}
+
+export interface BatchRenameResult {
+  renamed: number;
+  errors: string[];
+}
+
+export interface BatchDeleteResult {
+  deleted: number;
+  errors: string[];
+}
+
+export interface RestoreResult {
+  restored: number;
+  errors: string[];
+}
+
+export interface WriteXmpResult {
+  written: number;
+  errors: string[];
+}
+
+export interface ExportResult {
+  ok: boolean;
+  message: string;
+}
+
+// ---------- Invoke wrappers (command names must match CONTRACT.md) ----------
+
+export const api = {
+  getLibraryStats: () => invoke<LibraryStats>("get_library_stats"),
+  listAssets: (filter: AssetFilter) =>
+    invoke<{ items: Asset[]; total: number }>("list_assets", { filter }),
+  listAssetIds: (filter: AssetFilter) =>
+    invoke<number[]>("list_asset_ids", { filter }),
+  getAsset: (id: number) => invoke<Asset>("get_asset", { id }),
+  importFolders: (paths: string[]) =>
+    invoke<ImportResult>("import_folders", { paths }),
+  getScanProgress: () => invoke<ScanProgress>("get_scan_progress"),
+
+  listTags: () => invoke<Tag[]>("list_tags"),
+  listAiTags: () => invoke<AiTagCount[]>("list_ai_tags"),
+  createTag: (name: string, color: string) =>
+    invoke<Tag>("create_tag", { name, color }),
+  deleteTag: (id: number) => invoke<boolean>("delete_tag", { id }),
+  setRating: (id: number, rating: number) =>
+    invoke<boolean>("set_rating", { id, rating }),
+  setFavorite: (id: number, favorite: boolean) =>
+    invoke<boolean>("set_favorite", { id, favorite }),
+  setColor: (id: number, color: string | null) =>
+    invoke<boolean>("set_color", { id, color }),
+  addTagsToAsset: (id: number, tag_ids: number[]) =>
+    invoke<boolean>("add_tags_to_asset", { id, tag_ids }),
+  removeTagFromAsset: (id: number, tag_id: number) =>
+    invoke<boolean>("remove_tag_from_asset", { id, tag_id }),
+  listAssetTags: (id: number) =>
+    invoke<Tag[]>("list_asset_tags", { id }),
+
+  batchTag: (ids: number[], tag_ids: number[]) =>
+    invoke<number>("batch_tag", { ids, tag_ids }),
+  batchMove: (ids: number[], dest_dir: string) =>
+    invoke<BatchMoveResult>("batch_move", { ids, dest_dir }),
+  batchRename: (ids: number[], pattern: string) =>
+    invoke<BatchRenameResult>("batch_rename", { ids, pattern }),
+  batchDelete: (ids: number[]) =>
+    invoke<BatchDeleteResult>("batch_delete", { ids }),
+  restoreDeleted: (ids: number[]) =>
+    invoke<RestoreResult>("restore_deleted", { ids }),
+  permanentDelete: (ids: number[]) =>
+    invoke<BatchDeleteResult>("permanent_delete", { ids }),
+  emptyRecentlyDeleted: () =>
+    invoke<BatchDeleteResult>("empty_recently_deleted"),
+
+  findDuplicates: () => invoke<DuplicateGroup[]>("find_duplicates"),
+
+  listSmartFolders: () => invoke<SmartFolder[]>("list_smart_folders"),
+  createSmartFolder: (name: string, rules: string) =>
+    invoke<SmartFolder>("create_smart_folder", { name, rules }),
+  deleteSmartFolder: (id: number) =>
+    invoke<boolean>("delete_smart_folder", { id }),
+
+  getAiStatus: () => invoke<AiStatus>("get_ai_status"),
+  downloadModel: (kind: string) =>
+    invoke<DownloadModelResult>("download_model", { kind }),
+  classifyAssets: (ids?: number[] | null) =>
+    invoke<ClassifyResult>("classify_assets", { ids: ids ?? null }),
+  detectFaces: (ids?: number[] | null) =>
+    invoke<DetectFacesResult>("detect_faces", { ids: ids ?? null }),
+
+  listPersons: () => invoke<Person[]>("list_persons"),
+  renamePerson: (id: number, name: string) =>
+    invoke<boolean>("rename_person", { id, name }),
+  mergePersons: (source_id: number, target_id: number) =>
+    invoke<boolean>("merge_persons", { source_id, target_id }),
+  splitPerson: (person_id: number, face_ids: number[]) =>
+    invoke<number>("split_person", { person_id, face_ids }),
+  searchPersonAssets: (person_id: number) =>
+    invoke<Asset[]>("search_person_assets", { person_id }),
+  listFaces: () => invoke<Face[]>("list_faces"),
+  removeFromPerson: (person_id: number, asset_ids: number[]) =>
+    invoke<RemoveFacesResult>("remove_from_person", { person_id, asset_ids }),
+  listAssetPersons: (asset_id: number) =>
+    invoke<AssetPerson[]>("list_asset_persons", { asset_id }),
+  assignFaceToPerson: (face_id: number, person_id: number) =>
+    invoke<boolean>("assign_face_to_person", { face_id, person_id }),
+
+  writeXmp: (ids: number[]) => invoke<WriteXmpResult>("write_xmp", { ids }),
+  exportLibrary: (path: string) =>
+    invoke<ExportResult>("export_library", { path }),
+  backupLibrary: (path: string) =>
+    invoke<ExportResult>("backup_library", { path }),
+  openInFolder: (id: number) => invoke<boolean>("open_in_folder", { id }),
+
+  getFolders: () => invoke<string[]>("get_folders"),
+  addFolder: (path: string) => invoke<boolean>("add_folder", { path }),
+  removeFolder: (path: string) =>
+    invoke<boolean>("remove_folder", { path }),
+  saveAiLabels: (labels: string[]) =>
+    invoke<boolean>("save_ai_labels", { labels }),
+};
+
+// ---------- Helpers ----------
+
+export const DEFAULT_AI_LABELS = [
+  "风景",
+  "人像",
+  "美食",
+  "建筑",
+  "截图",
+  "文档",
+  "动物",
+  "夜景",
+  "植物",
+  "车辆",
+];
+
+export function loadAiLabels(): string[] {
+  try {
+    const raw = localStorage.getItem("picnest.ai_labels");
+    if (!raw) return [...DEFAULT_AI_LABELS];
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) {
+      return parsed.length > 0 ? parsed : [...DEFAULT_AI_LABELS];
+    }
+    return [...DEFAULT_AI_LABELS];
+  } catch {
+    return [...DEFAULT_AI_LABELS];
+  }
+}
+
+export function saveAiLabelsLocal(labels: string[]) {
+  localStorage.setItem("picnest.ai_labels", JSON.stringify(labels));
+}
+
+/** Thumbnail URL for grid / preview; falls back to the original file path. */
+export function thumbUrl(asset: Asset, large = false): string | null {
+  const p = large ? asset.thumb_large ?? asset.thumb_small : asset.thumb_small;
+  if (p) return convertFileSrc(p);
+  return convertFileSrc(asset.path);
+}
+
+export function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024)
+    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+export function formatDuration(sec: number): string {
+  if (!sec || sec <= 0) return "";
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+export function formatDate(iso: string | null): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("zh-CN", { hour12: false });
+}

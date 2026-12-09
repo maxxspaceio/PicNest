@@ -1,0 +1,635 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import {
+  api,
+  formatSize,
+  type AiTagCount,
+  type Asset,
+  type AssetFilter,
+  type LibraryStats,
+  type ScanProgress,
+  type SmartFolder,
+  type Tag,
+} from "./lib/api";
+import { Button, ConfirmDialog, ErrorBar, Input, Select, Spinner } from "./components/ui";
+import { IconCopy, IconFolder, IconGrid, IconHeart, IconImage, IconImport, IconPlus, IconSearch, IconSettings, IconSliders, IconSparkles, IconTag, IconTrash, IconUser, IconVideo, IconX } from "./components/icons";
+import VirtualGrid from "./components/VirtualGrid";
+import DetailPanel from "./components/DetailPanel";
+import BatchBar from "./components/BatchBar";
+import DuplicatesView from "./components/DuplicatesView";
+import PersonsView from "./components/PersonsView";
+import SmartFoldersView from "./components/SmartFoldersView";
+import SettingsView from "./components/SettingsView";
+import RecentlyDeletedView from "./components/RecentlyDeletedView";
+
+type View =
+  | { type: "all" }
+  | { type: "images" }
+  | { type: "videos" }
+  | { type: "favorites" }
+  | { type: "tag"; tagId: number; name: string }
+  | { type: "ai_tag"; name: string }
+  | { type: "persons" }
+  | { type: "person"; personId: number; personName?: string }
+  | { type: "duplicates" }
+  | { type: "smart"; folderId: number; name: string }
+  | { type: "settings" }
+  | { type: "recently_deleted" };
+
+const PAGE_LIMIT = 200;
+const TAG_COLORS = ["indigo", "red", "orange", "green", "blue", "purple"];
+
+export default function App() {
+  const [view, setView] = useState<View>({ type: "all" });
+  const [stats, setStats] = useState<LibraryStats | null>(null);
+  const [tags, setTags] = useState<Tag[]>([]);
+  const [aiTags, setAiTags] = useState<AiTagCount[]>([]);
+  const [smartFolders, setSmartFolders] = useState<SmartFolder[]>([]);
+  const [folders, setFolders] = useState<string[]>([]);
+  const [items, setItems] = useState<Asset[]>([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [scan, setScan] = useState<ScanProgress | null>(null);
+  const [importing, setImporting] = useState(false);
+
+  // filters
+  const [query, setQuery] = useState("");
+  const [queryInput, setQueryInput] = useState("");
+  const [rating, setRating] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [minSizeMB, setMinSizeMB] = useState("");
+  const [maxSizeMB, setMaxSizeMB] = useState("");
+  const [minDuration, setMinDuration] = useState("");
+  const [maxDuration, setMaxDuration] = useState("");
+  const [sort, setSort] = useState("taken_at_desc");
+
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [detailAsset, setDetailAsset] = useState<Asset | null>(null);
+  const [newTagName, setNewTagName] = useState("");
+  const [showFilters, setShowFilters] = useState(false);
+  const [deleteTagTarget, setDeleteTagTarget] = useState<Tag | null>(null);
+  const [removeFolderTarget, setRemoveFolderTarget] = useState<string | null>(null);
+
+  const itemsRef = useRef<Asset[]>([]);
+  itemsRef.current = items;
+  const offsetRef = useRef(0);
+
+  const onError = useCallback((msg: string) => setError(msg), []);
+
+  const buildFilter = useCallback(
+    (offset: number): AssetFilter => {
+      const f: AssetFilter = { offset, limit: PAGE_LIMIT, sort };
+      if (query) f.query = query;
+      if (rating) f.rating = Number(rating);
+      if (dateFrom) f.date_from = dateFrom;
+      if (dateTo) f.date_to = dateTo;
+      if (minSizeMB) f.min_size = Math.round(Number(minSizeMB) * 1024 * 1024);
+      if (maxSizeMB) f.max_size = Math.round(Number(maxSizeMB) * 1024 * 1024);
+      if (minDuration) f.min_duration = Number(minDuration);
+      if (maxDuration) f.max_duration = Number(maxDuration);
+      switch (view.type) {
+        case "images":
+          f.kind = "image";
+          break;
+        case "videos":
+          f.kind = "video";
+          break;
+        case "favorites":
+          f.favorite = true;
+          break;
+        case "tag":
+          f.tag_id = view.tagId;
+          break;
+        case "ai_tag":
+          f.ai_tag = view.name;
+          break;
+        case "person":
+          f.person_id = view.personId;
+          break;
+        case "smart":
+          f.smart_folder_id = view.folderId;
+          break;
+        default:
+          break;
+      }
+      return f;
+    },
+    [query, rating, dateFrom, dateTo, minSizeMB, maxSizeMB, minDuration, maxDuration, sort, view],
+  );
+
+  const loadPage = useCallback(
+    async (offset: number, append: boolean) => {
+      if (view.type === "duplicates" || view.type === "settings" || view.type === "persons" || view.type === "recently_deleted") return;
+      if (append) setLoadingMore(true);
+      else setLoading(true);
+      try {
+        const res = await api.listAssets(buildFilter(offset));
+        setTotal(res.total);
+        if (append) {
+          setItems((prev) => [...prev, ...res.items]);
+        } else {
+          setItems(res.items);
+        }
+        offsetRef.current = offset + res.items.length;
+      } catch (e) {
+        setError(`加载素材失败：${String(e)}`);
+      } finally {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    },
+    [buildFilter, view.type],
+  );
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const [s, t, sf, fo, at] = await Promise.all([
+        api.getLibraryStats(),
+        api.listTags(),
+        api.listSmartFolders(),
+        api.getFolders(),
+        api.listAiTags().catch(() => [] as AiTagCount[]),
+      ]);
+      setStats(s);
+      setTags(t);
+      setAiTags(at);
+      setSmartFolders(sf);
+      setFolders(fo);
+    } catch (e) {
+      setError(`加载库信息失败：${String(e)}`);
+    }
+  }, []);
+
+  // initial load + reload when view / filters change
+  useEffect(() => {
+    setSelectedIds(new Set());
+    setDetailAsset(null);
+    offsetRef.current = 0;
+    loadPage(0, false);
+  }, [loadPage]);
+
+  useEffect(() => {
+    refreshAll();
+  }, [refreshAll]);
+
+
+  // scan progress polling every 2s
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      try {
+        const p = await api.getScanProgress();
+        if (alive) setScan(p);
+      } catch {
+        // polling failure must not blank the UI
+      }
+    };
+    tick();
+    const id = setInterval(tick, 2000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, []);
+
+  // when a scan finishes, refresh the grid
+  const wasRunning = useRef(false);
+  useEffect(() => {
+    if (scan?.running) {
+      wasRunning.current = true;
+    } else if (wasRunning.current && scan && !scan.running) {
+      wasRunning.current = false;
+      refreshAll();
+      loadPage(0, false);
+    }
+  }, [scan, refreshAll, loadPage]);
+
+  const loadMore = useCallback(() => {
+    if (itemsRef.current.length >= total || loadingMore) return;
+    loadPage(offsetRef.current, true);
+  }, [total, loadingMore, loadPage]);
+
+  const importFolders = async () => {
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: true,
+        title: "选择要导入的文件夹",
+      });
+      if (!picked) return;
+      const paths = Array.isArray(picked) ? picked : [picked];
+      setImporting(true);
+      const r = await api.importFolders(paths);
+      await refreshAll();
+      await loadPage(0, false);
+      if (r.errors.length > 0) setError(`导入部分失败：${r.errors.join("; ")}`);
+    } catch (e) {
+      setError(`导入失败：${String(e)}`);
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const lastSelectedIndexRef = useRef<number | null>(null);
+  const toggleSelect = (id: number, additive: boolean, shiftKey = false) => {
+    const idx = itemsRef.current.findIndex((a) => a.id === id);
+    if (shiftKey && lastSelectedIndexRef.current !== null && idx >= 0) {
+      const [lo, hi] = [Math.min(lastSelectedIndexRef.current, idx), Math.max(lastSelectedIndexRef.current, idx)];
+      const rangeIds = itemsRef.current.slice(lo, hi + 1).map((a) => a.id);
+      setSelectedIds((prev) => new Set([...prev, ...rangeIds]));
+      return;
+    }
+    if (idx >= 0) lastSelectedIndexRef.current = idx;
+    setSelectedIds((prev) => {
+      const next = additive ? new Set(prev) : new Set<number>();
+      if (next.has(id) && additive) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const [selectingAll, setSelectingAll] = useState(false);
+  const selectAllCurrentView = useCallback(async () => {
+    setSelectingAll(true);
+    try {
+      const ids = await api.listAssetIds(buildFilter(0));
+      setSelectedIds(new Set(ids));
+    } catch (e) {
+      setError(`全选失败：${String(e)}`);
+    } finally {
+      setSelectingAll(false);
+    }
+  }, [buildFilter]);
+
+  // Ctrl+A / Cmd+A 全选当前视图（输入框内不拦截）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+        const el = e.target as HTMLElement;
+        if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return;
+        if (view.type === "duplicates" || view.type === "settings" || view.type === "persons" || view.type === "recently_deleted") return;
+        e.preventDefault();
+        selectAllCurrentView();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectAllCurrentView, view.type]);
+
+  const openDetail = async (asset: Asset) => {
+    setDetailAsset(asset);
+    try {
+      const full = await api.getAsset(asset.id);
+      setDetailAsset(full);
+    } catch {
+      // keep the grid copy if the refresh fails
+    }
+  };
+
+  const viewTitle = (): string => {
+    switch (view.type) {
+      case "all": return "全部";
+      case "images": return "图片";
+      case "videos": return "视频";
+      case "favorites": return "收藏";
+      case "tag": return `标签：${view.name}`;
+      case "ai_tag": return `AI 标签：${view.name}`;
+      case "persons": return "人物";
+      case "person": return view.personName ?? `人物 #${view.personId}`;
+      case "duplicates": return "重复文件";
+      case "smart": return `智能文件夹：${view.name}`;
+      case "settings": return "设置";
+      case "recently_deleted": return "最近删除";
+      default: return "全部";
+    }
+  };
+
+  const isGridView =
+    view.type !== "duplicates" && view.type !== "settings" && view.type !== "persons" && view.type !== "recently_deleted";
+
+  const navItem = (icon: React.ReactNode, label: string, active: boolean, onClick: () => void, count?: number) => (
+    <button
+      key={label}
+      type="button"
+      onClick={onClick}
+      className={`group flex h-[30px] w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] transition duration-150 ${
+        active ? "bg-black/[0.08] font-medium text-[#1D1D1F]" : "text-[#1D1D1F] hover:bg-black/[0.04]"
+      }`}
+    >
+      <span className={active ? "text-[#007AFF]" : "text-[#86868B]"}>{icon}</span>
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {count !== undefined && <span className="text-xs tabular-nums text-[#86868B]">{count.toLocaleString()}</span>}
+    </button>
+  );
+
+  const sectionLabel = "px-2.5 pb-1 pt-3 text-[11px] font-semibold uppercase tracking-[0.06em] text-[#86868B]";
+
+  return (
+    <div className="flex h-full flex-col bg-white text-[#1D1D1F]">
+      {error && <ErrorBar message={error} onDismiss={() => setError(null)} />}
+
+      {scan?.running && (
+        <div className="flex items-center gap-3 border-b border-black/[0.08] bg-white/80 px-5 py-2 text-xs text-[#86868B] backdrop-blur-xl">
+          <Spinner label={`扫描中 · ${scan.phase}`} />
+          <span className="tabular-nums">
+            {scan.done.toLocaleString()}/{scan.total.toLocaleString()} · 新增 {scan.added} · 更新 {scan.updated} · 跳过 {scan.skipped}
+          </span>
+          {scan.total > 0 && (
+            <div className="h-1 flex-1 overflow-hidden rounded-full bg-black/[0.08]">
+              <div className="h-full rounded-full bg-[#007AFF] transition-all duration-200" style={{ width: `${Math.min(100, (scan.done / scan.total) * 100)}%` }} />
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="flex min-h-0 flex-1">
+        {/* Sidebar — macOS source list */}
+        <aside className="flex w-60 shrink-0 flex-col overflow-y-auto border-r border-black/[0.08] bg-[#F5F5F7]/90 px-3 pb-3 backdrop-blur-xl">
+          <div className="px-2.5 pb-0.5 pt-4">
+            <h1 className="text-[15px] font-semibold tracking-tight">PicNest 图巢</h1>
+            {stats && (
+              <p className="mt-0.5 text-xs tabular-nums text-[#86868B]">
+                {stats.total.toLocaleString()} 项 · {formatSize(stats.total_size)}
+              </p>
+            )}
+          </div>
+
+          <p className={sectionLabel}>图库</p>
+          <nav className="space-y-px">
+            {navItem(<IconGrid />, "全部", view.type === "all", () => setView({ type: "all" }), stats?.total)}
+            {navItem(<IconImage />, "图片", view.type === "images", () => setView({ type: "images" }), stats?.images)}
+            {navItem(<IconVideo />, "视频", view.type === "videos", () => setView({ type: "videos" }), stats?.videos)}
+            {navItem(<IconHeart />, "收藏", view.type === "favorites", () => setView({ type: "favorites" }))}
+            {navItem(<IconUser />, "人物", view.type === "persons" || view.type === "person", () => setView({ type: "persons" }), stats?.persons)}
+          </nav>
+
+          <p className={sectionLabel}>标签</p>
+          <div className="space-y-px">
+            {tags.map((t) => {
+              const active = view.type === "tag" && view.tagId === t.id;
+              return (
+                <div key={t.id} className={`group flex h-[30px] items-center rounded-lg pr-1 transition duration-150 ${active ? "bg-black/[0.08]" : "hover:bg-black/[0.04]"}`}>
+                  <button type="button" onClick={() => setView({ type: "tag", tagId: t.id, name: t.name })} className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 text-left text-[13px]">
+                    <span className={active ? "text-[#007AFF]" : "text-[#86868B]"}><IconTag /></span>
+                    <span className={`min-w-0 flex-1 truncate ${active ? "font-medium" : ""}`}>{t.name}</span>
+                  </button>
+                  <button
+                    type="button" title={`删除标签 ${t.name}`} aria-label={`删除标签 ${t.name}`}
+                    className="rounded-full p-1 text-[#86868B] opacity-0 transition duration-150 hover:text-[#FF3B30] group-hover:opacity-100"
+                    onClick={() => setDeleteTagTarget(t)}
+                  >
+                    <IconX size={12} />
+                  </button>
+                </div>
+              );
+            })}
+            {tags.length === 0 && <p className="px-2.5 py-1 text-xs text-[#86868B]">暂无标签</p>}
+          </div>
+          <div className="mt-1.5 flex items-center gap-1 px-0.5">
+            <Input
+              value={newTagName}
+              onChange={(e) => setNewTagName(e.target.value)}
+              placeholder="新建标签"
+              className="h-7 min-w-0 flex-1 bg-black/[0.05] text-xs"
+              onKeyDown={async (e) => {
+                if (e.key === "Enter" && newTagName.trim()) {
+                  try {
+                    await api.createTag(newTagName.trim(), TAG_COLORS[tags.length % TAG_COLORS.length]);
+                    setNewTagName("");
+                    await refreshAll();
+                  } catch (err) { setError(`创建标签失败：${String(err)}`); }
+                }
+              }}
+            />
+            <button
+              type="button" aria-label="新建标签" disabled={!newTagName.trim()}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[#007AFF] transition hover:bg-black/[0.05] disabled:opacity-30"
+              onClick={async () => {
+                try {
+                  await api.createTag(newTagName.trim(), TAG_COLORS[tags.length % TAG_COLORS.length]);
+                  setNewTagName("");
+                  await refreshAll();
+                } catch (err) { setError(`创建标签失败：${String(err)}`); }
+              }}
+            >
+              <IconPlus size={15} />
+            </button>
+          </div>
+
+          <p className={sectionLabel}>AI 标签</p>
+          {aiTags.length === 0 ? (
+            <p className="px-2.5 py-1 text-xs leading-5 text-[#86868B]">暂无 AI 标签，去「设置」运行 AI 分类后会显示在这里。</p>
+          ) : (
+            <nav className="space-y-px">
+              {aiTags.map((at) =>
+                navItem(
+                  <IconSparkles size={15} className="text-[#AF52DE]" />,
+                  at.name,
+                  view.type === "ai_tag" && view.name === at.name,
+                  () => setView({ type: "ai_tag", name: at.name }),
+                  at.count,
+                ),
+              )}
+            </nav>
+          )}
+
+          <p className={sectionLabel}>智能文件夹</p>
+          <div className="space-y-px">
+            {smartFolders.map((f) =>
+              navItem(<IconFolder />, f.name, view.type === "smart" && view.folderId === f.id, () => setView({ type: "smart", folderId: f.id, name: f.name })),
+            )}
+            <button type="button" onClick={() => setView({ type: "smart", folderId: -1, name: "" })} className="flex h-[30px] w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] text-[#007AFF] transition duration-150 hover:bg-black/[0.04]">
+              <IconPlus size={15} />
+              <span>管理 / 新建</span>
+            </button>
+          </div>
+
+          <p className={sectionLabel}>工具</p>
+          <div className="space-y-px">
+            {navItem(<IconCopy />, "重复文件", view.type === "duplicates", () => setView({ type: "duplicates" }), stats?.duplicates)}
+            {navItem(<IconTrash />, "最近删除", view.type === "recently_deleted", () => setView({ type: "recently_deleted" }), stats?.recently_deleted)}
+            {navItem(<IconSettings />, "设置", view.type === "settings", () => setView({ type: "settings" }))}
+          </div>
+
+          <div className="mt-auto pt-3">
+            <p className="px-2.5 pb-1 text-[11px] font-semibold uppercase tracking-[0.06em] text-[#86868B]">库文件夹</p>
+            {folders.length === 0 && <p className="px-2.5 py-0.5 text-xs text-[#86868B]">尚未导入文件夹</p>}
+            {folders.map((f) => (
+              <div key={f} className="group flex items-center gap-1 px-2.5">
+                <p className="min-w-0 flex-1 truncate text-xs leading-5 text-[#86868B]" title={f}>{f}</p>
+                <button type="button" title="移除库文件夹" aria-label={`移除库文件夹 ${f}`}
+                  className="shrink-0 rounded-full p-0.5 text-[#86868B] opacity-0 transition hover:text-[#FF3B30] group-hover:opacity-100"
+                  onClick={() => setRemoveFolderTarget(f)}>
+                  <IconX size={11} />
+                </button>
+              </div>
+            ))}
+            <button type="button" onClick={importFolders} disabled={importing} className="mt-1.5 flex h-8 items-center gap-2 rounded-lg px-2.5 text-[13px] text-[#007AFF] transition duration-150 hover:bg-black/[0.04] disabled:opacity-40">
+              <IconImport size={15} />
+              <span>{importing ? "导入中…" : "导入文件夹"}</span>
+            </button>
+          </div>
+        </aside>
+
+        {/* Main column */}
+        <main className="relative flex min-w-0 flex-1 flex-col bg-white">
+          {view.type !== "settings" && view.type !== "duplicates" && view.type !== "persons" && view.type !== "recently_deleted" && !(view.type === "smart" && view.folderId === -1) && (
+            <header className="z-10 border-b border-black/[0.08] bg-white/80 px-5 pb-3 pt-4 backdrop-blur-xl">
+              <div className="flex items-center gap-3">
+                <div className="min-w-0 shrink-0">
+                  <h2 className="truncate text-[22px] font-semibold leading-7 tracking-tight">{viewTitle().replace(/^(标签|智能文件夹|AI 标签)：/, "")}</h2>
+                  <p className="text-xs tabular-nums text-[#86868B]">{loading ? "正在加载" : `${total.toLocaleString()} 项`}</p>
+                </div>
+                <div className="flex-1" />
+                <form
+                  className="relative w-64 shrink-0"
+                  onSubmit={(e) => { e.preventDefault(); setQuery(queryInput.trim()); }}
+                >
+                  <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[#86868B]"><IconSearch size={14} /></span>
+                  <input
+                    value={queryInput}
+                    onChange={(e) => setQueryInput(e.target.value)}
+                    placeholder="搜索"
+                    className="h-8 w-full rounded-full bg-black/[0.06] pl-8 pr-3 text-[13px] outline-none transition duration-150 placeholder:text-[#86868B] focus:bg-white focus:shadow-[0_0_0_3px_rgba(0,122,255,0.25)]"
+                  />
+                </form>
+                <Select value={sort} onChange={(e) => setSort(e.target.value)} title="排序" className="h-8 shrink-0 rounded-full bg-black/[0.06] px-3 text-[13px]">
+                  <option value="taken_at_desc">拍摄时间 ↓</option>
+                  <option value="taken_at_asc">拍摄时间 ↑</option>
+                  <option value="created_at_desc">导入时间 ↓</option>
+                  <option value="size_desc">大小 ↓</option>
+                  <option value="size_asc">大小 ↑</option>
+                  <option value="name_asc">名称 A–Z</option>
+                </Select>
+                <button type="button" onClick={() => setShowFilters((v) => !v)} title="筛选" aria-label="筛选" className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition duration-150 ${showFilters ? "bg-[#007AFF] text-white" : "bg-black/[0.06] text-[#1D1D1F] hover:bg-black/[0.09]"}`}>
+                  <IconSliders size={15} />
+                </button>
+                <button type="button" onClick={selectAllCurrentView} disabled={selectingAll || total === 0} title="全选当前筛选下的全部素材（Ctrl+A）" className="h-8 shrink-0 rounded-full px-3 text-[13px] text-[#007AFF] transition duration-150 hover:bg-black/[0.05] disabled:opacity-40">
+                  {selectingAll ? "全选中…" : "全选"}
+                </button>
+                <button type="button" onClick={importFolders} disabled={importing} className="flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-[13px] text-[#007AFF] transition duration-150 hover:bg-black/[0.05] disabled:opacity-40">
+                  <IconImport size={15} />
+                  <span>{importing ? "导入中…" : "导入"}</span>
+                </button>
+              </div>
+              {showFilters && (
+                <div className="mt-3 flex flex-wrap items-end gap-x-4 gap-y-2 text-xs text-[#86868B]">
+                  <label className="flex flex-col gap-1">评分
+                    <Select value={rating} onChange={(e) => setRating(e.target.value)} className="w-28">
+                      <option value="">不限</option>
+                      {[1, 2, 3, 4, 5].map((n) => (<option key={n} value={n}>{n} 星及以上</option>))}
+                    </Select>
+                  </label>
+                  <label className="flex flex-col gap-1">日期 从
+                    <Input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="w-36" />
+                  </label>
+                  <label className="flex flex-col gap-1">日期 到
+                    <Input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} className="w-36" />
+                  </label>
+                  <label className="flex flex-col gap-1">大小 ≥ (MB)
+                    <Input type="number" min={0} value={minSizeMB} onChange={(e) => setMinSizeMB(e.target.value)} className="w-24" />
+                  </label>
+                  <label className="flex flex-col gap-1">大小 ≤ (MB)
+                    <Input type="number" min={0} value={maxSizeMB} onChange={(e) => setMaxSizeMB(e.target.value)} className="w-24" />
+                  </label>
+                  <label className="flex flex-col gap-1">时长 ≥ (秒)
+                    <Input type="number" min={0} value={minDuration} onChange={(e) => setMinDuration(e.target.value)} className="w-24" />
+                  </label>
+                  <label className="flex flex-col gap-1">时长 ≤ (秒)
+                    <Input type="number" min={0} value={maxDuration} onChange={(e) => setMaxDuration(e.target.value)} className="w-24" />
+                  </label>
+                  <button type="button" className="pb-1.5 text-[13px] text-[#007AFF] hover:underline" onClick={() => {
+                    setRating(""); setDateFrom(""); setDateTo("");
+                    setMinSizeMB(""); setMaxSizeMB("");
+                    setMinDuration(""); setMaxDuration("");
+                    setQuery(""); setQueryInput("");
+                  }}>清除筛选</button>
+                </div>
+              )}
+            </header>
+          )}
+
+          <div className="flex min-h-0 flex-1">
+            <div className="min-w-0 flex-1">
+              {view.type === "recently_deleted" ? (
+                <RecentlyDeletedView onError={onError} onChanged={refreshAll} />
+              ) : view.type === "duplicates" ? (
+                <DuplicatesView onError={onError} />
+              ) : view.type === "settings" ? (
+                <SettingsView onError={onError} />
+              ) : view.type === "smart" && view.folderId === -1 ? (
+                <SmartFoldersView tags={tags} onOpen={(f) => setView({ type: "smart", folderId: f.id, name: f.name })} onError={onError} />
+              ) : view.type === "persons" ? (
+                <PersonsView onOpenPerson={(id, name) => setView({ type: "person", personId: id, personName: name })} onError={onError} />
+              ) : loading ? (
+                <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
+              ) : (
+                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openDetail} onLoadMore={loadMore} hasMore={items.length < total} loadingMore={loadingMore} />
+              )}
+            </div>
+
+            {detailAsset && isGridView && (
+              <DetailPanel
+                asset={detailAsset}
+                tags={tags}
+                assetTagIds={[]}
+                onClose={() => setDetailAsset(null)}
+                onChanged={(updated) => {
+                  setDetailAsset(updated);
+                  setItems((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+                }}
+                onError={onError}
+                onAiTagClick={(name) => { setDetailAsset(null); setView({ type: "ai_tag", name }); }}
+              />
+            )}
+          </div>
+
+          {selectedIds.size > 0 && isGridView && (
+            <BatchBar
+              count={selectedIds.size}
+              ids={[...selectedIds]}
+              tags={tags}
+              onDone={async () => {
+                setSelectedIds(new Set());
+                await refreshAll();
+                await loadPage(0, false);
+              }}
+              onClear={() => setSelectedIds(new Set())}
+              onError={onError}
+              personContext={view.type === "person" ? { personId: view.personId, personName: view.personName ?? `人物 #${view.personId}` } : null}
+            />
+          )}
+        </main>
+      </div>
+      <ConfirmDialog
+        open={deleteTagTarget !== null}
+        title="删除标签"
+        message={<>确定删除标签「{deleteTagTarget?.name}」吗？只会删除标签本身及其与素材的关联，不会删除任何照片、视频或真实文件。此操作不可恢复。</>}
+        confirmLabel="删除标签"
+        destructive
+        onCancel={() => setDeleteTagTarget(null)}
+        onConfirm={async () => {
+          if (!deleteTagTarget) return;
+          try { await api.deleteTag(deleteTagTarget.id); setDeleteTagTarget(null); await refreshAll(); }
+          catch (err) { setError(`删除标签失败：${String(err)}`); }
+        }}
+      />
+      <ConfirmDialog
+        open={removeFolderTarget !== null}
+        title="移除库文件夹"
+        message={<>确定将「{removeFolderTarget}」从库文件夹中移除吗？不会删除真实文件，也不会删除已导入素材的标签和评分；之后该文件夹的新文件将不再被自动监听。</>}
+        confirmLabel="移除"
+        destructive
+        onCancel={() => setRemoveFolderTarget(null)}
+        onConfirm={async () => {
+          if (!removeFolderTarget) return;
+          try { await api.removeFolder(removeFolderTarget); setRemoveFolderTarget(null); await refreshAll(); }
+          catch (err) { setError(`移除库文件夹失败：${String(err)}`); }
+        }}
+      />
+    </div>
+  );
+}
