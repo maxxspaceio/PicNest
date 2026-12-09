@@ -1,0 +1,258 @@
+import React, { useState } from "react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { api, type Tag } from "../lib/api";
+import { Button, ConfirmDialog, Dialog, Input } from "./ui";
+
+/** 目标是否在某个库文件夹内（含其子目录）；Windows 路径大小写/斜杠不敏感。 */
+export function isWithinLibrary(dest: string, folders: string[]): boolean {
+  const norm = (s: string) => s.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const d = norm(dest);
+  return folders.some((f) => {
+    const base = norm(f);
+    return d === base || d.startsWith(base + "/");
+  });
+}
+
+export default function BatchBar({
+  count,
+  ids,
+  tags,
+  onDone,
+  onClear,
+  onError,
+  personContext,
+}: {
+  count: number;
+  ids: number[];
+  tags: Tag[];
+  onDone: () => void;
+  onClear: () => void;
+  onError: (msg: string) => void;
+  personContext?: { personId: number; personName: string } | null;
+}) {
+  const [tagOpen, setTagOpen] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [selectedTagIds, setSelectedTagIds] = useState<number[]>([]);
+  const [pattern, setPattern] = useState("{date}_{name}_{n}");
+  const [busy, setBusy] = useState(false);
+  const [moveDest, setMoveDest] = useState<string | null>(null);
+  const [moveDestInLibrary, setMoveDestInLibrary] = useState(true);
+  const [addDestToLibrary, setAddDestToLibrary] = useState(true);
+  const [xmpOpen, setXmpOpen] = useState(false);
+  const [removePersonOpen, setRemovePersonOpen] = useState(false);
+
+  const run = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await fn();
+      onDone();
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <div className="absolute bottom-5 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-full border border-black/[0.06] bg-white/85 py-1.5 pl-4 pr-2 shadow-[0_8px_32px_rgba(0,0,0,0.16)] backdrop-blur-xl">
+        <span className="mr-1 text-[13px] tabular-nums text-[#86868B]">已选 {count} 项</span>
+        <Button size="sm" onClick={() => setTagOpen(true)} disabled={busy}>
+          打标签
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={async () => {
+            const dest = await openDialog({ directory: true, multiple: false, title: "选择目标文件夹" });
+            if (!dest || Array.isArray(dest)) return;
+            let inLibrary = true;
+            try {
+              inLibrary = isWithinLibrary(dest, await api.getFolders());
+            } catch {
+              inLibrary = true;
+            }
+            setMoveDestInLibrary(inLibrary);
+            setAddDestToLibrary(true);
+            setMoveDest(dest);
+          }}
+        >
+          移动
+        </Button>
+        <Button size="sm" variant="outline" onClick={() => setRenameOpen(true)} disabled={busy}>
+          重命名
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => setXmpOpen(true)}
+        >
+          写回 XMP
+        </Button>
+        {personContext && (
+          <Button size="sm" variant="outline" onClick={() => setRemovePersonOpen(true)} disabled={busy}>
+            从此人物移除
+          </Button>
+        )}
+        <Button size="sm" variant="destructive" onClick={() => setDeleteOpen(true)} disabled={busy}>
+          删除
+        </Button>
+        <button onClick={onClear} className="ml-1 rounded-full px-2.5 py-1 text-[13px] text-[#86868B] transition hover:bg-black/[0.05] hover:text-[#1D1D1F]">取消</button>
+      </div>
+
+      <Dialog open={tagOpen} onClose={() => setTagOpen(false)} title="批量打标签">
+        <p className="mb-3 text-[13px] text-[#86868B]">将以下标签添加到全部 {count} 个选中项：</p>
+        <div className="mb-4 flex flex-wrap gap-2">
+          {tags.length === 0 && <span className="text-[13px] text-[#86868B]">暂无标签，请先在左侧栏新建标签。</span>}
+          {tags.map((t) => {
+            const on = selectedTagIds.includes(t.id);
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() =>
+                  setSelectedTagIds((prev) =>
+                    on ? prev.filter((x) => x !== t.id) : [...prev, t.id],
+                  )
+                }
+                className={`rounded-full px-3 py-1 text-[13px] transition ${on ? "bg-[#007AFF] text-white" : "bg-black/[0.06] text-[#1D1D1F] hover:bg-black/[0.09]"}`}
+              >
+                {t.name}
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" onClick={() => setTagOpen(false)}>取消</Button>
+          <Button
+            disabled={selectedTagIds.length === 0 || busy}
+            onClick={() =>
+              run(async () => {
+                await api.batchTag(ids, selectedTagIds);
+                setTagOpen(false);
+                setSelectedTagIds([]);
+              })
+            }
+          >
+            确认打标签
+          </Button>
+        </div>
+      </Dialog>
+
+      <Dialog open={renameOpen} onClose={() => setRenameOpen(false)} title="批量重命名">
+        <p className="mb-2 text-[13px] text-[#86868B]">
+          将重命名选中的 {count} 个真实文件（不是只改库记录）。占位符：{"{n}"} 序号、{"{name}"} 原名、{"{date}"} 拍摄日期。预览：{pattern.replace("{n}", "1").replace("{name}", "原文件名").replace("{date}", "20261210")}
+        </p>
+        <Input className="w-full" value={pattern} onChange={(e) => setPattern(e.target.value)} placeholder="{date}_{name}_{n}" />
+        <div className="mt-4 flex justify-end gap-2">
+          <Button variant="outline" onClick={() => setRenameOpen(false)}>取消</Button>
+          <Button
+            disabled={!pattern.trim() || busy}
+            onClick={() =>
+              run(async () => {
+                const r = await api.batchRename(ids, pattern);
+                if (r.errors.length > 0) onError(`重命名部分失败：${r.errors.join("; ")}`);
+                setRenameOpen(false);
+              })
+            }
+          >
+            确认重命名
+          </Button>
+        </div>
+      </Dialog>
+
+      <Dialog open={deleteOpen} onClose={() => setDeleteOpen(false)} title="删除选中项">
+        <p className="text-[13px]">
+          确定删除选中的 <b>{count}</b> 个文件吗？
+        </p>
+        <p className="mt-2 text-[13px] text-[#86868B]">
+          文件将移入「最近删除」，30 天内可恢复，标签、评分和收藏都会保留；原文件不会被移动。超过 30 天后将自动移入系统回收站。
+        </p>
+        <div className="mt-4 flex justify-end gap-2">
+          <Button variant="outline" onClick={() => setDeleteOpen(false)}>取消</Button>
+          <Button
+            variant="destructive"
+            disabled={busy}
+            onClick={() =>
+              run(async () => {
+                const r = await api.batchDelete(ids);
+                if (r.errors.length > 0) onError(`删除部分失败：${r.errors.join("; ")}`);
+                setDeleteOpen(false);
+              })
+            }
+          >
+            移入最近删除
+          </Button>
+        </div>
+      </Dialog>
+
+      <ConfirmDialog
+        open={removePersonOpen}
+        title="从此人物移除"
+        message={<>确定将选中的 <b>{count}</b> 张照片从「{personContext?.personName}」中移除吗？只解除人物关联，不会删除照片文件；之后重新运行人脸检测也不会自动加回此人物。</>}
+        confirmLabel="移除"
+        destructive
+        busy={busy}
+        onCancel={() => setRemovePersonOpen(false)}
+        onConfirm={() => run(async () => {
+          if (!personContext) return;
+          const r = await api.removeFromPerson(personContext.personId, ids);
+          if (r.errors.length > 0) onError(`移除部分失败：${r.errors.join("; ")}`);
+          setRemovePersonOpen(false);
+        })}
+      />
+      <ConfirmDialog
+        open={moveDest !== null}
+        title="移动选中项"
+        message={
+          <>
+            <p>确定将选中的 <b>{count}</b> 个真实文件移动到「{moveDest}」吗？文件路径会改变；如需撤销，需手动移回原文件夹。同名文件不会被覆盖，会逐个报错跳过。</p>
+            {!moveDestInLibrary && (
+              <div className="mt-3 rounded-[10px] bg-[#F5F5F7] p-3">
+                <p className="text-[#86868B]">该文件夹不在库文件夹内：移动后素材仍会显示，但之后往该文件夹添加的文件不会自动导入，外部改名或删除应用也感知不到。</p>
+                <label className="mt-2 flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={addDestToLibrary}
+                    onChange={(e) => setAddDestToLibrary(e.target.checked)}
+                    className="h-4 w-4 accent-[#007AFF]"
+                  />
+                  <span>同时添加到库文件夹并监听</span>
+                </label>
+              </div>
+            )}
+          </>
+        }
+        confirmLabel="移动"
+        busy={busy}
+        onCancel={() => setMoveDest(null)}
+        onConfirm={() => run(async () => {
+          if (!moveDest) return;
+          const r = await api.batchMove(ids, moveDest);
+          if (r.errors.length > 0) onError(`移动部分失败：${r.errors.join("; ")}`);
+          if (!moveDestInLibrary && addDestToLibrary) {
+            try { await api.addFolder(moveDest); }
+            catch (e) { onError(`已移动，但添加到库文件夹失败：${String(e)}`); }
+          }
+          setMoveDest(null);
+        })}
+      />
+      <ConfirmDialog
+        open={xmpOpen}
+        title="写回 XMP"
+        message={<>确定为选中的 <b>{count}</b> 个文件写回 XMP sidecar 吗？将在原文件旁生成或覆盖同名 .xmp 文件，原照片/视频本身不会被修改。</>}
+        confirmLabel="写回 XMP"
+        busy={busy}
+        onCancel={() => setXmpOpen(false)}
+        onConfirm={() => run(async () => {
+          const r = await api.writeXmp(ids);
+          if (r.errors.length > 0) onError(`写 XMP 部分失败：${r.errors.join("; ")}`);
+          setXmpOpen(false);
+        })}
+      />
+    </>
+  );
+}
