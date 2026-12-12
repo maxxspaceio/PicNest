@@ -120,18 +120,37 @@ pub fn process_file(path: &Path) -> Result<(NewAsset, Option<String>), String> {
     let sha256 = crate::hash::sha256_file(path).map_err(|e| format!("SHA256 失败: {}", e))?;
 
     let (width, height, duration, taken_at, phash, exif_json, warning) = if kind == "image" {
-        // 入库宽高为显示尺寸：orientation 5..=8 时与存储尺寸互换
-        let (sw, sh) = image::image_dimensions(path).unwrap_or((0, 0));
-        let (w, h) = crate::orientation::display_dimensions(
-            sw,
-            sh,
-            crate::orientation::read_orientation(path),
-        );
+        // 入库宽高为显示尺寸：普通格式 orientation 5..=8 时互换；
+        // HEIC/HEIF 由 heifer 返回 irot/imir 后的显示尺寸，不再互换。
+        let (w, h) = crate::orientation::image_display_dimensions(path).unwrap_or((0, 0));
         let (taken, exif_map) = read_exif(path);
         let exif_json =
             serde_json::to_string(&exif_map).unwrap_or_else(|_| "{}".to_string());
         let phash = crate::hash::phash_file(path);
-        (w as i64, h as i64, 0.0, taken, phash, exif_json, None)
+        // 解码失败/超限明确标识：仍入库（查看器降级占位+系统查看器入口），
+        // 警告进扫描 errors，不静默当正常图。
+        let warning = if w == 0 || h == 0 {
+            Some(format!(
+                "{}: 无法读取图片尺寸（文件损坏或格式不受支持），已入库，可用系统查看器打开",
+                path.display()
+            ))
+        } else if crate::orientation::exceeds_decode_limit(w, h) {
+            Some(format!(
+                "{}: 图片像素数超限 ({}x{} > {} 像素)，不生成缩略图/pHash，已降级占位，可用系统查看器打开",
+                path.display(),
+                w,
+                h,
+                crate::orientation::MAX_DECODE_PIXELS
+            ))
+        } else if phash.is_none() && crate::orientation::is_heif_file(path) {
+            Some(format!(
+                "{}: HEIC/HEIF 解码失败，不生成缩略图/pHash，已降级占位，可用系统查看器打开",
+                path.display()
+            ))
+        } else {
+            None
+        };
+        (w as i64, h as i64, 0.0, taken, phash, exif_json, warning)
     } else {
         match crate::video::probe(path) {
             Ok(vm) => {
@@ -211,7 +230,8 @@ pub fn scan_single_file(state: &AppState, path: &Path) -> Result<i64, String> {
     let id = ids.into_iter().next().ok_or("入库失败")?;
     // 缩略图缺失则补；旧库未检查方向且 orientation!=1 时重生（旧缩略图
     // 可能横躺/倒置）。重生成功（或方向正常）才置 orientation_checked。
-    let orientation = if asset.kind == "image" {
+    // HEIF 解码已应用 irot/imir，EXIF Orientation 不再参与摆正判断
+    let orientation = if asset.kind == "image" && !crate::orientation::is_heif_file(path) {
         crate::orientation::read_orientation(path)
     } else {
         1
@@ -341,18 +361,28 @@ pub fn scan_folders(state: &AppState, paths: &[String]) -> ScanOutcome {
                 let mut thumb_stale = false;
                 let mut dims_stale = false;
                 let mut orientation_normal = false;
+                // 旧版 HEIC 入库尺寸为 0x0（当时无解码器）：即使已置
+                // orientation_checked 也要自愈重处理，否则尺寸永远为 0。
+                let dims_zero = existing.width == 0 || existing.height == 0;
                 if existing.mtime == mtime
                     && existing.size == size
-                    && !existing.orientation_checked
+                    && (!existing.orientation_checked || dims_zero)
                     && kind_of(&ext_of(path)) == Some("image")
                 {
-                    let orientation = crate::orientation::read_orientation(path);
+                    // HEIF 已由 heifer 摆正，EXIF Orientation 不参与判断
+                    let orientation = if crate::orientation::is_heif_file(path) {
+                        1
+                    } else {
+                        crate::orientation::read_orientation(path)
+                    };
                     orientation_normal = orientation == 1;
                     if orientation != 1 {
                         thumb_stale = true;
-                        if let Ok((sw, sh)) = image::image_dimensions(path) {
-                            let (dw, dh) =
-                                crate::orientation::display_dimensions(sw, sh, orientation);
+                    }
+                    if orientation != 1 || dims_zero {
+                        if let Some((dw, dh)) =
+                            crate::orientation::image_display_dimensions(path)
+                        {
                             dims_stale = existing.width != dw as i64
                                 || existing.height != dh as i64;
                         }
@@ -727,5 +757,98 @@ mod tests {
         drop(conn);
         std::fs::rename(&offline, &src).unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_heic_ingests_with_warning_and_no_thumb() {
+        let base = std::env::temp_dir()
+            .join(format!("picnest-heic-corrupt-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&24u32.to_be_bytes());
+        bad.extend_from_slice(b"ftypheic");
+        bad.extend_from_slice(&0u32.to_be_bytes());
+        bad.extend_from_slice(b"mif1heic");
+        bad.extend_from_slice(&[0xAB; 512]);
+        let p = src.join("bad.heic");
+        std::fs::write(&p, &bad).unwrap();
+        // 入库但明确警告、尺寸 0、pHash 无
+        let (asset, warning) = process_file(&p).unwrap();
+        assert_eq!((asset.width, asset.height), (0, 0));
+        assert!(asset.phash.is_none());
+        assert!(warning.is_some(), "corrupt HEIC must be flagged");
+        // 缩略图失败且清除预置的旧图，不留错误图
+        let small = crate::thumbs::small_path(&lib, 42);
+        std::fs::create_dir_all(small.parent().unwrap()).unwrap();
+        std::fs::write(&small, b"stale").unwrap();
+        assert!(crate::thumbs::generate_thumb(&lib, 42, &p, "image").is_err());
+        assert!(!small.exists(), "stale thumb must be removed on failure");
+        assert!(!crate::thumbs::large_path(&lib, 42).exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_zero_dimensions_self_heal_on_rescan() {
+        // 旧版 HEIC 以 0x0 入库且 orientation_checked=1：增量扫描须自愈
+        let base = std::env::temp_dir()
+            .join(format!("picnest-zero-dims-heal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        make_png(&src.join("a.png"), 200, 30, 30);
+        db::init_db(&lib.join("library.db")).unwrap();
+        let state = AppState::new(lib.clone());
+        let first = scan_folders(&state, &[src.to_string_lossy().to_string()]);
+        assert_eq!(first.added, 1);
+        let conn = db::connect(&state).unwrap();
+        conn.execute(
+            "UPDATE assets SET width=0, height=0, orientation_checked=1",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let second = scan_folders(&state, &[src.to_string_lossy().to_string()]);
+        assert_eq!(second.updated, 1, "zero dims should reprocess: {:?}", second);
+        let conn = db::connect(&state).unwrap();
+        let a = db::get_asset_by_path(&conn, &src.join("a.png").to_string_lossy())
+            .unwrap()
+            .unwrap();
+        assert_eq!((a.width, a.height), (32, 32));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 真实 HEIC 样本全链路（样本不进仓库）：
+    /// PICNEST_HEIC_SAMPLE=/path/sample.heic cargo test --lib heic_sample -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn heic_sample_full_pipeline() {
+        let sample = std::env::var("PICNEST_HEIC_SAMPLE")
+            .expect("set PICNEST_HEIC_SAMPLE to a real .heic file");
+        let path = Path::new(&sample);
+        let (asset, warning) = process_file(path).unwrap();
+        println!(
+            "HEIC process_file: {}x{} phash={:?} taken_at={:?} warning={:?}",
+            asset.width, asset.height, asset.phash, asset.taken_at, warning
+        );
+        assert!(asset.width > 0 && asset.height > 0, "HEIC dims must not be 0x0");
+        assert!(asset.phash.is_some(), "HEIC pHash must compute");
+        assert!(warning.is_none(), "valid HEIC should not warn: {:?}", warning);
+        let lib = std::env::temp_dir().join(format!("picnest-heic-sample-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lib);
+        std::fs::create_dir_all(&lib).unwrap();
+        let t = std::time::Instant::now();
+        crate::thumbs::generate_thumb(&lib, 7, path, "image").expect("HEIC thumbs");
+        println!("HEIC generate_thumb (decode+2档): {:?}", t.elapsed());
+        let (sw, sh) = image::image_dimensions(crate::thumbs::small_path(&lib, 7)).unwrap();
+        let (lw, lh) = image::image_dimensions(crate::thumbs::large_path(&lib, 7)).unwrap();
+        println!("HEIC thumbs: small {}x{} large {}x{}", sw, sh, lw, lh);
+        assert!(sw <= 256 && sh <= 256 && lw <= 1024 && lh <= 1024);
+        let _ = std::fs::remove_dir_all(&lib);
     }
 }

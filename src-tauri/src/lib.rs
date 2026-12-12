@@ -97,6 +97,9 @@ pub fn resolve_library_dir(app: &tauri::AppHandle) -> PathBuf {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // HEIC/HEIF 真解码：启动即注册 heifer hook（幂等），之后全链路
+    // image::ImageReader（缩略图/pHash/AI/OCR/语义/人脸）可直接解 HEIC。
+    orientation::ensure_heic_decoder();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())

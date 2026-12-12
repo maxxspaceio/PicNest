@@ -4,11 +4,81 @@
 //!
 //! 约定：assets.width/height 一律存**显示尺寸**（orientation 5..=8 时宽高
 //! 互换）；缩略图与 pHash 都基于摆正后的图像。
+//!
+//! HEIC/HEIF 例外：heifer 解码时已应用容器内的 clap/irot/imir 变换，
+//! 返回的就是显示方向像素与显示尺寸；HEIF 内的 EXIF Orientation 仅供
+//! 参考（heifer 文档明确），再叠加 EXIF 旋转会双重旋转。故 HEIF 路径
+//! 一律不再做 EXIF 摆正/宽高互换。
 
 use image::DynamicImage;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::path::Path;
+use std::sync::Once;
+
+/// 解码像素数上限（防恶意/损坏大图 OOM）：1 亿像素覆盖 48MP 手机与
+/// 100MP 中画幅；RGBA8 约 400MB，再叠加 image crate 默认 512MiB
+/// max_alloc 与缩略图并行，超限明确报错走降级占位，不硬解。
+pub const MAX_DECODE_PIXELS: u64 = 100_000_000;
+
+/// 注册 heifer 的 image crate decoder hook（幂等，进程内只注册一次）：
+/// 注册后全链路 `image::ImageReader`（缩略图/pHash/AI 预处理/OCR/语义/
+/// 人脸）都能直接解 HEIC/HEIF。app 启动（lib::run）调用一次，
+/// decode_oriented / image_display_dimensions 也会兜底调用，
+/// 保证 watcher/索引队列等入口不依赖调用顺序。
+/// max_threads=4：缩略图已有 rayon 外层并行，HEIC grid 内层再全核
+/// 并行会过度订阅；单图 AI 预处理 4 线程也足够。
+pub fn ensure_heic_decoder() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        heifer::image_crate::register_image_decoder_hooks_with_options(
+            heifer::Options::new()
+                .with_max_pixels(MAX_DECODE_PIXELS)
+                .with_max_threads(4),
+        );
+    });
+}
+
+/// 是否 HEIF 容器（按 ftyp major/compatible brand 嗅探内容，不只看
+/// 扩展名：改名文件也判得对）。读不到文件时退回扩展名判断。
+pub fn is_heif_file(path: &Path) -> bool {
+    const BRANDS: &[[u8; 4]] = &[
+        *b"heic", *b"heix", *b"heim", *b"heis", *b"hevc", *b"hevx", *b"mif1", *b"mif2",
+        *b"msf1",
+    ];
+    if let Ok(mut f) = File::open(path) {
+        let mut head = [0u8; 64];
+        if let Ok(n) = f.read(&mut head) {
+            if n >= 12 && &head[4..8] == b"ftyp" {
+                let box_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+                let end = box_size.clamp(12, n);
+                // major brand 在 8..12，compatible brands 从 16 起每 4 字节一个
+                let mut off = 8;
+                while off + 4 <= end {
+                    if BRANDS.contains(&[head[off], head[off + 1], head[off + 2], head[off + 3]]) {
+                        return true;
+                    }
+                    off += 4;
+                    if off == 12 {
+                        off = 16; // 跳过 minor_version
+                    }
+                }
+                return false;
+            }
+        }
+    }
+    matches!(
+        path.extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .as_deref(),
+        Some("heic" | "heif" | "hif")
+    )
+}
+
+/// 像素数是否超解码上限。
+pub fn exceeds_decode_limit(width: u32, height: u32) -> bool {
+    u64::from(width).saturating_mul(u64::from(height)) > MAX_DECODE_PIXELS
+}
 
 /// 读取 EXIF Orientation（1..=8）；无 EXIF/无该字段/解析失败返回 1（正常）。
 pub fn read_orientation(path: &Path) -> u16 {
@@ -64,15 +134,72 @@ pub fn apply_orientation(img: DynamicImage, orientation: u16) -> DynamicImage {
     }
 }
 
+/// 读取显示尺寸（只读容器头、不解像素；入库用）。
+/// HEIF：heifer hook 返回的已是 irot/imir 后的显示尺寸，不再互换；
+/// hook 因超像素上限拒绝时用 heifer::read_info 兜底拿尺寸（仍入库，
+/// 解码阶段再明确报超限）。其它格式：存储尺寸按 EXIF Orientation 互换。
+pub fn image_display_dimensions(path: &Path) -> Option<(u32, u32)> {
+    ensure_heic_decoder();
+    let heif = is_heif_file(path);
+    match image::image_dimensions(path) {
+        Ok((w, h)) => {
+            if heif {
+                Some((w, h))
+            } else {
+                Some(display_dimensions(w, h, read_orientation(path)))
+            }
+        }
+        Err(_) if heif => {
+            // 超限/hook 拒绝：读容器头兜底（文件过大则放弃，避免整读入内存）
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+            if size > 256 * 1024 * 1024 {
+                return None;
+            }
+            let bytes = std::fs::read(path).ok()?;
+            heifer::read_info(&bytes).ok().map(|info| (info.width, info.height))
+        }
+        Err(_) => None,
+    }
+}
+
 /// 解码图片并按 EXIF Orientation 摆正（缩略图/pHash 共用）。
+/// HEIC/HEIF 由 heifer 解码且已应用 irot/imir，不再叠加 EXIF 旋转
+/// （防双重旋转）。解码前先读头查像素上限，超限/失败明确报错，
+/// 调用方降级占位（无缩略图 + 查看器系统查看器入口）。
 pub fn decode_oriented(path: &Path) -> Result<DynamicImage, String> {
+    ensure_heic_decoder();
+    let heif = is_heif_file(path);
+    let label = if heif { "HEIC/HEIF " } else { "" };
+    // 先读头拿尺寸查上限（heifer 只解析容器头，不解像素；超限 HEIC
+    // hook 读头即拒绝，image_display_dimensions 有 read_info 兜底）
+    if let Some((w, h)) = image_display_dimensions(path) {
+        if exceeds_decode_limit(w, h) {
+            return Err(format!(
+                "{}图片像素数超限: {}x{} = {} 像素 > 上限 {}，已降级占位（可用系统查看器打开原图）",
+                label,
+                w,
+                h,
+                u64::from(w) * u64::from(h),
+                MAX_DECODE_PIXELS
+            ));
+        }
+    }
     let img = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
         .map_err(|e| e.to_string())?
         .decode()
-        .map_err(|e| e.to_string())?;
-    Ok(apply_orientation(img, read_orientation(path)))
+        .map_err(|e| {
+            format!(
+                "{}解码失败: {}（已降级占位，可用系统查看器打开原图）",
+                label, e
+            )
+        })?;
+    if heif {
+        Ok(img)
+    } else {
+        Ok(apply_orientation(img, read_orientation(path)))
+    }
 }
 
 #[cfg(test)]
@@ -186,5 +313,92 @@ mod tests {
         left_red_right_blue().save(&plain).unwrap();
         assert_eq!(read_orientation(&plain), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heif_brand_sniffing_and_pixel_limit() {
+        let dir = std::env::temp_dir().join(format!("picnest-heif-sniff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // ftyp: size=24, major=mif1, minor=0, compatible=[mif1, heic]
+        let mut heic = Vec::new();
+        heic.extend_from_slice(&24u32.to_be_bytes());
+        heic.extend_from_slice(b"ftypmif1");
+        heic.extend_from_slice(&0u32.to_be_bytes());
+        heic.extend_from_slice(b"mif1heic");
+        let p = dir.join("photo.bin"); // 扩展名无关，靠内容嗅探
+        std::fs::write(&p, &heic).unwrap();
+        assert!(is_heif_file(&p));
+        // MP4 ftyp 不是 HEIF
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&24u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftypisom");
+        mp4.extend_from_slice(&0u32.to_be_bytes());
+        mp4.extend_from_slice(b"isomiso2");
+        let p = dir.join("clip.heic"); // 内容优先于扩展名
+        std::fs::write(&p, &mp4).unwrap();
+        assert!(!is_heif_file(&p));
+        // JPEG 内容不是 HEIF；不存在的文件退回扩展名
+        let p = dir.join("a.jpg");
+        left_red_right_blue().save(&p).unwrap();
+        assert!(!is_heif_file(&p));
+        assert!(is_heif_file(&dir.join("missing.heic")));
+        assert!(!is_heif_file(&dir.join("missing.jpg")));
+        // 像素上限边界：48MP 通过，>100MP 拒绝
+        assert!(!exceeds_decode_limit(8064, 6048));
+        assert!(!exceeds_decode_limit(10000, 10000));
+        assert!(exceeds_decode_limit(10001, 10000));
+        assert!(exceeds_decode_limit(u32::MAX, u32::MAX));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_heic_decode_fails_with_clear_error() {
+        let dir = std::env::temp_dir().join(format!("picnest-heic-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&24u32.to_be_bytes());
+        bad.extend_from_slice(b"ftypheic");
+        bad.extend_from_slice(&0u32.to_be_bytes());
+        bad.extend_from_slice(b"mif1heic");
+        bad.extend_from_slice(&[0xFF; 256]);
+        let p = dir.join("bad.heic");
+        std::fs::write(&p, &bad).unwrap();
+        assert!(is_heif_file(&p));
+        assert_eq!(image_display_dimensions(&p), None);
+        let err = decode_oriented(&p).unwrap_err();
+        assert!(err.contains("HEIC/HEIF"), "error should identify HEIC: {}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 真实 HEIC 样本集成测试（样本不进仓库）：
+    /// PICNEST_HEIC_SAMPLE=/path/sample.heic cargo test --lib heic_sample -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn heic_sample_decode_dimensions_and_timing() {
+        let sample = std::env::var("PICNEST_HEIC_SAMPLE")
+            .expect("set PICNEST_HEIC_SAMPLE to a real .heic file");
+        let path = Path::new(&sample);
+        assert!(is_heif_file(path));
+        let dims = image_display_dimensions(path).expect("HEIC dimensions");
+        println!("HEIC display dimensions: {}x{}", dims.0, dims.1);
+        let t = std::time::Instant::now();
+        let img = decode_oriented(path).expect("HEIC decode");
+        println!("HEIC decode_oriented: {:?}, {}x{}", t.elapsed(), img.width(), img.height());
+        assert_eq!((img.width(), img.height()), dims);
+        // AI/OCR/语义预处理的读图方式：裸 ImageReader 也必须能解（hook）
+        ensure_heic_decoder();
+        let t = std::time::Instant::now();
+        let img2 = image::ImageReader::open(path)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .expect("ImageReader HEIC decode");
+        println!("HEIC ImageReader decode: {:?}", t.elapsed());
+        assert_eq!((img2.width(), img2.height()), dims);
+        // pHash 链路
+        assert!(crate::hash::phash_file(path).is_some());
     }
 }

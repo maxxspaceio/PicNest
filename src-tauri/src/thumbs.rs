@@ -24,9 +24,20 @@ pub fn thumb_exists(library_dir: &Path, asset_id: i64) -> bool {
 }
 
 /// 为单个 asset 生成两档缩略图。
-/// 图片：image crate 直接解码缩放；视频：ffmpeg 抽首帧再缩放。
-/// 生成失败返回 Err，调用方记录错误但不中断导入。
+/// 图片：image crate 直接解码缩放（HEIC/HEIF 经 heifer hook 真解码）；
+/// 视频：ffmpeg 抽首帧再缩放。
+/// 生成失败返回 Err 并清除残留/旧缩略图（不留错误图冒充预览，
+/// 查看器走降级占位+系统查看器入口），调用方记录错误但不中断导入。
 pub fn generate_thumb(library_dir: &Path, asset_id: i64, path: &Path, kind: &str) -> Result<(), String> {
+    let result = generate_thumb_inner(library_dir, asset_id, path, kind);
+    if result.is_err() {
+        let _ = std::fs::remove_file(small_path(library_dir, asset_id));
+        let _ = std::fs::remove_file(large_path(library_dir, asset_id));
+    }
+    result
+}
+
+fn generate_thumb_inner(library_dir: &Path, asset_id: i64, path: &Path, kind: &str) -> Result<(), String> {
     let small = small_path(library_dir, asset_id);
     let large = large_path(library_dir, asset_id);
     if let Some(p) = small.parent() {
