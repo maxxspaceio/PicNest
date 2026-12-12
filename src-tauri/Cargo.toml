@@ -13,6 +13,8 @@ path = "src/lib.rs"
 [[bin]]
 name = "picnest-app"
 path = "src/main.rs"
+# bin 只是 lib::run() 入口、无自有测试，cargo test 不必为它生成测试目标。
+test = false
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
