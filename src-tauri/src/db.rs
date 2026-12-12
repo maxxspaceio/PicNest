@@ -333,6 +333,12 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
     if !face_cols.is_empty() && !face_cols.iter().any(|c| c == "removed_person_id") {
         conn.execute("ALTER TABLE faces ADD COLUMN removed_person_id INTEGER", [])?;
     }
+    // 旧库 FTS 回填：外部内容 FTS 只靠触发器同步新写入，已有行需 rebuild
+    let asset_count: i64 = conn.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0)).unwrap_or(0);
+    let fts_count: i64 = conn.query_row("SELECT COUNT(*) FROM assets_fts", [], |r| r.get(0)).unwrap_or(-1);
+    if asset_count != fts_count {
+        let _ = conn.execute("INSERT INTO assets_fts(assets_fts) VALUES('rebuild')", []);
+    }
     Ok(())
 }
 
@@ -409,7 +415,7 @@ pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlRes
                  ON CONFLICT(path) DO UPDATE SET filename=excluded.filename, format=excluded.format, \
                  kind=excluded.kind, size=excluded.size, width=excluded.width, height=excluded.height, \
                  duration=excluded.duration, taken_at=CASE WHEN assets.date_edited=1 THEN assets.taken_at ELSE excluded.taken_at END, mtime=excluded.mtime, \
-                 sha256=excluded.sha256, phash=excluded.phash, exif=excluded.exif, missing=0, ocr_text=NULL, clip_embedding=NULL, faces_checked=0, ai_tags='[]' /* 文件已变更，OCR/语义索引失效待重跑；deleted_at 不动：最近删除中的文件重扫不复活 */",
+                 sha256=excluded.sha256, phash=excluded.phash, exif=excluded.exif, missing=0, ocr_text=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ocr_text ELSE NULL END, clip_embedding=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.clip_embedding ELSE NULL END, faces_checked=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.faces_checked ELSE 0 END, ai_tags=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ai_tags ELSE '[]' END /* 文件已变更，OCR/语义索引失效待重跑；deleted_at 不动：最近删除中的文件重扫不复活 */",
             )?;
             for a in &assets[offset..end] {
                 let created_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();

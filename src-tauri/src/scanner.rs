@@ -312,6 +312,8 @@ pub fn scan_folders(state: &AppState, paths: &[String]) -> ScanOutcome {
                     && existing.size == size
                     && existing.sha256.is_some()
                 {
+                    // 文件已恢复可达：清除 missing 标记
+                    let _ = conn.execute("UPDATE assets SET missing = 0 WHERE id = ?1 AND missing = 1", rusqlite::params![existing.id]);
                     outcome.skipped += 1;
                     // 缩略图缺失则补
                     // kind 需再查一次（get_existing 未返回 kind 时用扩展名推断）
