@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { api, formatDate, formatDuration, formatSize, thumbUrl, type Asset, type AssetPerson, type Person, type Tag } from "../lib/api";
+import { api, formatDate, formatDuration, formatUtcDate, formatSize, thumbUrl, type Asset, type AssetPerson, type Person, type Tag } from "../lib/api";
 import { Badge, Button, ConfirmDialog, Stars } from "./ui";
 import { IconHeart, IconX } from "./icons";
 
@@ -338,7 +338,7 @@ export default function DetailPanel({
           <Row k="大小" v={formatSize(asset.size)} />
           {asset.duration > 0 && <Row k="时长" v={formatDuration(asset.duration)} />}
           <Row k="拍摄时间" v={formatDate(asset.taken_at)} />
-          <Row k="导入时间" v={formatDate(asset.created_at)} />
+          <Row k="导入时间" v={formatUtcDate(asset.created_at)} />
           {asset.sha256 && <Row k="SHA256" v={`${asset.sha256.slice(0, 16)}…`} />}
           {asset.phash && <Row k="pHash" v={asset.phash} />}
         </dl>

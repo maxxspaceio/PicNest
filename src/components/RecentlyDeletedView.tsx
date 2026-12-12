@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { api, type Asset } from "../lib/api";
+import { api, parseUtcNaive, type Asset } from "../lib/api";
 import { Button, ConfirmDialog, Spinner } from "./ui";
 import { IconTrash } from "./icons";
 import VirtualGrid from "./VirtualGrid";
@@ -8,7 +8,7 @@ const PAGE_LIMIT = 200;
 
 export function remainingDays(deletedAt: string | null): number {
   if (!deletedAt) return 30;
-  const t = new Date(deletedAt).getTime();
+  const t = parseUtcNaive(deletedAt).getTime();
   if (Number.isNaN(t)) return 30;
   const elapsed = Math.floor((Date.now() - t) / 86400000);
   return Math.max(0, 30 - elapsed);

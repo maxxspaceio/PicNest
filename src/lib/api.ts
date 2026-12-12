@@ -433,9 +433,22 @@ export function formatSize(bytes: number): string {
 
 export function formatDuration(sec: number): string {
   if (!sec || sec <= 0) return "";
-  const m = Math.floor(sec / 60);
-  const s = Math.round(sec % 60);
+  const total = Math.round(sec);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
   return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+/** 后端 created_at/deleted_at 是 UTC 裸字符串，按 UTC 解析再转本地显示。 */
+export function parseUtcNaive(iso: string): Date {
+  return new Date(/Z$|[+-]\d{2}:?\d{2}$/.test(iso) ? iso : `${iso}Z`);
+}
+
+export function formatUtcDate(iso: string | null): string {
+  if (!iso) return "—";
+  const d = parseUtcNaive(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("zh-CN", { hour12: false });
 }
 
 export function formatDate(iso: string | null): string {

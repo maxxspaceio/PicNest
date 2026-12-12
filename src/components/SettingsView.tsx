@@ -479,8 +479,8 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
               onClick={async () => {
                 try {
                   const path = await saveDialog({
-                    title: "导出库备份",
-                    defaultPath: "picnest-backup.zip",
+                    title: "备份库（生成文件夹，含 library.db 与元数据）",
+                    defaultPath: "picnest-backup",
                   });
                   if (!path) return;
                   const r = await api.backupLibrary(path);
