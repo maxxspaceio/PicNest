@@ -143,6 +143,8 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
           <p className="mt-3 border-t border-black/[0.06] pt-3 text-xs leading-relaxed text-[#86868B]">
             模型目录：{ai?.models_dir ?? "—"}
             {ai?.note ? ` · ${ai.note}` : ""}
+            <br />
+            模型下载走国内镜像优先、官方源兜底，支持断点续传与自动重试；中断后再次点击会从断点继续。
           </p>
           {!ai?.clip_available && (
             <p className="mt-2 rounded-lg bg-[#FFF7E8] p-2.5 text-xs leading-relaxed text-[#8A5A00]">

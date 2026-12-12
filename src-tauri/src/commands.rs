@@ -1593,44 +1593,200 @@ pub struct DownloadResult {
     pub message: String,
 }
 
-/// 下载单个模型文件到 models/（临时文件 + 大小校验 + 原子改名）。返回字节数。
+/// 模型下载源列表：HuggingFace 走 hf-mirror 镜像优先、官方兜底（同路径）；
+/// GitHub raw 无可靠官方镜像，保持官方源靠重试+断点续传。
+fn download_sources(url: &str) -> Vec<String> {
+    if let Some(rest) = url.strip_prefix("https://huggingface.co/") {
+        vec![
+            format!("https://hf-mirror.com/{}", rest),
+            url.to_string(),
+        ]
+    } else {
+        vec![url.to_string()]
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum ResumeAction {
+    /// 206 且 Range 起点与已有字节一致：追加
+    Append,
+    /// 200（服务器忽略 Range）或已有字节超过总长：从头覆盖
+    Overwrite,
+    /// 416 且已有字节等于总长：其实已下载完整
+    AlreadyComplete,
+    Retryable,
+    Fatal,
+}
+
+fn resume_decision(status: u16, existing: u64, range_start: Option<u64>, total: Option<u64>) -> ResumeAction {
+    match status {
+        200 => ResumeAction::Overwrite,
+        206 => {
+            if existing > 0 && range_start == Some(existing) {
+                ResumeAction::Append
+            } else if existing == 0 {
+                ResumeAction::Overwrite
+            } else {
+                // Range 起点对不上，数据不可信，从头来
+                ResumeAction::Overwrite
+            }
+        }
+        416 => match total {
+            Some(t) if existing >= t && existing > 0 => ResumeAction::AlreadyComplete,
+            _ => ResumeAction::Overwrite,
+        },
+        408 | 429 => ResumeAction::Retryable,
+        400..=499 => ResumeAction::Fatal,
+        _ => ResumeAction::Retryable,
+    }
+}
+
+/// 解析 Content-Range: bytes START-END/TOTAL（TOTAL 可为 *）
+fn parse_content_range(v: &str) -> (Option<u64>, Option<u64>) {
+    let v = v.trim().strip_prefix("bytes ").unwrap_or(v.trim());
+    let (range, total) = match v.split_once('/') {
+        Some((r, t)) => (r, t.trim().parse::<u64>().ok()),
+        None => (v, None),
+    };
+    let start = range.split('-').next().and_then(|s| s.trim().parse::<u64>().ok());
+    (start, total)
+}
+
+/// 下载单个模型文件到 models/：镜像优先、断点续传、自动重试（5 次退避）、
+/// 大小校验后原子改名。失败保留 .download 临时文件，下次点击从断点继续。
 fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, String> {
     let dir = state.models_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 models 目录失败: {}", e))?;
     let target = dir.join(filename);
     let tmp = dir.join(format!("{}.download", filename));
+    let sources = download_sources(url);
     let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(1800)))
+        .http_status_as_error(false)
+        .timeout_connect(Some(std::time::Duration::from_secs(20)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+        // 大文件（约 190MB）慢速网络也要下得完：body 总超时给足 1 小时/次尝试
+        .timeout_recv_body(Some(std::time::Duration::from_secs(3600)))
         .build()
         .new_agent();
-    let result: Result<(), String> = (|| {
-        let mut resp = agent.get(url).call().map_err(|e| e.to_string())?;
-        let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        let mut reader = resp.body_mut().as_reader();
-        std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-            if size < 1_000 {
-                let _ = std::fs::remove_file(&tmp);
+
+    let finalize = |tmp: &std::path::Path, target: &std::path::Path| -> Result<u64, String> {
+        let size = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
+        if size < 1_000 {
+            let _ = std::fs::remove_file(tmp);
+            return Err(format!("下载文件过小（{} 字节），可能下载到了错误页面", size));
+        }
+        std::fs::rename(tmp, target).map_err(|e| format!("保存模型失败: {}", e))?;
+        Ok(size)
+    };
+
+    let mut last_err = String::new();
+    let mut tried: Vec<String> = Vec::new();
+    // 初次 + 5 次重试，源之间轮换（镜像/官方交替）
+    for attempt in 0..6u32 {
+        if attempt > 0 {
+            let backoff = std::cmp::min(2u64 << (attempt - 1), 30);
+            std::thread::sleep(std::time::Duration::from_secs(backoff));
+        }
+        let src = &sources[(attempt as usize) % sources.len()];
+        if !tried.contains(src) {
+            tried.push(src.clone());
+        }
+        let existing = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        let mut req = agent
+            .get(src.as_str())
+            .header("User-Agent", "PicNest/0.1 (model downloader)")
+            .header("Accept-Encoding", "identity");
+        if existing > 0 {
+            req = req.header("Range", format!("bytes={}-", existing));
+        }
+        let mut resp = match req.call() {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("{} 连接失败: {}", src, e);
+                continue;
+            }
+        };
+        let status = resp.status().as_u16();
+        let (range_start, range_total) = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .map(parse_content_range)
+            .unwrap_or((None, None));
+        let content_length = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        match resume_decision(status, existing, range_start, range_total) {
+            ResumeAction::Fatal => {
                 return Err(format!(
-                    "下载文件过小（{} 字节），可能下载到了错误页面",
-                    size
+                    "下载失败: {} 返回 HTTP {}（不重试）。已试来源: {}；已下载 {} 字节保留断点",
+                    src, status, tried.join(", "), existing
                 ));
             }
-            std::fs::rename(&tmp, &target).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!("保存模型失败: {}", e)
-            })?;
-            Ok(size)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(format!("下载失败: {}", e))
+            ResumeAction::Retryable => {
+                last_err = format!("{} 返回 HTTP {}", src, status);
+                continue;
+            }
+            ResumeAction::AlreadyComplete => {
+                return finalize(&tmp, &target);
+            }
+            action @ (ResumeAction::Append | ResumeAction::Overwrite) => {
+                let append = action == ResumeAction::Append;
+                let expected_total = if append {
+                    range_total
+                } else {
+                    content_length
+                };
+                let file = if append {
+                    std::fs::OpenOptions::new().append(true).open(&tmp)
+                } else {
+                    std::fs::File::create(&tmp)
+                };
+                let mut file = match file {
+                    Ok(f) => f,
+                    Err(e) => return Err(format!("写入临时文件失败: {}", e)),
+                };
+                let mut reader = resp.body_mut().as_reader();
+                match std::io::copy(&mut reader, &mut file) {
+                    Ok(_) => {
+                        drop(file);
+                        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                        if let Some(total) = expected_total {
+                            if size < total {
+                                last_err = format!(
+                                    "{} 连接中断：已下载 {}/{} 字节",
+                                    src, size, total
+                                );
+                                continue;
+                            }
+                            if size > total {
+                                // 多出的数据不可信，截断到总长再校验
+                                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&tmp) {
+                                    let _ = f.set_len(total);
+                                }
+                            }
+                        }
+                        return finalize(&tmp, &target);
+                    }
+                    Err(e) => {
+                        drop(file);
+                        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                        last_err = format!("{} 下载中断: {}（已下载 {} 字节）", src, e, size);
+                        continue;
+                    }
+                }
+            }
         }
     }
+    let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+    Err(format!(
+        "下载失败（重试 5 次仍未完成）: {}。已试来源: {}；已下载 {} 字节保留断点，再次点击下载会从断点继续",
+        last_err,
+        tried.join(", "),
+        size
+    ))
 }
 
 #[tauri::command]
@@ -2550,5 +2706,40 @@ mod album_tests {
         assert_eq!(a.caption.as_deref(), Some("外婆的生日蛋糕"), "说明文字重扫保留");
         // 非法日期报错
         assert!(set_taken_at_impl(&state, &[ids[0]], Some("not-a-date".into())).is_err());
+    }
+
+    #[test]
+    fn download_sources_mirror_first() {
+        let s = download_sources("https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/model_quantized.onnx");
+        assert_eq!(s.len(), 2);
+        assert!(s[0].starts_with("https://hf-mirror.com/Xenova/clip-vit-base-patch32/"));
+        assert!(s[1].starts_with("https://huggingface.co/"));
+        let g = download_sources("https://github.com/opencv/opencv_zoo/raw/main/models/face.onnx");
+        assert_eq!(g.len(), 1);
+    }
+
+    #[test]
+    fn resume_decision_cases() {
+        // 206 且起点一致 -> 追加
+        assert_eq!(resume_decision(206, 100, Some(100), Some(500)), ResumeAction::Append);
+        // 200 服务器忽略 Range -> 覆盖
+        assert_eq!(resume_decision(200, 100, None, None), ResumeAction::Overwrite);
+        // 206 起点对不上 -> 覆盖
+        assert_eq!(resume_decision(206, 100, Some(0), Some(500)), ResumeAction::Overwrite);
+        // 416 且已完整 -> 已完成
+        assert_eq!(resume_decision(416, 500, None, Some(500)), ResumeAction::AlreadyComplete);
+        // 416 但总长未知/未完整 -> 覆盖重下
+        assert_eq!(resume_decision(416, 100, None, Some(500)), ResumeAction::Overwrite);
+        // 404 不重试，503/429 重试
+        assert_eq!(resume_decision(404, 0, None, None), ResumeAction::Fatal);
+        assert_eq!(resume_decision(503, 0, None, None), ResumeAction::Retryable);
+        assert_eq!(resume_decision(429, 0, None, None), ResumeAction::Retryable);
+    }
+
+    #[test]
+    fn parse_content_range_cases() {
+        assert_eq!(parse_content_range("bytes 100-499/500"), (Some(100), Some(500)));
+        assert_eq!(parse_content_range("bytes */500"), (None, Some(500)));
+        assert_eq!(parse_content_range("bytes 0-99/*"), (Some(0), None));
     }
 }
