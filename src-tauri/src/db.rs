@@ -339,13 +339,13 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
 /// 每次命令调用新建一个连接（WAL 下多连接安全；Connection 本身不是 Sync）。
 pub fn connect(state: &AppState) -> SqlResult<Connection> {
     let conn = Connection::open(&state.db_path)?;
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA busy_timeout = 5000;")?;
     Ok(conn)
 }
 
 pub fn connect_path(db_path: &Path) -> SqlResult<Connection> {
     let conn = Connection::open(db_path)?;
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
     Ok(conn)
 }
 

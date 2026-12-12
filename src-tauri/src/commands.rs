@@ -213,6 +213,7 @@ fn build_filter_conditions(
 ) -> (AssetFilter, Vec<String>, Vec<Value>, bool, Option<String>) {
     // 智能文件夹规则 -> 展开为过滤条件
     let mut filter = filter;
+    let mut impossible = false;
     if let Some(sf_id) = filter.smart_folder_id {
         if let Ok(Some(sf)) = conn
             .query_row(
@@ -228,7 +229,12 @@ fn build_filter_conditions(
             )
             .optional()
         {
-            if let Ok(rules) = serde_json::from_str::<serde_json::Value>(&sf.rules) {
+            let parsed = serde_json::from_str::<serde_json::Value>(&sf.rules);
+            match &parsed {
+                Ok(v) if v.as_object().map(|o| !o.is_empty()).unwrap_or(false) => {}
+                _ => impossible = true,
+            }
+            if let Ok(rules) = parsed {
                 if filter.tag_id.is_none() {
                     filter.tag_id = rules.get("tag_id").and_then(|v| v.as_i64());
                     // 兼容旧规则：前端曾保存 rules.tag=标签名，按名称查 id
@@ -271,6 +277,14 @@ fn build_filter_conditions(
         }
     }
 
+    if filter.smart_folder_id.is_some() {
+        // 智能文件夹不存在或规则无效：返回空集，绝不退化为整个图库
+        let exists = filter.smart_folder_id.map(|id| {
+            conn.query_row("SELECT COUNT(*) FROM smart_folders WHERE id=?1", params![id], |r| r.get::<_, i64>(0))
+                .map(|n| n > 0).unwrap_or(false)
+        }).unwrap_or(false);
+        if !exists { impossible = true; }
+    }
     let deleted_only = filter.deleted_only.unwrap_or(false);
     let mut conds: Vec<String> = vec![if deleted_only { "deleted_at IS NOT NULL".to_string() } else { "deleted_at IS NULL".to_string() }];
     // 已隐藏：普通视图/搜索默认排除；已隐藏集合只看隐藏项；最近删除不受影响
@@ -282,7 +296,12 @@ fn build_filter_conditions(
     if let Some(collection) = &filter.collection {
         if let Some(pred) = collection_predicate(collection) {
             conds.push(format!("({})", pred));
+        } else if collection != "recent" && collection != "hidden" {
+            impossible = true;
         }
+    }
+    if impossible {
+        conds.push("1 = 0".to_string());
     }
     let mut values: Vec<Value> = Vec::new();
     let mut fts_query: Option<String> = None;
@@ -976,14 +995,16 @@ pub fn batch_move(
         match move_file_cross_device(Path::new(&asset.path), &target) {
             Ok(()) => {
                 let new_path = target.to_string_lossy().to_string();
-                if conn
-                    .execute(
-                        "UPDATE assets SET path = ?1, filename = ?2 WHERE id = ?3",
-                        params![new_path, asset.filename, id],
-                    )
-                    .is_ok()
-                {
-                    moved += 1;
+                match conn.execute(
+                    "UPDATE assets SET path = ?1, filename = ?2 WHERE id = ?3",
+                    params![new_path, asset.filename, id],
+                ) {
+                    Ok(_) => moved += 1,
+                    Err(e) => {
+                        // DB 更新失败：把文件移回去，避免记录与文件不一致
+                        let _ = move_file_cross_device(&target, Path::new(&asset.path));
+                        errors.push(format!("{}: 移动后更新记录失败，已移回: {}", asset.filename, e));
+                    }
                 }
             }
             Err(e) => errors.push(format!("{}: {}", asset.path, e)),
@@ -995,6 +1016,28 @@ pub fn batch_move(
         deleted: 0,
         errors,
     })
+}
+
+
+/// 新文件名必须是单一文件名：拒绝路径分隔符/绝对路径/Windows 非法字符与保留名，
+/// 防止重命名 pattern 把文件移出原目录。
+fn validate_filename(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("新文件名不能为空".into());
+    }
+    if name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+        return Err(format!("新文件名含非法字符: {}", name));
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err(format!("新文件名不能以点或空格结尾: {}", name));
+    }
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem[3..].chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err(format!("新文件名是 Windows 保留名: {}", name));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1043,6 +1086,10 @@ pub fn batch_rename(
         } else {
             format!("{}.{}", new_name, ext)
         };
+        if let Err(e) = validate_filename(&new_name) {
+            errors.push(format!("{}: {}", asset.filename, e));
+            continue;
+        }
         let old_path = PathBuf::from(&asset.path);
         let new_path = old_path.with_file_name(&new_name);
         if new_path.exists() && new_path != old_path {
@@ -1052,14 +1099,15 @@ pub fn batch_rename(
         match std::fs::rename(&old_path, &new_path) {
             Ok(()) => {
                 let new_path_s = new_path.to_string_lossy().to_string();
-                if conn
-                    .execute(
-                        "UPDATE assets SET path = ?1, filename = ?2 WHERE id = ?3",
-                        params![new_path_s, new_name, id],
-                    )
-                    .is_ok()
-                {
-                    renamed += 1;
+                match conn.execute(
+                    "UPDATE assets SET path = ?1, filename = ?2 WHERE id = ?3",
+                    params![new_path_s, new_name, id],
+                ) {
+                    Ok(_) => renamed += 1,
+                    Err(e) => {
+                        let _ = std::fs::rename(&new_path, &old_path);
+                        errors.push(format!("{}: 重命名后更新记录失败，已改回: {}", asset.filename, e));
+                    }
                 }
             }
             Err(e) => errors.push(format!("{}: {}", asset.path, e)),
@@ -1551,9 +1599,14 @@ pub fn create_smart_folder(
     if name.trim().is_empty() {
         return err("智能文件夹名不能为空");
     }
-    // rules 必须是合法 JSON 字符串
-    serde_json::from_str::<serde_json::Value>(&rules)
+    // rules 必须是含已知键的非空 JSON 对象
+    let parsed = serde_json::from_str::<serde_json::Value>(&rules)
         .map_err(|e| format!("rules 不是合法 JSON: {}", e))?;
+    let obj = parsed.as_object().ok_or("rules 必须是 JSON 对象")?;
+    const KNOWN: [&str; 9] = ["tag_id", "tag", "ai_tag", "favorite", "rating", "kind", "date_from", "date_to", "collection"];
+    if obj.is_empty() || obj.keys().any(|k| !KNOWN.contains(&k.as_str())) {
+        return err("rules 不能为空且只能包含已知规则键");
+    }
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     conn.execute(
         "INSERT INTO smart_folders (name, rules) VALUES (?1, ?2)",
@@ -2741,5 +2794,14 @@ mod album_tests {
         assert_eq!(parse_content_range("bytes 100-499/500"), (Some(100), Some(500)));
         assert_eq!(parse_content_range("bytes */500"), (None, Some(500)));
         assert_eq!(parse_content_range("bytes 0-99/*"), (Some(0), None));
+    }
+
+    #[test]
+    fn validate_filename_rejects_traversal_and_reserved() {
+        assert!(validate_filename("../x.jpg").is_err());
+        assert!(validate_filename("a/b.jpg").is_err());
+        assert!(validate_filename("CON.jpg").is_err());
+        assert!(validate_filename("a.").is_err());
+        assert!(validate_filename("正常照片 1.jpg").is_ok());
     }
 }
