@@ -28,6 +28,29 @@ import RecentlyDeletedView from "./components/RecentlyDeletedView";
 import Viewer from "./components/Viewer";
 import ContextMenu, { type MenuState } from "./components/ContextMenu";
 import { isWithinLibrary } from "./components/BatchBar";
+import { COLOR_MARKS } from "./lib/color";
+import { buildAssetFilter, viewDescriptor } from "./lib/filter";
+import { RequestSequencer, clampWindowOffset, refreshWindow } from "./lib/grid";
+import { gridKeyScope } from "./lib/keyboard";
+import {
+  UndoStack,
+  fieldMap,
+  groupRestorePlan,
+  newlyAdded,
+  restorePlan,
+  snapshotAssetFields,
+  snapshotPriorAlbumMembers,
+  snapshotPriorTagMembership,
+  tagPairsToRemove,
+  type SnapshotDeps,
+  type UndoEntry,
+} from "./lib/undo";
+
+const snapshotDeps: SnapshotDeps = {
+  listAssetIds: api.listAssetIds,
+  listAssetTags: api.listAssetTags,
+  getAsset: api.getAsset,
+};
 
 type View =
   | { type: "all" }
@@ -123,6 +146,7 @@ export default function App() {
   const [maxSizeMB, setMaxSizeMB] = useState("");
   const [minDuration, setMinDuration] = useState("");
   const [maxDuration, setMaxDuration] = useState("");
+  const [colorFilter, setColorFilter] = useState("");
   const [sort, setSort] = useState("taken_at_desc");
 
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
@@ -148,8 +172,8 @@ export default function App() {
     localStorage.setItem("picnest.gridCell", String(cell));
   }, []);
   const [showShortcuts, setShowShortcuts] = useState(false);
-  const [toast, setToast] = useState<{ label: string; undo: () => Promise<void> } | null>(null);
-  const undoStackRef = useRef<{ label: string; undo: () => Promise<void> }[]>([]);
+  const [toast, setToast] = useState<UndoEntry | null>(null);
+  const undoStackRef = useRef(new UndoStack<UndoEntry>(20));
   const toastTimerRef = useRef<number | null>(null);
   const columnsRef = useRef(6);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -158,7 +182,6 @@ export default function App() {
   const pushUndo = useCallback((label: string, undo: () => Promise<void>) => {
     const entry = { label, undo };
     undoStackRef.current.push(entry);
-    if (undoStackRef.current.length > 20) undoStackRef.current.shift();
     setToast(entry);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 5000);
@@ -173,6 +196,8 @@ export default function App() {
       await entry.undo();
       await refreshRef.current();
     } catch (e) {
+      // 撤销失败保留条目，Ctrl+Z 可重试
+      undoStackRef.current.push(entry);
       setError(`撤销失败：${String(e)}`);
     }
   }, []);
@@ -184,82 +209,136 @@ export default function App() {
   const itemsRef = useRef<Asset[]>([]);
   itemsRef.current = items;
   const offsetRef = useRef(0);
+  const [windowStart, setWindowStartState] = useState(0);
   const windowStartRef = useRef(0);
+  const setWindowStart = useCallback((v: number) => {
+    windowStartRef.current = v;
+    setWindowStartState(v);
+  }, []);
+  /** 变化时网格滚动回顶部（切视图/筛选/跳转）；操作后刷新不改变它。 */
+  const [scrollResetToken, setScrollResetToken] = useState(0);
+  /** 网格加载竞态序号：只有最新请求能写入 items/total/loading。 */
+  const loadSeqRef = useRef(new RequestSequencer());
+  const replaceInFlightRef = useRef(false);
+  const viewerIndexRef = useRef<number | null>(null);
+  viewerIndexRef.current = viewerIndex;
   const [timeBuckets, setTimeBuckets] = useState<TimeBucket[]>([]);
   const [loadingPrev, setLoadingPrev] = useState(false);
 
   const onError = useCallback((msg: string) => setError(msg), []);
 
+  // 视图描述只含筛选相关字段：相簿改名等展示变化不触发网格重载/回顶部。
+  const descriptor = viewDescriptor(view);
+  const descriptorRef = useRef(descriptor);
+  if (JSON.stringify(descriptorRef.current) !== JSON.stringify(descriptor)) {
+    descriptorRef.current = descriptor;
+  }
+  const stableDescriptor = descriptorRef.current;
+
   const buildFilter = useCallback(
-    (offset: number): AssetFilter => {
-      const f: AssetFilter = { offset, limit: PAGE_LIMIT, sort };
-      if (query) f.query = query;
-      if (rating) f.rating = Number(rating);
-      if (dateFrom) f.date_from = dateFrom;
-      if (dateTo) f.date_to = dateTo;
-      if (minSizeMB) f.min_size = Math.round(Number(minSizeMB) * 1024 * 1024);
-      if (maxSizeMB) f.max_size = Math.round(Number(maxSizeMB) * 1024 * 1024);
-      if (minDuration) f.min_duration = Number(minDuration);
-      if (maxDuration) f.max_duration = Number(maxDuration);
-      switch (view.type) {
-        case "images":
-          f.kind = "image";
-          break;
-        case "videos":
-          f.kind = "video";
-          break;
-        case "favorites":
-          f.favorite = true;
-          break;
-        case "tag":
-          f.tag_id = view.tagId;
-          break;
-        case "ai_tag":
-          f.ai_tag = view.name;
-          break;
-        case "album":
-          f.album_id = view.albumId;
-          break;
-        case "person":
-          f.person_id = view.personId;
-          break;
-        case "smart":
-          f.smart_folder_id = view.folderId;
-          break;
-        case "collection":
-          f.collection = view.key;
-          break;
-        default:
-          break;
+    (offset: number): AssetFilter =>
+      buildAssetFilter({
+        view: stableDescriptor,
+        offset,
+        limit: PAGE_LIMIT,
+        sort,
+        query,
+        rating,
+        dateFrom,
+        dateTo,
+        minSizeMB,
+        maxSizeMB,
+        minDuration,
+        maxDuration,
+        color: colorFilter,
+      }),
+    [stableDescriptor, query, rating, dateFrom, dateTo, minSizeMB, maxSizeMB, minDuration, maxDuration, colorFilter, sort],
+  );
+
+  /**
+   * 网格窗口加载核心。seq 在操作发起时领取（调用方传入或此处领取），
+   * 响应回来时若已被更新的请求取代则整份丢弃，不覆盖新视图/搜索结果。
+   * 返回实际新增/载入数量（被取代或失败返回 0）。
+   */
+  const loadWindow = useCallback(
+    async (
+      offset: number,
+      limit: number,
+      mode: "replace" | "append" | "prepend",
+      seq?: number,
+    ): Promise<number> => {
+      if (view.type === "duplicates" || view.type === "settings" || view.type === "persons" || view.type === "recently_deleted") return 0;
+      // 调用方领取的序号若已被取代（如刷新途中切视图），直接放弃，不碰 loading 标记
+      if (seq !== undefined && !loadSeqRef.current.isCurrent(seq)) return 0;
+      const mySeq = seq ?? loadSeqRef.current.next();
+      if (mode === "append") setLoadingMore(true);
+      else if (mode === "prepend") setLoadingPrev(true);
+      else {
+        setLoading(true);
+        replaceInFlightRef.current = true;
       }
-      return f;
+      try {
+        const filter = buildFilter(offset);
+        filter.limit = limit;
+        const res = await api.listAssets(filter);
+        if (!loadSeqRef.current.isCurrent(mySeq)) return 0;
+        setTotal(res.total);
+        if (mode === "replace") {
+          // 窗口已越过新总数（末尾一批被删/隐藏）：钳制到最后一窗重试
+          if (res.items.length === 0 && offset > 0 && res.total > 0) {
+            const clamped = clampWindowOffset(offset, res.total, limit);
+            if (clamped !== offset) return await loadWindow(clamped, limit, mode, mySeq);
+          }
+          setWindowStart(offset);
+          setItems(res.items);
+          offsetRef.current = offset + res.items.length;
+          setFocusedIndex((i) => Math.min(i, Math.max(0, res.items.length - 1)));
+          return res.items.length;
+        }
+        const existing = new Set(itemsRef.current.map((a) => a.id));
+        const fresh = res.items.filter((a) => !existing.has(a.id));
+        if (mode === "append") {
+          if (fresh.length) {
+            setItems((prev) => {
+              const seen = new Set(prev.map((a) => a.id));
+              return [...prev, ...fresh.filter((a) => !seen.has(a.id))];
+            });
+          }
+          offsetRef.current = Math.max(offsetRef.current, offset + res.items.length);
+          return fresh.length;
+        }
+        // prepend：重叠部分在页尾，窗口起点相应后移
+        setWindowStart(offset + (res.items.length - fresh.length));
+        if (fresh.length) {
+          setItems((prev) => {
+            const seen = new Set(prev.map((a) => a.id));
+            return [...fresh.filter((a) => !seen.has(a.id)), ...prev];
+          });
+          setFocusedIndex((i) => i + fresh.length);
+          if (viewerIndexRef.current !== null) {
+            setViewerIndex((i) => (i === null ? i : i + fresh.length));
+          }
+        }
+        return fresh.length;
+      } catch (e) {
+        if (loadSeqRef.current.isCurrent(mySeq)) setError(`加载素材失败：${String(e)}`);
+        return 0;
+      } finally {
+        if (loadSeqRef.current.isCurrent(mySeq)) {
+          setLoading(false);
+          setLoadingMore(false);
+          setLoadingPrev(false);
+          if (mode === "replace") replaceInFlightRef.current = false;
+        }
+      }
     },
-    [query, rating, dateFrom, dateTo, minSizeMB, maxSizeMB, minDuration, maxDuration, sort, view],
+    [buildFilter, view.type, setWindowStart],
   );
 
   const loadPage = useCallback(
-    async (offset: number, append: boolean) => {
-      if (view.type === "duplicates" || view.type === "settings" || view.type === "persons" || view.type === "recently_deleted") return;
-      if (append) setLoadingMore(true);
-      else setLoading(true);
-      try {
-        const res = await api.listAssets(buildFilter(offset));
-        setTotal(res.total);
-        if (append) {
-          setItems((prev) => [...prev, ...res.items]);
-        } else {
-          windowStartRef.current = offset;
-          setItems(res.items);
-        }
-        offsetRef.current = offset + res.items.length;
-      } catch (e) {
-        setError(`加载素材失败：${String(e)}`);
-      } finally {
-        setLoading(false);
-        setLoadingMore(false);
-      }
-    },
-    [buildFilter, view.type],
+    (offset: number, append: boolean): Promise<number> =>
+      loadWindow(offset, PAGE_LIMIT, append ? "append" : "replace"),
+    [loadWindow],
   );
 
   const refreshAll = useCallback(async () => {
@@ -283,13 +362,14 @@ export default function App() {
     }
   }, []);
 
-  // initial load + reload when view / filters change
+  // initial load + reload when view / filters change（回顶部）
   useEffect(() => {
     setSelectedIds(new Set());
     setDetailAsset(null);
     setFocusedIndex(0);
     offsetRef.current = 0;
-    loadPage(0, false);
+    setScrollResetToken((t) => t + 1);
+    void loadPage(0, false);
   }, [loadPage]);
 
   useEffect(() => {
@@ -318,17 +398,16 @@ export default function App() {
     };
   }, []);
 
-  // when a scan finishes, refresh the grid
+  // 扫描/索引结束刷新网格：保持当前窗口与滚动，不打断浏览
   const wasRunning = useRef(false);
   useEffect(() => {
     if (scan?.running) {
       wasRunning.current = true;
     } else if (wasRunning.current && scan && !scan.running) {
       wasRunning.current = false;
-      refreshAll();
-      loadPage(0, false);
+      void refreshRef.current();
     }
-  }, [scan, refreshAll, loadPage]);
+  }, [scan]);
 
   const wasIndexing = useRef(false);
   useEffect(() => {
@@ -336,14 +415,15 @@ export default function App() {
       wasIndexing.current = true;
     } else if (wasIndexing.current && indexQueue?.state === "idle") {
       wasIndexing.current = false;
-      refreshAll();
-      loadPage(0, false);
+      void refreshRef.current();
     }
-  }, [indexQueue?.state, refreshAll, loadPage]);
+  }, [indexQueue?.state]);
 
-  const loadMore = useCallback(() => {
-    if (offsetRef.current >= total || loadingMore) return;
-    loadPage(offsetRef.current, true);
+  /** 返回新增数量；0=已到末尾，-1=正忙（查看器据此保留跨页前进意图）。 */
+  const loadMore = useCallback((): Promise<number> => {
+    if (offsetRef.current >= total) return Promise.resolve(0);
+    if (loadingMore || replaceInFlightRef.current) return Promise.resolve(-1);
+    return loadPage(offsetRef.current, true);
   }, [total, loadingMore, loadPage]);
 
   const isGridViewEarly =
@@ -369,29 +449,20 @@ export default function App() {
     (offset: number) => {
       setSelectedIds(new Set());
       setFocusedIndex(0);
+      setScrollResetToken((t) => t + 1);
       void loadPage(offset, false);
     },
     [loadPage],
   );
 
-  const loadPrev = useCallback(async () => {
-    if (windowStartRef.current <= 0 || loadingPrev) return;
+  /** 返回新增数量；0=已到开头，-1=正忙。 */
+  const loadPrev = useCallback((): Promise<number> => {
+    if (windowStartRef.current <= 0) return Promise.resolve(0);
+    if (loadingPrev || replaceInFlightRef.current) return Promise.resolve(-1);
     const start = Math.max(0, windowStartRef.current - PAGE_LIMIT);
     const limit = windowStartRef.current - start;
-    setLoadingPrev(true);
-    try {
-      const filter = buildFilter(start);
-      filter.limit = limit;
-      const res = await api.listAssets(filter);
-      windowStartRef.current = start;
-      setItems((prev) => [...res.items, ...prev]);
-      setFocusedIndex((i) => i + res.items.length);
-    } catch (e) {
-      setError(`加载更早素材失败：${String(e)}`);
-    } finally {
-      setLoadingPrev(false);
-    }
-  }, [buildFilter, loadingPrev]);
+    return loadWindow(start, limit, "prepend");
+  }, [loadWindow, loadingPrev]);
 
   const importFolders = async () => {
     try {
@@ -405,6 +476,8 @@ export default function App() {
       setImporting(true);
       const r = await api.importFolders(paths);
       await refreshAll();
+      // 导入后回顶部看新素材
+      setScrollResetToken((t) => t + 1);
       await loadPage(0, false);
       if (r.errors.length > 0) setError(`导入部分失败：${r.errors.join("; ")}`);
     } catch (e) {
@@ -435,8 +508,11 @@ export default function App() {
   const [selectingAll, setSelectingAll] = useState(false);
   const selectAllCurrentView = useCallback(async () => {
     setSelectingAll(true);
+    const seqAtStart = loadSeqRef.current.current;
     try {
       const ids = await api.listAssetIds(buildFilter(0));
+      // 期间切了视图/筛选则丢弃，避免把旧视图的选中集带进新视图
+      if (loadSeqRef.current.current !== seqAtStart) return;
       setSelectedIds(new Set(ids));
     } catch (e) {
       setError(`全选失败：${String(e)}`);
@@ -445,32 +521,41 @@ export default function App() {
     }
   }, [buildFilter]);
 
-  // Ctrl+A / Cmd+A 全选当前视图（输入框内不拦截）
+  // Ctrl+A / Cmd+A 全选当前视图（输入框/弹窗/查看器内不拦截）
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
-        const el = e.target as HTMLElement;
-        if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return;
-        if (view.type === "duplicates" || view.type === "settings" || view.type === "persons" || view.type === "recently_deleted") return;
-        if (view.type === "smart" && view.folderId === -1) return;
-        if (viewerIndex !== null || document.querySelector('[role="dialog"]')) return;
+        const scope = gridKeyScope({
+          target: e.target,
+          viewerOpen: viewerIndex !== null,
+          dialogOpen: !!document.querySelector('[role="dialog"]'),
+          menuOpen: !!menu,
+          viewType: view.type,
+          smartManageOpen: view.type === "smart" && view.folderId === -1,
+        });
+        if (scope !== "grid") return;
         e.preventDefault();
-        selectAllCurrentView();
+        void selectAllCurrentView();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectAllCurrentView, view, viewerIndex]);
+  }, [selectAllCurrentView, view, viewerIndex, menu]);
 
   // 键盘体系：方向键焦点、空格/Enter 查看、F 收藏、Delete 删除、1-5 评分、
   // Ctrl+F 搜索、? 快捷键表、Ctrl+Z 撤销。输入框/查看器打开时不拦截。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement;
-      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return;
-      if (viewerIndex !== null || menu) return;
-      if (document.querySelector('[role="dialog"]')) return;
-      if (view.type === "smart" && view.folderId === -1) return;
+      const scope = gridKeyScope({
+        target: e.target,
+        viewerOpen: viewerIndex !== null,
+        dialogOpen: !!document.querySelector('[role="dialog"]'),
+        menuOpen: !!menu,
+        viewType: view.type,
+        smartManageOpen: view.type === "smart" && view.folderId === -1,
+      });
+      if (scope === "ignore") return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
         searchInputRef.current?.focus();
@@ -482,7 +567,7 @@ export default function App() {
         void runUndo();
         return;
       }
-      if (view.type === "duplicates" || view.type === "settings" || view.type === "persons" || view.type === "recently_deleted") return;
+      if (scope !== "grid") return;
       const list = itemsRef.current;
       if (list.length === 0) return;
       const cols = Math.max(1, columnsRef.current);
@@ -502,7 +587,7 @@ export default function App() {
           e.preventDefault();
           setFocusedIndex((i) => {
             const next = Math.min(list.length - 1, i + cols);
-            if (next >= list.length - cols) loadMore();
+            if (next >= list.length - cols) void loadMore();
             return next;
           });
           break;
@@ -531,10 +616,16 @@ export default function App() {
               const ids = [...selectedIds];
               void (async () => {
                 try {
+                  const prior = fieldMap(
+                    await snapshotAssetFields(snapshotDeps, ids, new Map(list.map((a) => [a.id, a])), ["favorite"]),
+                    "favorite",
+                  );
                   for (const id of ids) await api.setFavorite(id, true);
                   await refreshGrid();
                   pushUndo(`已收藏 ${ids.length} 项`, async () => {
-                    for (const id of ids) await api.setFavorite(id, false);
+                    for (const { id, value } of restorePlan(ids, prior, true)) {
+                      await api.setFavorite(id, value);
+                    }
                     await refreshGrid();
                   });
                 } catch (err) { setError(`收藏失败：${String(err)}`); }
@@ -550,13 +641,18 @@ export default function App() {
             }
           } else if (/^[1-5]$/.test(k) && targetIds.length) {
             const n = Number(k);
-            const prev = new Map(list.filter((a) => targetIds.includes(a.id)).map((a) => [a.id, a.rating]));
             void (async () => {
               try {
+                const prior = fieldMap(
+                  await snapshotAssetFields(snapshotDeps, targetIds, new Map(list.map((a) => [a.id, a])), ["rating"]),
+                  "rating",
+                );
                 for (const id of targetIds) await api.setRating(id, n);
                 setItems((p) => p.map((a) => (targetIds.includes(a.id) ? { ...a, rating: n } : a)));
                 pushUndo(`已评分 ${n} 星`, async () => {
-                  for (const [id, r] of prev) await api.setRating(id, r);
+                  for (const { id, value } of restorePlan(targetIds, prior, n)) {
+                    await api.setRating(id, value);
+                  }
                   await refreshGrid();
                 });
               } catch (err) { setError(`评分失败：${String(err)}`); }
@@ -570,11 +666,13 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusedIndex, selectedIds, viewerIndex, menu, view, runUndo, pushUndo, loadMore]);
 
+  const detailRequestRef = useRef(0);
   const openDetail = async (asset: Asset) => {
+    const request = ++detailRequestRef.current;
     setDetailAsset(asset);
     try {
       const full = await api.getAsset(asset.id);
-      setDetailAsset(full);
+      if (detailRequestRef.current === request) setDetailAsset(full);
     } catch {
       // keep the grid copy if the refresh fails
     }
@@ -595,10 +693,16 @@ export default function App() {
     }
   };
 
+  /**
+   * 操作后刷新：重载当前窗口（保持页/滚动位置），不回第一页。
+   * 序号在发起时领取，途中切视图时本次刷新会被新视图的加载取代。
+   */
   const refreshGrid = useCallback(async () => {
+    const seq = loadSeqRef.current.next();
     await refreshAll();
-    await loadPage(0, false);
-  }, [refreshAll, loadPage]);
+    const { offset, limit } = refreshWindow(windowStartRef.current, itemsRef.current.length, PAGE_LIMIT);
+    await loadWindow(offset, limit, "replace", seq);
+  }, [refreshAll, loadWindow]);
   refreshRef.current = refreshGrid;
 
   /** 右键菜单：作用于选中集（右键项在选中集内）或单项。 */
@@ -618,10 +722,16 @@ export default function App() {
           onClick: async () => {
             try {
               if (multi) {
+                const prior = fieldMap(
+                  await snapshotAssetFields(snapshotDeps, ids, new Map(itemsRef.current.map((a) => [a.id, a])), ["favorite"]),
+                  "favorite",
+                );
                 for (const id of ids) await api.setFavorite(id, true);
                 await refreshGrid();
                 pushUndo(`已收藏 ${ids.length} 项`, async () => {
-                  for (const id of ids) await api.setFavorite(id, false);
+                  for (const { id: fid, value } of restorePlan(ids, prior, true)) {
+                    await api.setFavorite(fid, value);
+                  }
                   await refreshGrid();
                 });
               } else {
@@ -642,9 +752,14 @@ export default function App() {
                 label: a.name,
                 onClick: async () => {
                   try {
+                    const priorMembers = await snapshotPriorAlbumMembers(snapshotDeps, ids, a.id);
                     await api.addToAlbum(a.id, ids);
+                    const added = newlyAdded(ids, priorMembers);
                     await refreshGrid();
-                    pushUndo(`已加入相簿「${a.name}」`, async () => { await api.removeFromAlbum(a.id, ids); await refreshGrid(); });
+                    pushUndo(`已加入相簿「${a.name}」`, async () => {
+                      if (added.length) await api.removeFromAlbum(a.id, added);
+                      await refreshGrid();
+                    });
                   }
                   catch (err) { setError(`加入相簿失败：${String(err)}`); }
                 },
@@ -658,10 +773,13 @@ export default function App() {
                 label: t.name,
                 onClick: async () => {
                   try {
+                    const priorByTag = await snapshotPriorTagMembership(snapshotDeps, ids, [t.id]);
                     await api.batchTag(ids, [t.id]);
                     await refreshGrid();
                     pushUndo(`已打标签「${t.name}」`, async () => {
-                      for (const id of ids) await api.removeTagFromAsset(id, t.id);
+                      for (const pair of tagPairsToRemove(ids, [t.id], priorByTag)) {
+                        await api.removeTagFromAsset(pair.assetId, pair.tagId);
+                      }
                       await refreshGrid();
                     });
                   }
@@ -677,11 +795,16 @@ export default function App() {
             shortcut: n > 0 ? String(n) : undefined,
             onClick: async () => {
               try {
-                const prevRatings = new Map(itemsRef.current.filter((a) => ids.includes(a.id)).map((a) => [a.id, a.rating]));
+                const prior = fieldMap(
+                  await snapshotAssetFields(snapshotDeps, ids, new Map(itemsRef.current.map((a) => [a.id, a])), ["rating"]),
+                  "rating",
+                );
                 for (const id of ids) await api.setRating(id, n);
                 setItems((prev) => prev.map((a) => (ids.includes(a.id) ? { ...a, rating: n } : a)));
                 pushUndo(n === 0 ? "已清除评分" : `已评分 ${n} 星`, async () => {
-                  for (const [id, r] of prevRatings) await api.setRating(id, r);
+                  for (const { id: rid, value } of restorePlan(ids, prior, n)) {
+                    await api.setRating(rid, value);
+                  }
                   await refreshGrid();
                 });
               } catch (err) { setError(`评分失败：${String(err)}`); }
@@ -729,11 +852,17 @@ export default function App() {
           onClick: async () => {
             const toHidden = !(view.type === "collection" && view.key === "hidden");
             try {
+              const prior = fieldMap(
+                await snapshotAssetFields(snapshotDeps, ids, new Map(itemsRef.current.map((a) => [a.id, a])), ["hidden"]),
+                "hidden",
+              );
               await api.setHidden(ids, toHidden);
               setSelectedIds(new Set());
               await refreshGrid();
               pushUndo(toHidden ? `已隐藏 ${ids.length} 项` : `已取消隐藏 ${ids.length} 项`, async () => {
-                await api.setHidden(ids, !toHidden);
+                for (const [value, groupIds] of groupRestorePlan(restorePlan(ids, prior, toHidden))) {
+                  await api.setHidden(groupIds, value);
+                }
                 await refreshGrid();
               });
             } catch (err) { setError(`隐藏操作失败：${String(err)}`); }
@@ -938,6 +1067,28 @@ export default function App() {
             </nav>
           )}
 
+          <p className={sectionLabel}>颜色标记</p>
+          <nav className="space-y-px">
+            {COLOR_MARKS.map((c) =>
+              navItem(
+                <span
+                  className="block h-3 w-3 rounded-full ring-1 ring-black/10"
+                  style={{ backgroundColor: c.hex }}
+                />,
+                `${c.label}色标记`,
+                colorFilter === c.value,
+                () => {
+                  if (colorFilter === c.value) {
+                    setColorFilter("");
+                  } else {
+                    setColorFilter(c.value);
+                    setView({ type: "all" });
+                  }
+                },
+              ),
+            )}
+          </nav>
+
           <p className={sectionLabel}>相簿</p>
           <div className="space-y-px">
             {albums.map((a) => {
@@ -1097,8 +1248,11 @@ export default function App() {
                   <option value="size_asc">大小 ↑</option>
                   <option value="name_asc">名称 A–Z</option>
                 </Select>
-                <button type="button" onClick={() => setShowFilters((v) => !v)} title="筛选" aria-label="筛选" className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition duration-150 ${showFilters ? "bg-[#007AFF] text-white" : "bg-black/[0.06] text-[#1D1D1F] hover:bg-black/[0.09]"}`}>
+                <button type="button" onClick={() => setShowFilters((v) => !v)} title="筛选" aria-label="筛选" className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition duration-150 ${showFilters ? "bg-[#007AFF] text-white" : "bg-black/[0.06] text-[#1D1D1F] hover:bg-black/[0.09]"}`}>
                   <IconSliders size={15} />
+                  {(rating || dateFrom || dateTo || minSizeMB || maxSizeMB || minDuration || maxDuration || colorFilter) && (
+                    <span className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${showFilters ? "bg-white" : "bg-[#FF3B30]"}`} />
+                  )}
                 </button>
                 <label className="flex shrink-0 items-center gap-1.5 text-xs text-[#86868B]" title="网格密度（也可 Ctrl+滚轮缩放）">
                   <span className="text-[10px]">小</span>
@@ -1126,6 +1280,14 @@ export default function App() {
                       {[1, 2, 3, 4, 5].map((n) => (<option key={n} value={n}>{n} 星及以上</option>))}
                     </Select>
                   </label>
+                  <label className="flex flex-col gap-1">颜色标记
+                    <Select value={colorFilter} onChange={(e) => setColorFilter(e.target.value)} className="w-28">
+                      <option value="">不限</option>
+                      {COLOR_MARKS.map((c) => (
+                        <option key={c.value} value={c.value}>{c.label}色</option>
+                      ))}
+                    </Select>
+                  </label>
                   <label className="flex flex-col gap-1">日期 从
                     <Input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="w-36" />
                   </label>
@@ -1148,6 +1310,7 @@ export default function App() {
                     setRating(""); setDateFrom(""); setDateTo("");
                     setMinSizeMB(""); setMaxSizeMB("");
                     setMinDuration(""); setMaxDuration("");
+                    setColorFilter("");
                     setQuery(""); setQueryInput("");
                   }}>清除筛选</button>
                 </div>
@@ -1167,10 +1330,10 @@ export default function App() {
                 <SmartFoldersView tags={tags} onOpen={(f) => setView({ type: "smart", folderId: f.id, name: f.name })} onError={onError} onChanged={() => void refreshAll()} />
               ) : view.type === "persons" ? (
                 <PersonsView onOpenPerson={(id, name) => setView({ type: "person", personId: id, personName: name })} onError={onError} />
-              ) : loading ? (
+              ) : loading && items.length === 0 ? (
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : (
-                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} onLoadPrev={loadPrev} hasMore={offsetRef.current < total} groupByMonth={groupByMonth} timeBuckets={timeBuckets} onJumpToOffset={jumpToOffset} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)}
+                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} onLoadPrev={loadPrev} hasMore={windowStart + items.length < total} groupByMonth={groupByMonth} timeBuckets={timeBuckets} onJumpToOffset={jumpToOffset} scrollResetToken={scrollResetToken} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)}
                   emptyText={
                     view.type === "collection"
                       ? {
@@ -1208,10 +1371,10 @@ export default function App() {
               count={selectedIds.size}
               ids={[...selectedIds]}
               tags={tags}
+              loadedItems={items}
               onDone={async () => {
                 setSelectedIds(new Set());
-                await refreshAll();
-                await loadPage(0, false);
+                await refreshGrid();
               }}
               onClear={() => setSelectedIds(new Set())}
               onError={onError}
@@ -1329,10 +1492,19 @@ export default function App() {
             setMenuMove(null);
             setSelectedIds(new Set());
             await refreshGrid();
+            // 只撤销真正移动成功的（部分失败的原地不动，移回会自冲突）
+            const movedIds: number[] = [];
+            for (const [id, path] of originals) {
+              try {
+                if ((await api.getAsset(id)).path !== path) movedIds.push(id);
+              } catch {
+                movedIds.push(id);
+              }
+            }
             pushUndo(`已移动 ${menuMove.ids.length} 项`, async () => {
               const byDir = new Map<string, number[]>();
-              for (const [id, path] of originals) {
-                const dir = path.replace(/[/\\][^/\\]*$/, "");
+              for (const id of movedIds) {
+                const dir = (originals.get(id) as string).replace(/[/\\][^/\\]*$/, "");
                 byDir.set(dir, [...(byDir.get(dir) ?? []), id]);
               }
               for (const [dir, dirIds] of byDir) await api.batchMove(dirIds, dir);
@@ -1381,8 +1553,10 @@ export default function App() {
           items={items}
           index={viewerIndex}
           total={total}
-          hasMore={offsetRef.current < total}
+          windowStart={windowStart}
+          hasMore={windowStart + items.length < total}
           onLoadMore={loadMore}
+          onLoadPrev={loadPrev}
           onIndexChange={setViewerIndex}
           onClose={() => setViewerIndex(null)}
           onToggleFavorite={toggleFavorite}
@@ -1427,9 +1601,13 @@ export default function App() {
             const deletedId = deleteTagTarget.id;
             await api.deleteTag(deletedId);
             setDeleteTagTarget(null);
-            if (view.type === "tag" && view.tagId === deletedId) setView({ type: "all" });
-            await refreshAll();
-            await refreshGrid();
+            if (view.type === "tag" && view.tagId === deletedId) {
+              // 切视图的 effect 会加载新网格，这里只刷新侧栏，避免旧闭包刷新反超
+              setView({ type: "all" });
+              await refreshAll();
+            } else {
+              await refreshGrid();
+            }
           }
           catch (err) { setError(`删除标签失败：${String(err)}`); }
         }}

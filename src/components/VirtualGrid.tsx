@@ -1,23 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatDuration, thumbUrl, type Asset, type TimeBucket } from "../lib/api";
+import { colorMark } from "../lib/color";
+import { bucketOffsets as computeBucketOffsets, monthLabel, monthOf, pickTimeBucket, prependCount } from "../lib/grid";
 import { IconCheck, IconHeart, IconImage, IconPlay, IconVideo } from "./icons";
 
 const GAP = 3; // Apple Photos style tight grid
 const OVERSCAN_ROWS = 3;
 const HEADER_H = 38;
+/** 时间轨拖动时两次跳转的最小间隔：合并高频 pointermove，松手时补发最后位置。 */
+const RAIL_JUMP_THROTTLE_MS = 120;
 
 type Row =
   | { kind: "header"; month: string; label: string }
   | { kind: "assets"; start: number; count: number };
-
-function monthOf(a: Asset): string {
-  return (a.taken_at ?? a.created_at ?? "").slice(0, 7);
-}
-function monthLabel(month: string): string {
-  const [y, m] = month.split("-");
-  if (!y || !m) return "未知日期";
-  return `${y}年${Number(m)}月`;
-}
 
 /**
  * Virtualized square-tile grid: only renders visible rows (+overscan).
@@ -42,6 +37,7 @@ export default function VirtualGrid({
   groupByMonth = false,
   timeBuckets,
   onJumpToOffset,
+  scrollResetToken = 0,
   emptyText = "没有找到素材，试试导入文件夹或调整筛选。",
   badgeText,
 }: {
@@ -62,6 +58,8 @@ export default function VirtualGrid({
   groupByMonth?: boolean;
   timeBuckets?: TimeBucket[];
   onJumpToOffset?: (offset: number) => void;
+  /** 变化时滚动回顶部（切视图/筛选/时间跳转）；操作后刷新不改变它，滚动位置得以保持。 */
+  scrollResetToken?: number;
   emptyText?: string;
   badgeText?: (asset: Asset) => string | null;
 }) {
@@ -186,57 +184,122 @@ export default function VirtualGrid({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusedId]);
 
-  // 前置加载（时间跳转后向上滚动）时保持滚动位置不跳
-  const prevFirstIdRef = useRef<number | null>(null);
-  const prevLenRef = useRef(0);
+  // 切视图/筛选/时间跳转时回顶部；操作后刷新不触发，滚动位置保持。
+  // 同时暂时禁用前置加载，避免刚跳到某月顶部就被 loadPrev 拉走窗口。
+  const canLoadPrevRef = useRef(true);
   useEffect(() => {
     const el = containerRef.current;
-    const firstId = items[0]?.id ?? null;
-    if (
-      el &&
-      prevFirstIdRef.current !== null &&
-      firstId !== prevFirstIdRef.current &&
-      items.length > prevLenRef.current
-    ) {
-      const added = items.length - prevLenRef.current;
+    if (el) el.scrollTop = 0;
+    setScrollTop(0);
+    canLoadPrevRef.current = false;
+    const timer = window.setTimeout(() => {
+      canLoadPrevRef.current = true;
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [scrollResetToken]);
+
+  // 前置加载（时间跳转后向上滚动）时保持滚动位置不跳：
+  // 只在旧首项确实被新项推到后面时补偿，刷新替换/追加不补偿。
+  const prevFirstIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    const el = containerRef.current;
+    const added = prependCount(
+      prevFirstIdRef.current,
+      items.map((a) => a.id),
+    );
+    if (el && added > 0) {
       el.scrollTop += Math.ceil(added / columns) * rowHeight;
     }
-    prevFirstIdRef.current = firstId;
-    prevLenRef.current = items.length;
+    prevFirstIdRef.current = items[0]?.id ?? null;
   }, [items, columns, rowHeight]);
 
   const onScroll = useCallback(() => {
     const el = containerRef.current;
     if (!el) return;
     setScrollTop(el.scrollTop);
+    if (el.scrollTop > 600) canLoadPrevRef.current = true;
     if (hasMore && !loadingMore && el.scrollHeight - el.scrollTop - el.clientHeight < 800) {
       onLoadMore();
     }
-    if (onLoadPrev && el.scrollTop < 400) onLoadPrev();
+    if (onLoadPrev && canLoadPrevRef.current && el.scrollTop < 400) onLoadPrev();
   }, [hasMore, loadingMore, onLoadMore, onLoadPrev]);
 
-  // 时间滚动条：按桶比例定位，拖动/点击跳转
+  // 时间滚动条：按桶比例定位，拖动/点击跳转。
+  // 拖动中数据加载不打断手势：网格保持挂载（App 侧）、跳转去重+节流、
+  // pointer capture 锁定手势、松手补发最后位置。
   const buckets = timeBuckets ?? [];
-  const bucketOffsets = useMemo(() => {
-    const arr: number[] = [];
-    let acc = 0;
-    for (const b of buckets) {
-      arr.push(acc);
-      acc += b.count;
-    }
-    return arr;
-  }, [buckets]);
+  const bucketOffsets = useMemo(() => computeBucketOffsets(buckets), [buckets]);
+  const totalBucketCount = useMemo(
+    () => buckets.reduce((s, b) => s + b.count, 0) || 1,
+    [buckets],
+  );
+  const railDraggingRef = useRef(false);
+  const lastJumpOffsetRef = useRef<number | null>(null);
+  const lastJumpAtRef = useRef(0);
+  const pendingJumpRef = useRef<number | null>(null);
+  const jumpTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (jumpTimerRef.current) window.clearTimeout(jumpTimerRef.current);
+    },
+    [],
+  );
+
+  const fireJump = useCallback(
+    (offset: number) => {
+      lastJumpOffsetRef.current = offset;
+      lastJumpAtRef.current = Date.now();
+      onJumpToOffset?.(offset);
+    },
+    [onJumpToOffset],
+  );
+
+  const scheduleJump = useCallback(
+    (offset: number) => {
+      if (offset === lastJumpOffsetRef.current) return;
+      const elapsed = Date.now() - lastJumpAtRef.current;
+      if (elapsed >= RAIL_JUMP_THROTTLE_MS) {
+        pendingJumpRef.current = null;
+        fireJump(offset);
+        return;
+      }
+      pendingJumpRef.current = offset;
+      if (jumpTimerRef.current === null) {
+        jumpTimerRef.current = window.setTimeout(() => {
+          jumpTimerRef.current = null;
+          const pending = pendingJumpRef.current;
+          pendingJumpRef.current = null;
+          if (pending !== null && pending !== lastJumpOffsetRef.current) fireJump(pending);
+        }, RAIL_JUMP_THROTTLE_MS - elapsed);
+      }
+    },
+    [fireJump],
+  );
+
+  const endRailDrag = useCallback(
+    (flush: boolean) => {
+      railDraggingRef.current = false;
+      if (jumpTimerRef.current) {
+        window.clearTimeout(jumpTimerRef.current);
+        jumpTimerRef.current = null;
+      }
+      const pending = pendingJumpRef.current;
+      pendingJumpRef.current = null;
+      if (flush && pending !== null && pending !== lastJumpOffsetRef.current) fireJump(pending);
+      setRailBubble(null);
+    },
+    [fireJump],
+  );
 
   const railPick = (e: React.PointerEvent<HTMLDivElement>, jump: boolean) => {
     if (buckets.length === 0) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
-    const totalCount = buckets.reduce((s, b) => s + b.count, 0) || 1;
-    const target = ratio * totalCount;
-    let idx = buckets.findIndex((b, i) => target < bucketOffsets[i] + b.count);
-    if (idx < 0) idx = buckets.length - 1;
-    setRailBubble({ label: monthLabel(buckets[idx].month), top: e.clientY - rect.top });
-    if (jump) onJumpToOffset?.(bucketOffsets[idx]);
+    const pick = pickTimeBucket(buckets, ratio);
+    if (!pick) return;
+    setRailBubble({ label: monthLabel(pick.month), top: e.clientY - rect.top });
+    if (jump) scheduleJump(pick.offset);
   };
 
   if (items.length === 0) {
@@ -324,9 +387,21 @@ export default function VirtualGrid({
                           {formatDuration(asset.duration)}
                         </span>
                       )}
-                      {asset.favorite && (
-                        <span className="absolute bottom-1.5 left-1.5 text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.45)]">
-                          <IconHeart size={14} filled />
+                      {(asset.favorite || colorMark(asset.color)) && (
+                        <span className="absolute bottom-1.5 left-1.5 flex items-center gap-1">
+                          {asset.favorite && (
+                            <span className="text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.45)]">
+                              <IconHeart size={14} filled />
+                            </span>
+                          )}
+                          {colorMark(asset.color) && (
+                            <span
+                              title={`颜色标记：${colorMark(asset.color)?.label}`}
+                              aria-label={`颜色标记：${colorMark(asset.color)?.label}`}
+                              className="h-3 w-3 rounded-full shadow-[0_1px_3px_rgba(0,0,0,0.45)] ring-1 ring-white/80"
+                              style={{ backgroundColor: colorMark(asset.color)?.hex }}
+                            />
+                          )}
                         </span>
                       )}
                       {badgeText?.(asset) && (
@@ -361,16 +436,22 @@ export default function VirtualGrid({
           aria-label="时间滚动条"
           onPointerDown={(e) => {
             e.currentTarget.setPointerCapture(e.pointerId);
+            railDraggingRef.current = true;
+            // 新一次手势允许跳回同一月份（期间可能已滚动离开）
+            lastJumpOffsetRef.current = null;
+            lastJumpAtRef.current = 0;
             railPick(e, true);
           }}
-          onPointerMove={(e) => railPick(e, e.buttons === 1)}
-          onPointerLeave={() => setRailBubble(null)}
-          onPointerUp={() => setRailBubble(null)}
+          onPointerMove={(e) => railPick(e, railDraggingRef.current && e.buttons === 1)}
+          onPointerLeave={() => {
+            if (!railDraggingRef.current) setRailBubble(null);
+          }}
+          onPointerUp={() => endRailDrag(true)}
+          onPointerCancel={() => endRailDrag(false)}
         >
           <div className="absolute bottom-0 right-[7px] top-0 w-[3px] rounded-full bg-black/[0.08]" />
           {buckets.map((b, i) => {
-            const totalCount = buckets.reduce((s, x) => s + x.count, 0) || 1;
-            const topPct = (bucketOffsets[i] / totalCount) * 100;
+            const topPct = (bucketOffsets[i] / totalBucketCount) * 100;
             const isYearStart = b.month.endsWith("-01") || i === 0;
             return (
               <div key={b.month} className="absolute right-0 flex items-center gap-1" style={{ top: `${topPct}%` }}>

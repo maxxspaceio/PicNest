@@ -16,7 +16,8 @@
     "postcss": "^8.4.40",
     "tailwindcss": "^3.4.10",
     "typescript": "^5.6.2",
-    "vite": "^5.4.8"
+    "vite": "^5.4.8",
+    "vitest": "^2.1.9"
   },
   "name": "picnest",
   "private": true,
@@ -24,7 +25,8 @@
     "build": "tsc -b && vite build",
     "dev": "vite",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "test": "vitest run"
   },
   "type": "module",
   "version": "0.1.0",

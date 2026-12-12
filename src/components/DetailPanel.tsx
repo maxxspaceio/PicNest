@@ -1,15 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { api, formatDate, formatDuration, formatUtcDate, formatSize, thumbUrl, type Asset, type AssetPerson, type Person, type Tag } from "../lib/api";
+import { COLOR_MARKS } from "../lib/color";
 import { Badge, Button, ConfirmDialog, Stars } from "./ui";
 import { IconHeart, IconX } from "./icons";
 
-const COLOR_OPTIONS: { value: string | null; label: string; swatch: string }[] = [
-  { value: null, label: "无", swatch: "bg-white border" },
-  { value: "red", label: "红", swatch: "bg-red-500" },
-  { value: "orange", label: "橙", swatch: "bg-orange-500" },
-  { value: "green", label: "绿", swatch: "bg-green-500" },
-  { value: "blue", label: "蓝", swatch: "bg-blue-500" },
-  { value: "purple", label: "紫", swatch: "bg-purple-500" },
+const COLOR_OPTIONS: { value: string | null; label: string; hex: string }[] = [
+  { value: null, label: "无", hex: "#FFFFFF" },
+  ...COLOR_MARKS,
 ];
 
 export default function DetailPanel({
@@ -197,7 +194,8 @@ export default function DetailPanel({
                 type="button"
                 title={c.label}
                 onClick={() => mutate(() => api.setColor(asset.id, c.value))}
-                className={`h-6 w-6 rounded-full ${c.swatch} ${
+                style={{ backgroundColor: c.hex }}
+                className={`h-6 w-6 rounded-full ${
                   asset.color === c.value ? "ring-2 ring-[#007AFF] ring-offset-2" : "ring-1 ring-black/10"
                 }`}
               />

@@ -1,7 +1,24 @@
 import React, { useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api, type Album, type Tag } from "../lib/api";
+import { api, type Album, type Asset, type Tag } from "../lib/api";
+import {
+  fieldMap,
+  groupRestorePlan,
+  newlyAdded,
+  restorePlan,
+  snapshotAssetFields,
+  snapshotPriorAlbumMembers,
+  snapshotPriorTagMembership,
+  tagPairsToRemove,
+  type SnapshotDeps,
+} from "../lib/undo";
 import { Button, ConfirmDialog, Dialog, Input } from "./ui";
+
+const snapshotDeps: SnapshotDeps = {
+  listAssetIds: api.listAssetIds,
+  listAssetTags: api.listAssetTags,
+  getAsset: api.getAsset,
+};
 
 /** 目标是否在某个库文件夹内（含其子目录）；Windows 路径大小写/斜杠不敏感。 */
 export function isWithinLibrary(dest: string, folders: string[]): boolean {
@@ -17,6 +34,7 @@ export default function BatchBar({
   count,
   ids,
   tags,
+  loadedItems,
   onDone,
   onClear,
   onError,
@@ -29,6 +47,8 @@ export default function BatchBar({
   count: number;
   ids: number[];
   tags: Tag[];
+  /** 当前已加载窗口的素材，用于撤销快照时免查已加载项的操作前状态。 */
+  loadedItems?: Asset[];
   onDone: () => void;
   onClear: () => void;
   onError: (msg: string) => void;
@@ -55,6 +75,8 @@ export default function BatchBar({
   const [dateOpen, setDateOpen] = useState(false);
   const [dateInput, setDateInput] = useState("");
 
+  const loadedMap = () => new Map((loadedItems ?? []).map((a) => [a.id, a]));
+
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
     try {
@@ -69,8 +91,8 @@ export default function BatchBar({
 
   return (
     <>
-      <div className="absolute bottom-5 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-full border border-black/[0.06] bg-white/85 py-1.5 pl-4 pr-2 shadow-[0_8px_32px_rgba(0,0,0,0.16)] backdrop-blur-xl">
-        <span className="mr-1 text-[13px] tabular-nums text-[#86868B]">已选 {count} 项</span>
+      <div className="absolute bottom-5 left-1/2 z-20 flex max-h-[45%] w-max max-w-[calc(100%-2rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-1 overflow-y-auto rounded-[26px] border border-black/[0.06] bg-white/85 py-1.5 pl-4 pr-2 shadow-[0_8px_32px_rgba(0,0,0,0.16)] backdrop-blur-xl [&>button]:shrink-0">
+        <span className="mr-1 shrink-0 text-[13px] tabular-nums text-[#86868B]">已选 {count} 项</span>
         <Button size="sm" onClick={() => setTagOpen(true)} disabled={busy}>
           打标签
         </Button>
@@ -128,9 +150,17 @@ export default function BatchBar({
           onClick={() =>
             run(async () => {
               const targetIds = [...ids];
-              await api.setHidden(targetIds, !hiddenContext);
+              const toHidden = !hiddenContext;
+              // 先快照操作前隐藏状态，撤销只恢复真正改变的项
+              const prior = fieldMap(
+                await snapshotAssetFields(snapshotDeps, targetIds, loadedMap(), ["hidden"]),
+                "hidden",
+              );
+              await api.setHidden(targetIds, toHidden);
               onUndoable?.(hiddenContext ? `已取消隐藏 ${targetIds.length} 项` : `已隐藏 ${targetIds.length} 项`, async () => {
-                await api.setHidden(targetIds, !!hiddenContext);
+                for (const [value, groupIds] of groupRestorePlan(restorePlan(targetIds, prior, toHidden))) {
+                  await api.setHidden(groupIds, value);
+                }
               });
             })
           }
@@ -140,7 +170,7 @@ export default function BatchBar({
         <Button size="sm" variant="destructive" onClick={() => setDeleteOpen(true)} disabled={busy}>
           删除
         </Button>
-        <button onClick={onClear} className="ml-1 rounded-full px-2.5 py-1 text-[13px] text-[#86868B] transition hover:bg-black/[0.05] hover:text-[#1D1D1F]">取消</button>
+        <button onClick={onClear} className="ml-1 shrink-0 rounded-full px-2.5 py-1 text-[13px] text-[#86868B] transition hover:bg-black/[0.05] hover:text-[#1D1D1F]">取消</button>
       </div>
 
       <Dialog open={tagOpen} onClose={() => setTagOpen(false)} title="批量打标签">
@@ -173,9 +203,13 @@ export default function BatchBar({
               run(async () => {
                 const tagIds = [...selectedTagIds];
                 const targetIds = [...ids];
+                // 先快照已有标签关联，撤销只移除本次新增的
+                const priorByTag = await snapshotPriorTagMembership(snapshotDeps, targetIds, tagIds);
                 await api.batchTag(targetIds, tagIds);
                 onUndoable?.(`已打标签 ${targetIds.length} 项`, async () => {
-                  for (const id of targetIds) for (const tid of tagIds) await api.removeTagFromAsset(id, tid);
+                  for (const pair of tagPairsToRemove(targetIds, tagIds, priorByTag)) {
+                    await api.removeTagFromAsset(pair.assetId, pair.tagId);
+                  }
                 });
                 setTagOpen(false);
                 setSelectedTagIds([]);
@@ -198,8 +232,12 @@ export default function BatchBar({
               disabled={busy}
               onClick={() => run(async () => {
                 const targetIds = [...ids];
+                const priorMembers = await snapshotPriorAlbumMembers(snapshotDeps, targetIds, a.id);
                 await api.addToAlbum(a.id, targetIds);
-                onUndoable?.(`已加入相簿「${a.name}」`, async () => { await api.removeFromAlbum(a.id, targetIds); });
+                const added = newlyAdded(targetIds, priorMembers);
+                onUndoable?.(`已加入相簿「${a.name}」`, async () => {
+                  if (added.length) await api.removeFromAlbum(a.id, added);
+                });
                 setAlbumOpen(false);
               })}
               className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-[13px] transition hover:bg-black/[0.05]"
@@ -238,9 +276,11 @@ export default function BatchBar({
         onConfirm={() => run(async () => {
           if (!albumContext) return;
           const targetIds = [...ids];
+          const priorMembers = await snapshotPriorAlbumMembers(snapshotDeps, targetIds, albumContext.albumId);
           await api.removeFromAlbum(albumContext.albumId, targetIds);
+          const removed = targetIds.filter((id) => priorMembers.has(id));
           onUndoable?.(`已从相簿「${albumContext.albumName}」移除`, async () => {
-            await api.addToAlbum(albumContext.albumId, targetIds);
+            if (removed.length) await api.addToAlbum(albumContext.albumId, removed);
           });
           setRemoveAlbumOpen(false);
         })}
@@ -372,10 +412,19 @@ export default function BatchBar({
             try { originals.set(id, (await api.getAsset(id)).path); } catch { /* 忽略单项 */ }
           }
           const r = await api.batchMove(targetIds, moveDest);
+          // 只撤销真正移动成功的（部分失败的原地不动，移回会自冲突）
+          const movedIds: number[] = [];
+          for (const [id, path] of originals) {
+            try {
+              if ((await api.getAsset(id)).path !== path) movedIds.push(id);
+            } catch {
+              movedIds.push(id);
+            }
+          }
           onUndoable?.(`已移动 ${targetIds.length} 项`, async () => {
             const byDir = new Map<string, number[]>();
-            for (const [id, path] of originals) {
-              const dir = path.replace(/[/\\][^/\\]*$/, "");
+            for (const id of movedIds) {
+              const dir = (originals.get(id) as string).replace(/[/\\][^/\\]*$/, "");
               byDir.set(dir, [...(byDir.get(dir) ?? []), id]);
             }
             for (const [dir, dirIds] of byDir) await api.batchMove(dirIds, dir);

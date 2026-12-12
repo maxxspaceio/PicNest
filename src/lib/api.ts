@@ -154,6 +154,8 @@ export interface AssetFilter {
   ai_tag?: string | null;
   album_id?: number | null;
   collection?: string | null;
+  /** 颜色标记筛选：red|orange|green|blue|purple，省略/null 表示不限（后端 AssetFilter.color）。 */
+  color?: string | null;
   sort?: string | null;
   offset?: number;
   limit?: number;
@@ -423,37 +425,5 @@ export function thumbUrl(asset: Asset, large = false): string | null {
   return convertFileSrc(asset.path);
 }
 
-export function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024)
-    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
-}
-
-export function formatDuration(sec: number): string {
-  if (!sec || sec <= 0) return "";
-  const total = Math.round(sec);
-  const m = Math.floor(total / 60);
-  const s = total % 60;
-  return `${m}:${String(s).padStart(2, "0")}`;
-}
-
-/** 后端 created_at/deleted_at 是 UTC 裸字符串，按 UTC 解析再转本地显示。 */
-export function parseUtcNaive(iso: string): Date {
-  return new Date(/Z$|[+-]\d{2}:?\d{2}$/.test(iso) ? iso : `${iso}Z`);
-}
-
-export function formatUtcDate(iso: string | null): string {
-  if (!iso) return "—";
-  const d = parseUtcNaive(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString("zh-CN", { hour12: false });
-}
-
-export function formatDate(iso: string | null): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString("zh-CN", { hour12: false });
-}
+// 格式化纯逻辑在 format.ts（可单测），此处转出保持既有 import 路径。
+export { formatSize, formatDuration, parseUtcNaive, formatUtcDate, formatDate } from "./format";

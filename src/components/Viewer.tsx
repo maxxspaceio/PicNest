@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api, convertFileSrc, formatDate, formatDuration, thumbUrl, type Asset } from "../lib/api";
+import { viewerGlobalIndex, viewerHasNext, viewerHasPrev } from "../lib/grid";
 import { IconHeart, IconPlay, IconTrash, IconX } from "./icons";
 
 /**
@@ -11,8 +12,10 @@ export default function Viewer({
   items,
   index,
   total,
+  windowStart,
   hasMore,
   onLoadMore,
+  onLoadPrev,
   onIndexChange,
   onClose,
   onToggleFavorite,
@@ -23,8 +26,13 @@ export default function Viewer({
   items: Asset[];
   index: number;
   total: number;
+  /** 已加载窗口在全局结果中的起点，计数显示全局序号。 */
+  windowStart: number;
   hasMore: boolean;
-  onLoadMore: () => void;
+  /** 加载下一页，返回实际新增数量。 */
+  onLoadMore: () => Promise<number>;
+  /** 加载上一页（前置），返回实际新增数量；App 会同步平移 index 保持当前素材。 */
+  onLoadPrev?: () => Promise<number>;
   onIndexChange: (i: number) => void;
   onClose: () => void;
   onToggleFavorite: (a: Asset) => void;
@@ -60,27 +68,80 @@ export default function Viewer({
     setDur(0);
   }, []);
 
+  // 只在素材真正切换时重置缩放/播放状态；分页追加（items 变长但素材不变）不重置。
+  const assetId = asset?.id;
+  const prevAssetIdRef = useRef<number | null>(null);
   useEffect(() => {
-    resetView();
-    // 胶片条滚动到当前项
+    if (assetId !== undefined && prevAssetIdRef.current !== assetId) {
+      prevAssetIdRef.current = assetId;
+      resetView();
+    }
+  }, [assetId, resetView]);
+
+  // 胶片条滚动到当前项（只随下标变化，不随分页追加）
+  useEffect(() => {
     filmRef.current
       ?.querySelector(`[data-idx="${index}"]`)
       ?.scrollIntoView({ block: "nearest", inline: "center" });
-    // 接近已加载末尾时预加载下一页，保证 → 能跨分页继续
-    if (hasMore && index >= items.length - 5) onLoadMore();
-  }, [index, items.length, hasMore, onLoadMore, resetView]);
+  }, [index]);
+
+  // 接近已加载末尾时预加载下一页，保证 → 能跨分页继续
+  useEffect(() => {
+    if (hasMore && index >= items.length - 5) void onLoadMore();
+  }, [index, items.length, hasMore, onLoadMore]);
+
+  // 跨分页前进/后退：先加载相邻页，到达后自动迈出这一步。
+  // 加载正忙（返回 -1）时保留意图等在途分页到达；3 秒未到达则放弃，避免迟到跳转。
+  const pendingDeltaRef = useRef<0 | 1 | -1>(0);
+  const pendingTimerRef = useRef<number | null>(null);
+  const clearPending = useCallback(() => {
+    pendingDeltaRef.current = 0;
+    if (pendingTimerRef.current) {
+      window.clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = null;
+    }
+  }, []);
+  const armPending = useCallback(
+    (delta: 1 | -1) => {
+      clearPending();
+      pendingDeltaRef.current = delta;
+      pendingTimerRef.current = window.setTimeout(clearPending, 3000);
+    },
+    [clearPending],
+  );
+  useEffect(() => () => clearPending(), [clearPending]);
+  useEffect(() => {
+    const pending = pendingDeltaRef.current;
+    if (pending === 1 && index + 1 < items.length) {
+      clearPending();
+      onIndexChange(index + 1);
+    } else if (pending === -1 && index > 0) {
+      clearPending();
+      onIndexChange(index - 1);
+    }
+  }, [index, items.length, onIndexChange, clearPending]);
 
   const go = useCallback(
     (delta: number) => {
+      clearPending();
       const next = index + delta;
-      if (next < 0) return;
-      if (next >= items.length) {
-        if (hasMore) onLoadMore();
+      if (next >= 0 && next < items.length) {
+        onIndexChange(next);
         return;
       }
-      onIndexChange(next);
+      if (delta > 0 && viewerHasNext(windowStart, index, total)) {
+        armPending(1);
+        void onLoadMore().then((added) => {
+          if (added === 0 && pendingDeltaRef.current === 1) clearPending();
+        });
+      } else if (delta < 0 && viewerHasPrev(windowStart, index) && onLoadPrev) {
+        armPending(-1);
+        void onLoadPrev().then((added) => {
+          if (added === 0 && pendingDeltaRef.current === -1) clearPending();
+        });
+      }
     },
-    [index, items.length, hasMore, onLoadMore, onIndexChange],
+    [index, items.length, windowStart, total, onLoadMore, onLoadPrev, onIndexChange, armPending, clearPending],
   );
 
   const togglePlay = useCallback(() => {
@@ -178,7 +239,7 @@ export default function Viewer({
         <div className="min-w-0 flex-1">
           <p className="truncate text-[13px] font-medium">{asset.filename}</p>
           <p className="text-xs tabular-nums text-white/50">
-            {index + 1} / {total.toLocaleString()}
+            {viewerGlobalIndex(windowStart, index) + 1} / {total.toLocaleString()}
             {asset.taken_at ? ` · ${formatDate(asset.taken_at)}` : ""}
             {asset.width > 0 ? ` · ${asset.width}×${asset.height}` : ""}
           </p>
@@ -310,7 +371,7 @@ export default function Viewer({
         <button
           type="button"
           aria-label="上一张"
-          disabled={index === 0}
+          disabled={!viewerHasPrev(windowStart, index)}
           onClick={() => go(-1)}
           className="absolute left-4 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/40 text-xl text-white/85 backdrop-blur transition hover:bg-black/60 disabled:opacity-25"
         >
@@ -319,7 +380,7 @@ export default function Viewer({
         <button
           type="button"
           aria-label="下一张"
-          disabled={index >= total - 1}
+          disabled={!viewerHasNext(windowStart, index, total)}
           onClick={() => go(1)}
           className="absolute right-4 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/40 text-xl text-white/85 backdrop-blur transition hover:bg-black/60 disabled:opacity-25"
         >
@@ -390,7 +451,10 @@ export default function Viewer({
               key={a.id}
               data-idx={idx}
               type="button"
-              onClick={() => onIndexChange(idx)}
+              onClick={() => {
+                clearPending();
+                onIndexChange(idx);
+              }}
               aria-label={a.filename}
               className={`relative h-12 w-12 shrink-0 overflow-hidden rounded-md transition ${idx === index ? "shadow-[0_0_0_2px_#007AFF]" : "opacity-55 hover:opacity-90"}`}
             >

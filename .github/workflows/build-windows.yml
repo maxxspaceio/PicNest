@@ -29,6 +29,8 @@ jobs:
         shell: pwsh
         run: Remove-Item -ErrorAction SilentlyContinue src-tauri/.cargo/config.toml
       - run: pnpm install --no-frozen-lockfile
+      - name: Frontend tests (vitest)
+        run: pnpm test
       - run: pnpm tauri build --bundles nsis
       - uses: actions/upload-artifact@v4
         with:
