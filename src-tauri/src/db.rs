@@ -153,12 +153,15 @@ pub struct ExistingFile {
     pub sha256: Option<String>,
     pub phash: Option<String>,
     pub deleted_at: Option<String>,
+    pub missing: bool,
 }
 
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+PRAGMA cache_size = -262144;
+PRAGMA mmap_size = 268435456;
 
 CREATE TABLE IF NOT EXISTS assets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -271,12 +274,101 @@ CREATE TRIGGER IF NOT EXISTS assets_ad AFTER DELETE ON assets BEGIN
     INSERT INTO assets_fts(assets_fts, rowid, filename, path)
     VALUES ('delete', old.id, old.filename, old.path);
 END;
-CREATE TRIGGER IF NOT EXISTS assets_au AFTER UPDATE ON assets BEGIN
+-- WHEN 条件：只有索引字段变化才重写 FTS 行。无条件触发时 OCR/评分/
+-- 隐藏等批量 UPDATE 每行都 delete+insert FTS（30000 条 embedding 更新
+-- 实测慢 9.5 倍）。旧库由 migrate() drop/recreate 本触发器。
+CREATE TRIGGER IF NOT EXISTS assets_au AFTER UPDATE ON assets
+WHEN old.filename IS NOT new.filename OR old.path IS NOT new.path
+BEGIN
     INSERT INTO assets_fts(assets_fts, rowid, filename, path)
     VALUES ('delete', old.id, old.filename, old.path);
     INSERT INTO assets_fts(rowid, filename, path) VALUES (new.id, new.filename, new.path);
 END;
+
+-- 语义向量独立表：512 维 f32 blob 内联 assets 时每行 2KB，全表扫描/
+-- 随机行访问读入大量无关页（30000 条时 assets 表 123MB）。拆出后
+-- assets 回到窄表。assets.clip_embedding 列保留仅作旧库迁移来源，
+-- 新代码不再读写（迁移时搬数据并置 NULL，不删列以便回滚旧版本）。
+CREATE TABLE IF NOT EXISTS embeddings (
+    asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    vec BLOB NOT NULL
+);
 "#;
+
+/// bigram FTS 表 + 同步触发器。递归 CTE 按字符切二字词组（substr 对
+/// TEXT 是字符级），字段间用 char(1) 分隔（跨字段 bigram 只产生假阳性
+/// 候选，LIKE 复核会滤掉）。lower() 只折 ASCII，与 LIKE 语义一致。
+const BIGRAM_SCHEMA: &str = r#"
+CREATE VIRTUAL TABLE assets_bigram USING fts5(txt);
+CREATE TRIGGER assets_bi_ai AFTER INSERT ON assets BEGIN
+    INSERT INTO assets_bigram(rowid, txt)
+    WITH RECURSIVE
+      src(s) AS (SELECT lower(coalesce(new.filename,'') || char(1) || coalesce(new.path,'')
+          || char(1) || coalesce(new.caption,'') || char(1) || coalesce(new.ocr_text,'')
+          || char(1) || coalesce(new.ai_tags,''))),
+      pos(i, s) AS (SELECT 1, s FROM src UNION ALL SELECT i + 1, s FROM pos WHERE i < length(s))
+    SELECT new.id, coalesce(group_concat(substr(s, i, 2), ' '), '') FROM pos WHERE i < length(s);
+END;
+CREATE TRIGGER assets_bi_au AFTER UPDATE ON assets
+WHEN old.filename IS NOT new.filename OR old.path IS NOT new.path
+  OR old.caption IS NOT new.caption OR old.ocr_text IS NOT new.ocr_text
+  OR old.ai_tags IS NOT new.ai_tags
+BEGIN
+    DELETE FROM assets_bigram WHERE rowid = old.id;
+    INSERT INTO assets_bigram(rowid, txt)
+    WITH RECURSIVE
+      src(s) AS (SELECT lower(coalesce(new.filename,'') || char(1) || coalesce(new.path,'')
+          || char(1) || coalesce(new.caption,'') || char(1) || coalesce(new.ocr_text,'')
+          || char(1) || coalesce(new.ai_tags,''))),
+      pos(i, s) AS (SELECT 1, s FROM src UNION ALL SELECT i + 1, s FROM pos WHERE i < length(s))
+    SELECT new.id, coalesce(group_concat(substr(s, i, 2), ' '), '') FROM pos WHERE i < length(s);
+END;
+CREATE TRIGGER assets_bi_ad AFTER DELETE ON assets BEGIN
+    DELETE FROM assets_bigram WHERE rowid = old.id;
+END;
+"#;
+
+/// 把字段拼成 bigram 索引文本（与 BIGRAM_SCHEMA 触发器同构：
+/// char(1) 分隔、ASCII 小写、相邻二字词组空格分隔）。迁移回填用。
+pub fn bigram_text(fields: &[&str]) -> String {
+    let joined = fields.join("\u{1}").to_ascii_lowercase();
+    let chars: Vec<char> = joined.chars().collect();
+    let mut out = String::with_capacity(joined.len() * 2);
+    for w in chars.windows(2) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push(w[0]);
+        out.push(w[1]);
+    }
+    out
+}
+
+/// 查询词 -> bigram FTS MATCH 表达式。仅当查询为 >=2 字符且全为
+/// 字母/数字/CJK（无空格标点）时可用：此时任一字段的 LIKE 子串命中
+/// 必含查询的全部 bigram，候选集是精确命中的超集，再 LIKE 复核即
+/// 与纯 LIKE 结果完全一致。复杂查询返回 None，调用方走原 LIKE 路径。
+pub fn search_bigram_match(query: &str) -> Option<String> {
+    let q = query.trim().to_ascii_lowercase();
+    let chars: Vec<char> = q.chars().collect();
+    let is_cjk = |c: char| {
+        matches!(c as u32,
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF | 0x2A700..=0x2B73F | 0x3040..=0x30FF | 0xAC00..=0xD7AF)
+    };
+    if chars.len() < 2 || !chars.iter().all(|c| c.is_ascii_alphanumeric() || is_cjk(*c)) {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut parts: Vec<String> = Vec::new();
+    for w in chars.windows(2) {
+        let bg: String = w.iter().collect();
+        if seen.insert(bg.clone()) {
+            parts.push(format!("\"{}\"", bg));
+        }
+    }
+    Some(parts.join(" AND "))
+}
 
 /// 建库（幂等）：建表 + FTS5 + 触发器 + 索引。
 pub fn init_db(db_path: &Path) -> SqlResult<()> {
@@ -342,6 +434,154 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
     if !face_cols.is_empty() && !face_cols.iter().any(|c| c == "removed_person_id") {
         conn.execute("ALTER TABLE faces ADD COLUMN removed_person_id INTEGER", [])?;
     }
+    // 补列后刷新列清单，has_col 才能看到刚加的 caption/ocr_text 等
+    let cols: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(assets)")?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?.filter_map(|r| r.ok()).collect();
+        cols
+    };
+    let has_col = |name: &str| cols.iter().any(|c| c == name);
+    let table_exists = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1",
+            params![name],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    };
+    // FTS 更新触发器加 WHEN（旧库无条件版 drop/recreate；新库 SCHEMA 已是新版，
+    // 重建无副作用）。assets_fts 不存在（极旧库）时跳过，不阻断迁移。
+    if table_exists("assets_fts") && has_col("filename") && has_col("path") {
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS assets_au;
+             CREATE TRIGGER assets_au AFTER UPDATE ON assets
+             WHEN old.filename IS NOT new.filename OR old.path IS NOT new.path
+             BEGIN
+                 INSERT INTO assets_fts(assets_fts, rowid, filename, path)
+                 VALUES ('delete', old.id, old.filename, old.path);
+                 INSERT INTO assets_fts(rowid, filename, path) VALUES (new.id, new.filename, new.path);
+             END;",
+        )?;
+    }
+    // 默认排序表达式部分索引：与 list 默认 ORDER BY COALESCE(taken_at,
+    // created_at) DESC, id DESC 及 deleted/hidden 条件完全一致，分页免
+    // 全量排序（TEMP B-TREE）。ASC 排序可反向扫描同一索引。
+    if has_col("taken_at") && has_col("created_at") {
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_assets_sort_date \
+             ON assets(COALESCE(taken_at, created_at) DESC, id DESC) \
+             WHERE deleted_at IS NULL AND hidden = 0",
+            [],
+        )?;
+    }
+    // embedding 拆表迁移：建 embeddings 表 + sha256 变化清向量触发器
+    // （文件内容变了旧向量失效；upsert 同 sha 不触发，保留向量），
+    // 把 assets.clip_embedding 存量搬过去并置 NULL。单事务：崩溃回滚，
+    // 下次启动重搬，不丢数据。INSERT OR IGNORE 保证重复迁移幂等
+    // （embeddings 已有更新向量时不被旧列覆盖）。
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS embeddings (
+             asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+             vec BLOB NOT NULL
+         );",
+    )?;
+    if has_col("sha256") {
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS assets_sha_clear_embedding;
+             CREATE TRIGGER assets_sha_clear_embedding
+             AFTER UPDATE OF sha256 ON assets
+             WHEN old.sha256 IS NOT new.sha256
+             BEGIN
+                 DELETE FROM embeddings WHERE asset_id = old.id;
+             END;",
+        )?;
+    }
+    if has_col("clip_embedding") {
+        let has_legacy: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM assets WHERE clip_embedding IS NOT NULL LIMIT 1)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n != 0)
+            .unwrap_or(false);
+        if has_legacy {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "INSERT OR IGNORE INTO embeddings (asset_id, vec) \
+                 SELECT id, clip_embedding FROM assets WHERE clip_embedding IS NOT NULL",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE assets SET clip_embedding = NULL WHERE clip_embedding IS NOT NULL",
+                [],
+            )?;
+            tx.commit()?;
+        }
+    }
+    // bigram FTS：filename/path/caption/ocr_text/ai_tags 切二字词组入
+    // unicode61 FTS，中文子串搜索走索引候选 + LIKE 复核（见 commands
+    // search_condition），替代全表 LIKE（30000 条约 140ms -> 个位数 ms）。
+    // 触发器用递归 CTE 在 SQL 内切分，所有写入点自动同步，无需改调用方；
+    // WHEN 条件保证无关 UPDATE（评分/隐藏等）不重写索引。
+    // 首次创建时 Rust 回填存量，建表+触发器+回填单事务，崩溃回滚重来。
+    if !table_exists("assets_bigram")
+        && has_col("filename")
+        && has_col("path")
+        && has_col("caption")
+        && has_col("ocr_text")
+        && has_col("ai_tags")
+    {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(BIGRAM_SCHEMA)?;
+        {
+            let rows: Vec<(i64, String, String, Option<String>, Option<String>, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, filename, path, caption, ocr_text, ai_tags FROM assets",
+                )?;
+                let mapped = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?;
+                mapped.filter_map(|r| r.ok()).collect()
+            };
+            let mut ins = tx.prepare("INSERT INTO assets_bigram(rowid, txt) VALUES (?1, ?2)")?;
+            for (id, filename, path, caption, ocr, ai_tags) in &rows {
+                let txt = bigram_text(&[
+                    filename.as_str(),
+                    path.as_str(),
+                    caption.as_deref().unwrap_or(""),
+                    ocr.as_deref().unwrap_or(""),
+                    ai_tags.as_str(),
+                ]);
+                ins.execute(params![id, txt])?;
+            }
+        }
+        tx.commit()?;
+    }
+    // 排序索引需要统计信息才会被规划器选用：无 ANALYZE 时规划器
+    // 高估 idx_assets_hidden 选择性，宁可全表排序（30000 条中页
+    // 实测 35.6ms vs 走索引 0.7ms）。仅当 stat1 缺排序索引记录时
+    // 跑一次（首次升级/新库），日常启动不重复；大批量导入后由
+    // scanner 在扫描结束时刷新。
+    let has_sort_stat: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_stat1 WHERE idx = 'idx_assets_sort_date'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    if !has_sort_stat {
+        let _ = conn.execute_batch("ANALYZE");
+    }
     // 旧库 FTS 回填：外部内容 FTS 只靠触发器同步新写入，已有行需 rebuild
     let asset_count: i64 = conn.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0)).unwrap_or(0);
     let fts_count: i64 = conn.query_row("SELECT COUNT(*) FROM assets_fts", [], |r| r.get(0)).unwrap_or(-1);
@@ -352,16 +592,27 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
 }
 
 /// 每次命令调用新建一个连接（WAL 下多连接安全；Connection 本身不是 Sync）。
+/// 连接级 PRAGMA：cache_size -262144 = 256MB 页缓存上限（按需分配，
+/// 非预分配；默认仅 2MB，30000 条库搜索/分页反复读页），mmap 256MB。
+const CONN_PRAGMAS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; \
+    PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; \
+    PRAGMA cache_size = -262144; PRAGMA mmap_size = 268435456;";
+
 pub fn connect(state: &AppState) -> SqlResult<Connection> {
     let conn = Connection::open(&state.db_path)?;
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA busy_timeout = 5000;")?;
+    conn.execute_batch(CONN_PRAGMAS)?;
     Ok(conn)
 }
 
 pub fn connect_path(db_path: &Path) -> SqlResult<Connection> {
     let conn = Connection::open(db_path)?;
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+    conn.execute_batch(CONN_PRAGMAS)?;
     Ok(conn)
+}
+
+/// 刷新查询规划统计（大批量导入后调用，30000 条约 5ms）。
+pub fn analyze(conn: &Connection) {
+    let _ = conn.execute_batch("ANALYZE");
 }
 
 fn parse_json_vec(s: &str) -> Vec<String> {
@@ -424,17 +675,17 @@ pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlRes
                  ON CONFLICT(path) DO UPDATE SET filename=excluded.filename, format=excluded.format, \
                  kind=excluded.kind, size=excluded.size, width=excluded.width, height=excluded.height, \
                  duration=excluded.duration, taken_at=CASE WHEN assets.date_edited=1 THEN assets.taken_at ELSE excluded.taken_at END, mtime=excluded.mtime, \
-                 sha256=excluded.sha256, phash=excluded.phash, exif=excluded.exif, missing=0, orientation_checked=0 /* 缩略图重生成功后由 scanner 置 1，失败则下轮扫描自愈重试 */, ocr_text=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ocr_text ELSE NULL END, clip_embedding=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.clip_embedding ELSE NULL END, faces_checked=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.faces_checked ELSE 0 END, ai_tags=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ai_tags ELSE '[]' END /* 文件已变更，OCR/语义索引失效待重跑；deleted_at 不动：最近删除中的文件重扫不复活 */",
+                 sha256=excluded.sha256, phash=excluded.phash, exif=excluded.exif, missing=0, orientation_checked=0 /* 缩略图重生成功后由 scanner 置 1，失败则下轮扫描自愈重试 */, ocr_text=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ocr_text ELSE NULL END, faces_checked=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.faces_checked ELSE 0 END, ai_tags=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ai_tags ELSE '[]' END /* 文件已变更，OCR/语义索引失效待重跑（向量由 sha256 变化触发器清 embeddings）；deleted_at 不动：最近删除中的文件重扫不复活 */ \
+                 RETURNING id",
             )?;
             for a in &assets[offset..end] {
                 let created_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-                stmt.execute(params![
-                    a.path, a.filename, a.format, a.kind, a.size, a.width, a.height,
-                    a.duration, a.taken_at, created_at, a.mtime, a.sha256, a.phash, a.exif_json,
-                ])?;
-                let id: i64 = tx.query_row(
-                    "SELECT id FROM assets WHERE path = ?1",
-                    params![a.path],
+                // RETURNING id 免逐行 SELECT id WHERE path 往返
+                let id: i64 = stmt.query_row(
+                    params![
+                        a.path, a.filename, a.format, a.kind, a.size, a.width, a.height,
+                        a.duration, a.taken_at, created_at, a.mtime, a.sha256, a.phash, a.exif_json,
+                    ],
                     |r| r.get(0),
                 )?;
                 ids.push(id);
@@ -446,26 +697,48 @@ pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlRes
     Ok(ids)
 }
 
+fn existing_from_row(r: &rusqlite::Row) -> rusqlite::Result<(String, ExistingFile)> {
+    Ok((
+        r.get::<_, String>(0)?,
+        ExistingFile {
+            id: r.get(1)?,
+            mtime: r.get(2)?,
+            size: r.get(3)?,
+            sha256: r.get(4)?,
+            phash: r.get(5)?,
+            deleted_at: r.get(6)?,
+            width: r.get(7)?,
+            height: r.get(8)?,
+            orientation_checked: r.get::<_, i64>(9).unwrap_or(0) != 0,
+            missing: r.get::<_, i64>(10).unwrap_or(0) != 0,
+        },
+    ))
+}
+
+const EXISTING_COLUMNS: &str =
+    "path, id, mtime, size, sha256, phash, deleted_at, width, height, orientation_checked, missing";
+
 /// 取某路径已入库的增量比对信息。
 pub fn get_existing(conn: &Connection, path: &str) -> SqlResult<Option<ExistingFile>> {
     conn.query_row(
-        "SELECT id, mtime, size, sha256, phash, deleted_at, width, height, orientation_checked FROM assets WHERE path = ?1",
+        &format!("SELECT {} FROM assets WHERE path = ?1", EXISTING_COLUMNS),
         params![path],
-        |r| {
-            Ok(ExistingFile {
-                id: r.get(0)?,
-                mtime: r.get(1)?,
-                size: r.get(2)?,
-                sha256: r.get(3)?,
-                phash: r.get(4)?,
-                deleted_at: r.get(5)?,
-                width: r.get(6)?,
-                height: r.get(7)?,
-                orientation_checked: r.get::<_, i64>(8).unwrap_or(0) != 0,
-            })
-        },
+        |r| existing_from_row(r).map(|(_, e)| e),
     )
     .optional()
+}
+
+/// 一次预载全部已入库文件的增量比对信息（path -> ExistingFile）。
+/// 增量扫描逐文件 SELECT 是 30000 次往返；预载后内存比对。
+pub fn load_existing_map(conn: &Connection) -> SqlResult<HashMap<String, ExistingFile>> {
+    let mut stmt = conn.prepare(&format!("SELECT {} FROM assets", EXISTING_COLUMNS))?;
+    let rows = stmt.query_map([], existing_from_row)?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (path, existing) = row?;
+        map.insert(path, existing);
+    }
+    Ok(map)
 }
 
 pub fn get_asset_by_id(conn: &Connection, id: i64) -> SqlResult<Option<Asset>> {
@@ -572,11 +845,129 @@ mod tests {
     }
 
     #[test]
+    fn fts_trigger_when_skips_unrelated_updates() {
+        let (mut conn, _path) = temp_db("fts-when");
+        let ids = insert_assets_batch(&mut conn, &[sample_asset(1)]).unwrap();
+        // 无关字段更新（评分）：FTS 不重写，total_changes 只 +1
+        let before = conn.total_changes();
+        conn.execute("UPDATE assets SET rating = 5 WHERE id = ?1", params![ids[0]]).unwrap();
+        assert_eq!(conn.total_changes() - before, 1, "rating update must not rewrite FTS/bigram");
+        // 文件名变化：FTS 同步更新
+        conn.execute(
+            "UPDATE assets SET filename = 'renamed-photo.jpg', path = '/tmp/renamed-photo.jpg' WHERE id = ?1",
+            params![ids[0]],
+        ).unwrap();
+        let found: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM assets_fts WHERE assets_fts MATCH ?1",
+            params!["\"renamed-photo\""],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(found, 1);
+        let gone: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM assets_fts WHERE assets_fts MATCH ?1",
+            params!["\"picnest-test-1\""],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(gone, 0);
+        // bigram 同步：新文件名 bigram 可查，旧的不可查
+        let bg: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM assets_bigram WHERE assets_bigram MATCH ?1",
+            params!["\"re\" AND \"en\""],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(bg, 1);
+    }
+
+    #[test]
+    fn legacy_embedding_column_migrated_to_embeddings_table() {
+        let (mut conn, _path) = temp_db("emb-migrate");
+        let mut a = sample_asset(7);
+        a.sha256 = Some("a".repeat(64));
+        let ids = insert_assets_batch(&mut conn, &[a.clone()]).unwrap();
+        // 模拟旧库：向量在 assets.clip_embedding、FTS 触发器无 WHEN、无 bigram 表
+        conn.execute(
+            "UPDATE assets SET clip_embedding = ?1 WHERE id = ?2",
+            params![vec![1u8, 2, 3, 4], ids[0]],
+        ).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER assets_au;
+             CREATE TRIGGER assets_au AFTER UPDATE ON assets BEGIN
+                 INSERT INTO assets_fts(assets_fts, rowid, filename, path)
+                 VALUES ('delete', old.id, old.filename, old.path);
+                 INSERT INTO assets_fts(rowid, filename, path) VALUES (new.id, new.filename, new.path);
+             END;
+             DROP TRIGGER assets_bi_ai; DROP TRIGGER assets_bi_au; DROP TRIGGER assets_bi_ad;
+             DROP TABLE assets_bigram;",
+        ).unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap(); // 幂等
+        // 向量已搬入 embeddings，旧列置 NULL
+        let vec_bytes: Vec<u8> = conn.query_row(
+            "SELECT vec FROM embeddings WHERE asset_id = ?1", params![ids[0]], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(vec_bytes, vec![1u8, 2, 3, 4]);
+        let legacy: Option<Vec<u8>> = conn.query_row(
+            "SELECT clip_embedding FROM assets WHERE id = ?1", params![ids[0]], |r| r.get(0),
+        ).unwrap();
+        assert!(legacy.is_none());
+        // FTS 触发器恢复 WHEN 版
+        let trig_sql: String = conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'assets_au'", [], |r| r.get(0),
+        ).unwrap();
+        assert!(trig_sql.contains("WHEN"), "trigger sql: {}", trig_sql);
+        // bigram 表重建并回填存量行
+        let bg: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM assets_bigram WHERE assets_bigram MATCH ?1",
+            params!["\"pi\" AND \"ic\""],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(bg, 1);
+        // 同 sha 重扫保留向量，sha 变化清向量
+        insert_assets_batch(&mut conn, &[a.clone()]).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "same sha keeps embedding");
+        a.sha256 = Some("b".repeat(64));
+        insert_assets_batch(&mut conn, &[a]).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "changed sha clears embedding");
+    }
+
+    #[test]
+    fn sort_index_used_for_default_pagination() {
+        let (mut conn, _path) = temp_db("sort-index");
+        let assets: Vec<NewAsset> = (0..3000)
+            .map(|i| {
+                let mut a = sample_asset(i);
+                a.taken_at = Some(format!("20{:02}-{:02}-15T10:00:00", 18 + i % 8, 1 + i % 12));
+                a
+            })
+            .collect();
+        insert_assets_batch(&mut conn, &assets).unwrap();
+        analyze(&conn); // 模拟扫描结束刷新统计
+        let plan: Vec<String> = {
+            // 两阶段分页第一阶段（只取 id）应走排序索引免排序
+            let mut stmt = conn.prepare(
+                "EXPLAIN QUERY PLAN SELECT id FROM assets \
+                 WHERE deleted_at IS NULL AND hidden = 0 \
+                 ORDER BY COALESCE(taken_at, created_at) DESC, id DESC LIMIT 200 OFFSET 1500",
+            ).unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(3)).unwrap();
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        let plan_text = plan.join(" | ");
+        assert!(plan_text.contains("idx_assets_sort_date"), "plan: {}", plan_text);
+        assert!(!plan_text.contains("TEMP B-TREE"), "plan: {}", plan_text);
+        // 连接级页缓存已放大
+        let cache: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(cache, -262144);
+    }
+
+    #[test]
     fn schema_tables_exist() {
         let (conn, _path) = temp_db("schema");
         for table in [
             "assets", "tags", "asset_tags", "faces", "persons", "duplicates",
-            "smart_folders", "folders", "assets_fts",
+            "smart_folders", "folders", "assets_fts", "embeddings", "assets_bigram",
         ] {
             let n: i64 = conn
                 .query_row(

@@ -412,25 +412,28 @@ pub fn classify_assets_ctx(
         }
     };
 
-    // 已有语义索引向量可直接复用打分，免重复跑图像塔
-    let mut existing_emb: HashMap<i64, Vec<f32>> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT id, clip_embedding FROM assets WHERE clip_embedding IS NOT NULL AND deleted_at IS NULL",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-        }) {
-            for row in rows.flatten() {
-                existing_emb.insert(row.0, crate::semantic::blob_to_embedding(&row.1));
-            }
-        }
-    }
-
     let mut classifier = match crate::semantic::ZeroShotClassifier::new(state, &labels) {
         Ok(c) => Some(c),
         Err(_) => None,
     };
     let model_ready = classifier.is_some();
+
+    // 已有语义索引向量可直接复用打分，免重复跑图像塔；
+    // 无模型时不预加载全部向量（与 semantic_search 同理）
+    let mut existing_emb: HashMap<i64, Vec<f32>> = HashMap::new();
+    if model_ready {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT e.asset_id, e.vec FROM embeddings e JOIN assets a ON a.id = e.asset_id WHERE a.deleted_at IS NULL",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    existing_emb.insert(row.0, crate::semantic::blob_to_embedding(&row.1));
+                }
+            }
+        }
+    }
 
     let mut classified = 0i64;
     let mut zero_shot_count = 0i64;
@@ -453,7 +456,7 @@ pub fn classify_assets_ctx(
                         Ok(e) => {
                             // 顺手回填语义索引，语义搜索可直接用
                             let _ = conn.execute(
-                                "UPDATE assets SET clip_embedding = ?1 WHERE id = ?2 AND clip_embedding IS NULL",
+                                "INSERT OR IGNORE INTO embeddings (asset_id, vec) VALUES (?2, ?1)",
                                 rusqlite::params![crate::semantic::embedding_to_blob(&e), asset.id],
                             );
                             Some(e)

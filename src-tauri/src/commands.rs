@@ -137,24 +137,30 @@ pub async fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStat
     blocking(move || get_library_stats_blocking(&state)).await
 }
 
-fn get_library_stats_blocking(state: &AppState) -> Result<LibraryStats, String> {
-    let conn = db::connect(&state).map_err(|e| e.to_string())?;
-    let total: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM assets WHERE deleted_at IS NULL AND hidden = 0",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let images: i64 = conn
-        .query_row("SELECT COUNT(*) FROM assets WHERE kind='image' AND deleted_at IS NULL AND hidden = 0", [], |r| r.get(0))
-        .unwrap_or(0);
-    let videos: i64 = conn
-        .query_row("SELECT COUNT(*) FROM assets WHERE kind='video' AND deleted_at IS NULL AND hidden = 0", [], |r| r.get(0))
-        .unwrap_or(0);
-    let total_size: i64 = conn
-        .query_row("SELECT COALESCE(SUM(size),0) FROM assets WHERE deleted_at IS NULL AND hidden = 0", [], |r| r.get(0))
-        .unwrap_or(0);
+pub fn get_library_stats_blocking(state: &AppState) -> Result<LibraryStats, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    // assets 单趟条件聚合：旧实现 14 条独立 COUNT 各扫一遍全表
+    // （30000 条约 197ms）。可见 = 未删且未隐藏；集合判定与
+    // collection_predicate 共用同一谓词，结果与逐条 COUNT 一致。
+    let vis = "deleted_at IS NULL AND hidden = 0";
+    let pred = |name: &str| collection_predicate(name).unwrap();
+    let sql = format!(
+        "SELECT          COALESCE(SUM(CASE WHEN {vis} THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND kind='image' THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND kind='video' THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} THEN size ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN deleted_at IS NULL AND hidden = 1 THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0)          FROM assets",
+        pred("screenshots"), pred("selfies"), pred("portraits"),
+        pred("panoramas"), pred("animated"),
+        vis = vis,
+    );
+    let (total, images, videos, total_size, recently_deleted, hidden,
+         screenshots, selfies, portraits, panoramas, animated) = conn
+        .query_row(&sql, [], |r| {
+            Ok((
+                r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?, r.get::<_, i64>(10)?,
+            ))
+        })
+        .unwrap_or((0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
     let duplicates: i64 = conn
         .query_row("SELECT COUNT(*) FROM duplicates", [], |r| r.get(0))
         .unwrap_or(0);
@@ -169,24 +175,6 @@ fn get_library_stats_blocking(state: &AppState) -> Result<LibraryStats, String> 
             |r| r.get(0),
         )
         .unwrap_or(0);
-    let recently_deleted: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM assets WHERE deleted_at IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let count_where = |extra: &str| -> i64 {
-        conn.query_row(
-            &format!(
-                "SELECT COUNT(*) FROM assets WHERE deleted_at IS NULL AND {}",
-                extra
-            ),
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0)
-    };
     Ok(LibraryStats {
         total,
         images,
@@ -197,12 +185,12 @@ fn get_library_stats_blocking(state: &AppState) -> Result<LibraryStats, String> 
         persons,
         scanned: total,
         recently_deleted,
-        hidden: count_where("hidden = 1"),
-        screenshots: count_where(&format!("hidden = 0 AND ({})", collection_predicate("screenshots").unwrap())),
-        selfies: count_where(&format!("hidden = 0 AND ({})", collection_predicate("selfies").unwrap())),
-        portraits: count_where(&format!("hidden = 0 AND ({})", collection_predicate("portraits").unwrap())),
-        panoramas: count_where(&format!("hidden = 0 AND ({})", collection_predicate("panoramas").unwrap())),
-        animated: count_where(&format!("hidden = 0 AND ({})", collection_predicate("animated").unwrap())),
+        hidden,
+        screenshots,
+        selfies,
+        portraits,
+        panoramas,
+        animated,
     })
 }
 
@@ -231,11 +219,92 @@ pub async fn list_asset_ids(
 }
 
 fn list_asset_ids_blocking(state: &AppState, filter: AssetFilter) -> Result<Vec<i64>, String> {
-    let mut filter = filter;
-    filter.offset = Some(0);
-    filter.limit = Some(100_000);
-    let out = list_assets_impl(&state, filter, 100_000)?;
-    Ok(out.items.into_iter().map(|a| a.id).collect())
+    list_asset_ids_impl(state, filter)
+}
+
+/// 全选专用路径：只 SELECT id，不物化 Asset（不解析 exif/ai_tags JSON、
+/// 不带 ocr_text、不对每条做缩略图 exists stat）。旧实现复用
+/// list_assets(limit=100000)，30000 条全选约 729ms。
+/// 筛选/排序/语义补充合并与 list_assets 完全一致：精确命中在前
+/// （同序），语义补充在后，总数上限 100000。
+pub fn list_asset_ids_impl(state: &AppState, filter: AssetFilter) -> Result<Vec<i64>, String> {
+    const MAX_IDS: i64 = 100_000;
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    let (filter, conds, values, deleted_only, fts_query) = build_filter_conditions(&conn, filter);
+    let where_sql = conds.join(" AND ");
+    let order = order_sql(&filter, deleted_only);
+
+    let run = |use_fts: bool, use_bigram: bool| -> Result<(Vec<i64>, i64), rusqlite::Error> {
+        let (c, vals) = exact_where(&filter, &where_sql, &values, fts_query.as_deref(), use_fts, use_bigram);
+        let total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM assets WHERE {}", c),
+            rusqlite::params_from_iter(vals.iter()),
+            |r| r.get(0),
+        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id FROM assets WHERE {} ORDER BY {} LIMIT ?",
+            c, order
+        ))?;
+        let mut qvals = vals;
+        qvals.push(Value::from(MAX_IDS));
+        let rows = stmt.query_map(rusqlite::params_from_iter(qvals.iter()), |r| r.get::<_, i64>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok((ids, total))
+    };
+    let (mut ids, total) = match run(fts_query.is_some(), true) {
+        Ok(r) => r,
+        Err(e) => {
+            if fts_query.is_some() {
+                run(false, false).map_err(|e2| format!("查询失败: {} / 回退失败: {}", e, e2))?
+            } else {
+                return err(format!("查询失败: {}", e));
+            }
+        }
+    };
+
+    // 语义补充（与 list_assets 合并逻辑一致）：精确命中未占满上限时，
+    // 语义结果按相似度补在后面，仍须满足其它筛选条件。
+    let query_text = filter.query.as_deref().unwrap_or("").trim().to_string();
+    if !query_text.is_empty() && !deleted_only && total < MAX_IDS {
+        let hits = crate::semantic::semantic_search(state, &query_text);
+        if !hits.is_empty() {
+            let exact_ids: std::collections::HashSet<i64> = ids.iter().cloned().collect();
+            let cand_ids: Vec<i64> = hits
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| !exact_ids.contains(id))
+                .collect();
+            if !cand_ids.is_empty() {
+                let in_list = cand_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+                let mut allowed = std::collections::HashSet::new();
+                if let Ok(mut stmt) = conn.prepare(&format!(
+                    "SELECT id FROM assets WHERE {} AND id IN ({})",
+                    where_sql, in_list
+                )) {
+                    if let Ok(rows) = stmt.query_map(
+                        rusqlite::params_from_iter(values.iter()),
+                        |r| r.get::<_, i64>(0),
+                    ) {
+                        for id in rows.flatten() {
+                            allowed.insert(id);
+                        }
+                    }
+                }
+                for id in cand_ids {
+                    if ids.len() as i64 >= MAX_IDS {
+                        break;
+                    }
+                    if allowed.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+    Ok(ids)
 }
 
 /// 媒体类型集合判定（真实可解释的启发式，无可靠依据的集合不做）：
@@ -475,25 +544,83 @@ fn like_pattern(q: &str) -> String {
 /// 「中国建设银行」——故文件名/路径同时走 LIKE 子串回退，与说明/OCR/
 /// AI 标签的 LIKE 语义统一；FTS 仍保留（英文整词/短语命中不丢）。
 /// 精确命中集合内部排序不变，语义补充仍排在精确命中之后。
-fn search_condition(query: &str, fts_query: Option<&str>) -> (String, Vec<Value>) {
+fn search_condition(query: &str, fts_query: Option<&str>, use_bigram: bool) -> (String, Vec<Value>) {
     let like = like_pattern(query.trim());
     let mut vals: Vec<Value> = Vec::new();
+    // OR 短路求值：便宜的 LIKE 在前，json_each 与 FTS IN 子查询在后，
+    // 命中行不必逐个评估昂贵项（语义不变）
     let mut parts: Vec<&str> = Vec::new();
-    if let Some(fq) = fts_query {
-        parts.push("id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?)");
-        vals.push(Value::from(fq.to_string()));
-    }
     for col in [
         "filename LIKE ? ESCAPE '\\'",
         "path LIKE ? ESCAPE '\\'",
-        "EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ? ESCAPE '\\')",
-        "ocr_text LIKE ? ESCAPE '\\'",
         "caption LIKE ? ESCAPE '\\'",
+        "ocr_text LIKE ? ESCAPE '\\'",
+        "EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ? ESCAPE '\\')",
     ] {
         parts.push(col);
         vals.push(Value::from(like.clone()));
     }
-    (format!("({})", parts.join(" OR ")), vals)
+    if let Some(fq) = fts_query {
+        parts.push("id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?)");
+        vals.push(Value::from(fq.to_string()));
+    }
+    let exact = format!("({})", parts.join(" OR "));
+    // bigram 候选限制：简单查询（>=2 字符、全字母数字/CJK）时，
+    // 任一字段 LIKE 子串命中必含全部查询 bigram，故先用 bigram FTS
+    // 缩小候选再 LIKE 复核，结果与纯 LIKE 完全一致，免全表扫描。
+    // 复杂查询（空格/标点/单字）search_bigram_match 返回 None 走原路径。
+    if use_bigram {
+        if let Some(bigram_match) = db::search_bigram_match(query) {
+            let mut out_vals = vec![Value::from(bigram_match)];
+            out_vals.extend(vals);
+            return (
+                format!(
+                    "(id IN (SELECT rowid FROM assets_bigram WHERE assets_bigram MATCH ?) AND {})",
+                    exact
+                ),
+                out_vals,
+            );
+        }
+    }
+    (exact, vals)
+}
+
+/// 列表排序（list / list_asset_ids 共用，保证全选顺序与列表一致）。
+fn order_sql(filter: &AssetFilter, deleted_only: bool) -> &'static str {
+    if deleted_only {
+        "deleted_at DESC, id DESC"
+    } else if filter.collection.as_deref() == Some("recent") {
+        "created_at DESC, id DESC"
+    } else {
+        sort_sql(&filter.sort)
+    }
+}
+
+/// 基础条件 + 搜索条件拼成的精确命中 WHERE 与参数。
+fn exact_where(
+    filter: &AssetFilter,
+    where_sql: &str,
+    values: &[Value],
+    fts_query: Option<&str>,
+    use_fts: bool,
+    use_bigram: bool,
+) -> (String, Vec<Value>) {
+    let mut c = where_sql.to_string();
+    let mut vals = values.to_vec();
+    if let Some(q) = &filter.query {
+        let q = q.trim();
+        if !q.is_empty() {
+            let (cond, mut cond_vals) = search_condition(
+                q,
+                if use_fts { fts_query } else { None },
+                use_bigram,
+            );
+            c.push_str(" AND ");
+            c.push_str(&cond);
+            vals.append(&mut cond_vals);
+        }
+    }
+    (c, vals)
 }
 
 pub fn list_assets_impl(
@@ -505,57 +632,65 @@ pub fn list_assets_impl(
     let (filter, conds, values, deleted_only, fts_query) = build_filter_conditions(&conn, filter);
 
     let where_sql = conds.join(" AND ");
-    let order = if deleted_only {
-        "deleted_at DESC, id DESC"
-    } else if filter.collection.as_deref() == Some("recent") {
-        "created_at DESC, id DESC"
-    } else {
-        sort_sql(&filter.sort)
-    };
+    let order = order_sql(&filter, deleted_only);
     let limit = filter.limit.unwrap_or(200).clamp(1, max_limit);
     let offset = filter.offset.unwrap_or(0).max(0);
 
-    let run = |use_fts: bool| -> Result<(Vec<Asset>, i64, String, Vec<Value>), rusqlite::Error> {
-        let mut c = where_sql.clone();
-        let mut vals = values.clone();
-        if let Some(q) = &filter.query {
-            let q = q.trim();
-            if !q.is_empty() {
-                // use_fts=false 是 FTS 语法失败时的纯 LIKE 回退
-                let (cond, mut cond_vals) =
-                    search_condition(q, if use_fts { fts_query.as_deref() } else { None });
-                c.push_str(" AND ");
-                c.push_str(&cond);
-                vals.append(&mut cond_vals);
-            }
-        }
+    // use_fts/use_bigram=false 是 FTS 语法或索引表缺失时的纯 LIKE 回退
+    let run = |use_fts: bool, use_bigram: bool| -> Result<(Vec<Asset>, i64, String, Vec<Value>), rusqlite::Error> {
+        let (c, vals) = exact_where(&filter, &where_sql, &values, fts_query.as_deref(), use_fts, use_bigram);
         let total: i64 = conn.query_row(
             &format!("SELECT COUNT(*) FROM assets WHERE {}", c),
             rusqlite::params_from_iter(vals.iter()),
             |r| r.get(0),
         )?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {} FROM assets WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
-            db::ASSET_COLUMNS,
-            c,
-            order
-        ))?;
-        let mut qvals = vals.clone();
-        qvals.push(Value::from(limit));
-        qvals.push(Value::from(offset));
-        let rows = stmt.query_map(rusqlite::params_from_iter(qvals.iter()), db::asset_from_row)?;
-        let mut items = Vec::new();
-        for row in rows {
-            items.push(row?);
+        // 两阶段分页：先只取本页 id（默认排序走 idx_assets_sort_date
+        // 索引序扫描，免全量排序；直接 SELECT 全部列时规划器因随机
+        // 行访问太贵宁可全表排序），再按 id 取整行并恢复页内顺序。
+        let page_ids: Vec<i64> = {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT id FROM assets WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
+                c, order
+            ))?;
+            let mut qvals = vals.clone();
+            qvals.push(Value::from(limit));
+            qvals.push(Value::from(offset));
+            let rows = stmt.query_map(rusqlite::params_from_iter(qvals.iter()), |r| {
+                r.get::<_, i64>(0)
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        let mut items = Vec::with_capacity(page_ids.len());
+        if !page_ids.is_empty() {
+            let in_list = page_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            let mut by_id: std::collections::HashMap<i64, Asset> = std::collections::HashMap::new();
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {} FROM assets WHERE id IN ({})",
+                db::ASSET_COLUMNS, in_list
+            ))?;
+            let rows = stmt.query_map([], db::asset_from_row)?;
+            for row in rows {
+                let asset = row?;
+                by_id.insert(asset.id, asset);
+            }
+            for id in &page_ids {
+                if let Some(asset) = by_id.remove(id) {
+                    items.push(asset);
+                }
+            }
         }
         Ok((items, total, c, vals))
     };
 
-    let (items, total, exact_where, exact_vals) = match run(fts_query.is_some()) {
+    let (items, total, exact_where, exact_vals) = match run(fts_query.is_some(), true) {
         Ok(r) => r,
         Err(e) => {
             if fts_query.is_some() {
-                run(false).map_err(|e2| format!("查询失败: {} / 回退失败: {}", e, e2))?
+                run(false, false).map_err(|e2| format!("查询失败: {} / 回退失败: {}", e, e2))?
             } else {
                 return err(format!("查询失败: {}", e));
             }
@@ -675,33 +810,39 @@ pub fn list_time_buckets_impl(
 ) -> Result<Vec<TimeBucket>, String> {
     let conn = db::connect(state).map_err(|e| e.to_string())?;
     let asc = matches!(filter.sort.as_deref(), Some("taken_at_asc") | Some("date_asc"));
-    let (filter, conds, mut values, _deleted_only, fts) = build_filter_conditions(&conn, filter);
-    let mut conds = conds;
-    if let Some(q) = &filter.query {
-        let q = q.trim();
-        if !q.is_empty() {
-            // 与 list 相同的搜索条件（含 FTS + LIKE 子串），桶计数才一致
-            let (cond, mut cond_vals) = search_condition(q, fts.as_deref());
-            conds.push(cond);
-            values.append(&mut cond_vals);
-        }
-    }
     let dir = if asc { "ASC" } else { "DESC" };
-    let sql = format!(
-        "SELECT substr(COALESCE(taken_at, created_at), 1, 7) AS month, COUNT(*)          FROM assets WHERE {} GROUP BY month ORDER BY month {}",
-        conds.join(" AND "),
-        dir
-    );
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(values.iter()), |r| {
+    // 与 list 相同的搜索条件（含 FTS + bigram + LIKE 子串），桶计数才一致；
+    // FTS/bigram 不可用时回退纯 LIKE（与 list 回退语义一致）。
+    let attempt = |use_fts: bool, use_bigram: bool| -> Result<Vec<TimeBucket>, rusqlite::Error> {
+        let (filter, conds, values, _deleted_only, fts) =
+            build_filter_conditions(&conn, filter.clone());
+        let (where_sql, values) = exact_where(
+            &filter,
+            &conds.join(" AND "),
+            &values,
+            fts.as_deref(),
+            use_fts,
+            use_bigram,
+        );
+        let sql = format!(
+            "SELECT substr(COALESCE(taken_at, created_at), 1, 7) AS month, COUNT(*) \
+             FROM assets WHERE {} GROUP BY month ORDER BY month {}",
+            where_sql, dir
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
             Ok(TimeBucket {
                 month: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
                 count: r.get(1)?,
             })
-        })
-        .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+    };
+    match attempt(true, true) {
+        Ok(r) => Ok(r),
+        Err(e) => attempt(false, false)
+            .map_err(|e2| format!("查询失败: {} / 回退失败: {}", e, e2)),
+    }
 }
 
 #[tauri::command]
@@ -1660,7 +1801,8 @@ pub fn permanent_delete_assets_ctx(
             Ok(_) => deleter(path),
         };
         match res {
-            Ok(()) => match conn.execute("DELETE FROM assets WHERE id = ?1", params![id]) {
+            Ok(()) => match conn.execute("DELETE FROM embeddings WHERE asset_id = ?1", params![id])
+                .and_then(|_| conn.execute("DELETE FROM assets WHERE id = ?1", params![id])) {
                 Ok(_) => {
                     let _ = std::fs::remove_file(crate::thumbs::small_path(library_dir, *id));
                     let _ = std::fs::remove_file(crate::thumbs::large_path(library_dir, *id));
@@ -3632,6 +3774,76 @@ mod recently_deleted_tests {
         let out = list_assets_impl(&state, AssetFilter { ai_tag: Some("风景".into()), ..Default::default() }, 1000).unwrap();
         assert_eq!(out.total, 1);
     }
+    #[test]
+    fn list_asset_ids_matches_list_and_stats_single_pass() {
+        let (conn, lib, ids, _paths) = setup("ids-match");
+        let state = crate::AppState::new(lib.clone());
+        conn.execute("UPDATE assets SET ai_tags = '[\"风景\"]', caption = '海边日落', ocr_text = '中国建设银行' WHERE id = ?1", params![ids[0]]).unwrap();
+        conn.execute("UPDATE assets SET filename = 'Screenshot_1.png', format = 'png', width = 1080, height = 2400 WHERE id = ?1", params![ids[1]]).unwrap();
+        conn.execute("UPDATE assets SET hidden = 1 WHERE id = ?1", params![ids[2]]).unwrap();
+        // 全选 id 与 list 结果一致（默认/搜索/ai_tag/收藏/最近删除）
+        for filter in [
+            AssetFilter::default(),
+            AssetFilter { query: Some("海边".into()), ..Default::default() },
+            AssetFilter { query: Some("银行".into()), ..Default::default() },
+            AssetFilter { ai_tag: Some("风景".into()), ..Default::default() },
+            AssetFilter { favorite: Some(true), ..Default::default() },
+            AssetFilter { deleted_only: Some(true), ..Default::default() },
+            AssetFilter { collection: Some("hidden".into()), ..Default::default() },
+        ] {
+            let listed = list_assets_impl(&state, AssetFilter { limit: Some(100_000), ..filter.clone() }, 100_000).unwrap();
+            let selected = list_asset_ids_impl(&state, filter).unwrap();
+            assert_eq!(
+                selected,
+                listed.items.iter().map(|a| a.id).collect::<Vec<_>>(),
+                "ids must match list order/content"
+            );
+            assert_eq!(selected.len() as i64, listed.total);
+        }
+        // stats 单趟聚合结果正确：可见 2（1 隐藏），截图 1，隐藏 1
+        let stats = get_library_stats_blocking(&state).unwrap();
+        assert_eq!(stats.total, 2);
+        assert_eq!(stats.images, 2);
+        assert_eq!(stats.videos, 0);
+        assert_eq!(stats.hidden, 1);
+        assert_eq!(stats.screenshots, 1);
+        assert_eq!(stats.recently_deleted, 0);
+        assert_eq!(stats.tags, 1);
+        assert_eq!(stats.scanned, stats.total);
+    }
+
+    #[test]
+    fn bigram_search_consistent_with_like() {
+        let (conn, lib, ids, _paths) = setup("bigram");
+        let state = crate::AppState::new(lib.clone());
+        // ids[0]: 说明含海边、OCR 含银行；ids[1]: 文件名海边；ids[2]: 无关
+        conn.execute("UPDATE assets SET caption = '海边日落', ocr_text = '中国建设银行账单', ai_tags = '[\"海滩\"]' WHERE id = ?1", params![ids[0]]).unwrap();
+        conn.execute("UPDATE assets SET filename = '风景_海边.jpg', path = '/tmp/风景_海边.jpg' WHERE id = ?1", params![ids[1]]).unwrap();
+        conn.execute("UPDATE assets SET filename = 'IMG_2024.jpg', path = '/tmp/IMG_2024.jpg', caption = 'sea beach' WHERE id = ?1", params![ids[2]]).unwrap();
+        let search = |q: &str| -> Vec<i64> {
+            let mut got = list_asset_ids_impl(&state, AssetFilter { query: Some(q.into()), ..Default::default() }).unwrap();
+            got.sort();
+            got
+        };
+        let expect = |v: &[i64]| { let mut v = v.to_vec(); v.sort(); v };
+        assert_eq!(search("海边"), expect(&[ids[0], ids[1]]));
+        assert_eq!(search("银行"), expect(&[ids[0]]));
+        assert_eq!(search("中国建设银行"), expect(&[ids[0]]));
+        assert_eq!(search("海滩"), expect(&[ids[0]]), "ai_tags bigram");
+        assert_eq!(search("海"), expect(&[ids[0], ids[1]]), "single char falls back to LIKE");
+        assert_eq!(search("IMG_2024"), expect(&[ids[2]]), "underscore query falls back");
+        assert_eq!(search("img2024"), Vec::<i64>::new(), "no false positive from bigram");
+        assert_eq!(search("sea beach"), expect(&[ids[2]]), "space query falls back");
+        assert_eq!(search("不存在词"), Vec::<i64>::new());
+        // 更新说明后 bigram 同步（触发器 WHEN 字段）
+        conn.execute("UPDATE assets SET caption = '山间云雾' WHERE id = ?1", params![ids[0]]).unwrap();
+        assert_eq!(search("海边"), expect(&[ids[1]]));
+        assert_eq!(search("云雾"), expect(&[ids[0]]));
+        // 时间桶与 list 搜索计数一致
+        let buckets = list_time_buckets_impl(&state, AssetFilter { query: Some("海边".into()), ..Default::default() }).unwrap();
+        assert_eq!(buckets.iter().map(|b| b.count).sum::<i64>(), 1);
+    }
+
 }
 
 #[cfg(test)]

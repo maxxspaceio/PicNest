@@ -588,7 +588,7 @@ fn bench_30k() {
         };
         let tx = conn.transaction().unwrap();
         {
-            let mut upd = tx.prepare("UPDATE assets SET clip_embedding=?1 WHERE id=?2").unwrap();
+            let mut upd = tx.prepare("INSERT INTO embeddings (asset_id, vec) VALUES (?2, ?1) ON CONFLICT(asset_id) DO UPDATE SET vec=excluded.vec").unwrap();
             for (k, id) in ids.iter().enumerate() {
                 let mut st = (k as u64).wrapping_mul(0x2545F4914F6CDD1D) | 1;
                 let mut v: Vec<f32> = (0..512).map(|_| (lcg(&mut st) % 2000) as f32 / 1000.0 - 1.0).collect();
@@ -599,13 +599,13 @@ fn bench_30k() {
         }
         tx.commit().unwrap();
     }
-    report("setup_insert_30000_embeddings", t.elapsed().as_secs_f64() * 1000.0, "512dim f32 blob=2048B each, single tx, FTS trigger per UPDATE");
+    report("setup_insert_30000_embeddings", t.elapsed().as_secs_f64() * 1000.0, "512dim f32 blob=2048B each, single tx, embeddings table");
 
     // 冷加载（复刻 load_embeddings 的 SELECT + blob 解码，不含缓存克隆）
     let load_emb = |state: &AppState| -> Vec<(i64, Vec<f32>)> {
         let conn = db::connect(state).unwrap();
         let mut items = Vec::new();
-        let mut stmt = conn.prepare("SELECT id, clip_embedding FROM assets WHERE clip_embedding IS NOT NULL AND deleted_at IS NULL").unwrap();
+        let mut stmt = conn.prepare("SELECT e.asset_id, e.vec FROM embeddings e JOIN assets a ON a.id=e.asset_id WHERE a.deleted_at IS NULL").unwrap();
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))).unwrap();
         for row in rows.flatten() {
             items.push((row.0, semantic::blob_to_embedding(&row.1)));

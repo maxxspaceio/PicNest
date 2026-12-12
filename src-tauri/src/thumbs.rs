@@ -62,15 +62,26 @@ fn generate_thumb_inner(library_dir: &Path, asset_id: i64, path: &Path, kind: &s
         crate::orientation::decode_oriented(path)?
     };
 
-    // thumbnail() 按长边等比缩放，不放大
-    let small_img = img.thumbnail(256, 256);
+    // image crate 的 thumbnail() 会把小图放大到目标尺寸（256x192 源图
+    // large 档被放大成 1024x768，编码成本占导入约 84%），故目标尺寸
+    // cap 到源图尺寸：只缩小、不放大。查看器主图用原图、large 缺失时
+    // 前端回退 small/原图（api.ts thumbUrl），不放大不破显示。
+    let (w, h) = (img.width(), img.height());
+    let small_img = img.thumbnail(256.min(w), 256.min(h));
     small_img
         .save(&small)
         .map_err(|e| format!("保存 small 缩略图失败: {}", e))?;
-    let large_img = img.thumbnail(1024, 1024);
-    large_img
-        .save(&large)
-        .map_err(|e| format!("保存 large 缩略图失败: {}", e))?;
+    if w <= 256 && h <= 256 {
+        // 源图不大于 small 档：large 与 small 同尺寸，直接复用文件，
+        // 省一次同尺寸 JPEG 编码。
+        std::fs::copy(&small, &large)
+            .map_err(|e| format!("复用 small 为 large 缩略图失败: {}", e))?;
+    } else {
+        let large_img = img.thumbnail(1024.min(w), 1024.min(h));
+        large_img
+            .save(&large)
+            .map_err(|e| format!("保存 large 缩略图失败: {}", e))?;
+    }
     Ok(())
 }
 
@@ -116,4 +127,48 @@ pub fn generate_batch_ctx(
         }
     }
     (ok_ids, errors, skipped_cancelled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_png(path: &Path, w: u32, h: u32) {
+        let mut img = image::RgbImage::new(w, h);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]);
+        }
+        img.save(path).expect("save test png");
+    }
+
+    #[test]
+    fn small_source_never_upscaled() {
+        let base = std::env::temp_dir().join(format!("picnest-thumb-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // 200x150：small/large 都不得超过源图，且 large 复用 small
+        let src = base.join("small.png");
+        make_png(&src, 200, 150);
+        generate_thumb(&base, 1, &src, "image").unwrap();
+        assert_eq!(image::image_dimensions(small_path(&base, 1)).unwrap(), (200, 150));
+        assert_eq!(image::image_dimensions(large_path(&base, 1)).unwrap(), (200, 150));
+        assert_eq!(
+            std::fs::read(small_path(&base, 1)).unwrap(),
+            std::fs::read(large_path(&base, 1)).unwrap(),
+            "large should reuse small file for tiny sources"
+        );
+        // 800x600：small 缩到 256 长边，large 保持源图尺寸不放大到 1024
+        let src2 = base.join("mid.png");
+        make_png(&src2, 800, 600);
+        generate_thumb(&base, 2, &src2, "image").unwrap();
+        assert_eq!(image::image_dimensions(small_path(&base, 2)).unwrap(), (256, 192));
+        assert_eq!(image::image_dimensions(large_path(&base, 2)).unwrap(), (800, 600));
+        // 2000x1000 大图：两档正常缩小
+        let src3 = base.join("big.png");
+        make_png(&src3, 2000, 1000);
+        generate_thumb(&base, 3, &src3, "image").unwrap();
+        assert_eq!(image::image_dimensions(small_path(&base, 3)).unwrap(), (256, 128));
+        assert_eq!(image::image_dimensions(large_path(&base, 3)).unwrap(), (1024, 512));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

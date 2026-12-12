@@ -7,7 +7,8 @@
 //! BERT 词表 vocab.txt（109KB）；模型不进安装包，设置页下载到 models/。
 //! - 已用真实模型验证：银行卡/海边日落/一份文档/森林里的树 四个查询对四张
 //! 不同场景图全部 top-1 命中。
-//! - 图像向量存 assets.clip_embedding（512 维 f32 小端 BLOB，L2 归一化），
+//! - 图像向量存 embeddings 独立表（512 维 f32 小端 BLOB，L2 归一化；
+//!   旧版 assets.clip_embedding 列由 db::migrate 搬入），
 //! 增量索引（NULL 才处理）；搜索时文本编码后余弦相似度排序。
 //! 向量全量缓存在内存（3 万张 × 512 × 4B ≈ 61MB），避免每次搜索反序列化。
 
@@ -60,7 +61,7 @@ let (indexed, total_images) = match db::connect(state) {
 Ok(conn) => {
 let indexed: i64 = conn
 .query_row(
-"SELECT COUNT(*) FROM assets WHERE kind='image' AND deleted_at IS NULL AND clip_embedding IS NOT NULL",
+"SELECT COUNT(*) FROM assets a JOIN embeddings e ON e.asset_id = a.id WHERE a.kind='image' AND a.deleted_at IS NULL",
 [],
 |r| r.get(0),
 )
@@ -433,7 +434,7 @@ blob.chunks_exact(4)
 .collect()
 }
 
-/// 增量语义索引：只处理 clip_embedding IS NULL 的图片。
+/// 增量语义索引：只处理 embeddings 表中尚无向量的图片。
 pub fn run_semantic_index(state: &AppState, ids: Option<Vec<i64>>) -> SemanticIndexResult {
 run_semantic_index_ctx(state, ids, &crate::tasks::TaskContext::none())
 }
@@ -468,7 +469,7 @@ Some(list) if list.is_empty() => "SELECT id, path FROM assets WHERE 1 = 0".to_st
 "SELECT id, path FROM assets WHERE kind='image' AND deleted_at IS NULL AND id IN ({}) ORDER BY id",
 list.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
 ),
-_ => "SELECT id, path FROM assets WHERE kind='image' AND deleted_at IS NULL AND clip_embedding IS NULL ORDER BY id".to_string(),
+_ => "SELECT a.id, a.path FROM assets a LEFT JOIN embeddings e ON e.asset_id = a.id WHERE a.kind='image' AND a.deleted_at IS NULL AND e.asset_id IS NULL ORDER BY a.id".to_string(),
 };
 let mut out = Vec::new();
 if let Ok(mut stmt) = conn.prepare(&sql) {
@@ -503,7 +504,8 @@ match with_engine(state, |engine| engine.encode_image(Path::new(path))) {
 Ok(emb) => {
 if conn
 .execute(
-"UPDATE assets SET clip_embedding =?1 WHERE id =?2",
+"INSERT INTO embeddings (asset_id, vec) VALUES (?2, ?1) \
+ON CONFLICT(asset_id) DO UPDATE SET vec = excluded.vec",
 rusqlite::params![embedding_to_blob(&emb), id],
 )
 .is_ok()
@@ -546,7 +548,7 @@ pub fn clear_semantic_index(state: &AppState) -> Result<i64, String> {
 let conn = db::connect(state).map_err(|e| e.to_string())?;
 let n = conn
 .execute(
-"UPDATE assets SET clip_embedding = NULL WHERE clip_embedding IS NOT NULL",
+"DELETE FROM embeddings",
 [],
 )
 .map_err(|e| e.to_string())?;
@@ -559,8 +561,8 @@ Ok(n as i64)
 // ---------------------------------------------------------------------------
 
 struct EmbeddingCache {
-fingerprint: (i64, i64, i64), // (count, max_id, total_bytes)
-items: Vec<(i64, Vec<f32>)>,
+fingerprint: (i64, i64, i64), // (count, max_asset_id, sum_asset_id)
+items: std::sync::Arc<Vec<(i64, Vec<f32>)>>,
 }
 
 static EMBEDDING_CACHE: Mutex<Option<EmbeddingCache>> = Mutex::new(None);
@@ -571,32 +573,37 @@ if let Ok(mut guard) = EMBEDDING_CACHE.lock() {
 }
 }
 
-fn load_embeddings(state: &AppState) -> Vec<(i64, Vec<f32>)> {
+/// 加载全部向量（Arc 共享，缓存命中只克隆 Arc，不再克隆 61MB 向量）。
+/// 指纹用 (count, max, sum asset_id) 索引列聚合，不扫 blob 长度；
+/// 同 id 向量原地更新的路径（语义索引/clear）都会 invalidate 缓存，
+/// sha 变化清向量/软删/恢复改变 count，故指纹足够判变。
+fn load_embeddings(state: &AppState) -> std::sync::Arc<Vec<(i64, Vec<f32>)>> {
+let empty = || std::sync::Arc::new(Vec::new());
 let conn = match db::connect(state) {
 Ok(c) => c,
-Err(_) => return Vec::new(),
+Err(_) => return empty(),
 };
 let fingerprint: (i64, i64, i64) = conn
 .query_row(
-"SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(SUM(LENGTH(clip_embedding)),0) \
-FROM assets WHERE clip_embedding IS NOT NULL AND deleted_at IS NULL",
+"SELECT COUNT(*), COALESCE(MAX(e.asset_id),0), COALESCE(SUM(e.asset_id),0) \
+FROM embeddings e JOIN assets a ON a.id = e.asset_id WHERE a.deleted_at IS NULL",
 [],
 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
 )
 .unwrap_or((0, 0, 0));
 if fingerprint.0 == 0 {
-return Vec::new();
+return empty();
 }
 if let Ok(guard) = EMBEDDING_CACHE.lock() {
 if let Some(cache) = guard.as_ref() {
 if cache.fingerprint == fingerprint {
-return cache.items.clone();
+return std::sync::Arc::clone(&cache.items);
 }
 }
 }
 let mut items: Vec<(i64, Vec<f32>)> = Vec::new();
 if let Ok(mut stmt) = conn.prepare(
-"SELECT id, clip_embedding FROM assets WHERE clip_embedding IS NOT NULL AND deleted_at IS NULL",
+"SELECT e.asset_id, e.vec FROM embeddings e JOIN assets a ON a.id = e.asset_id WHERE a.deleted_at IS NULL",
 ) {
 if let Ok(rows) = stmt.query_map([], |r| {
 Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
@@ -606,10 +613,11 @@ items.push((row.0, blob_to_embedding(&row.1)));
 }
 }
 }
+let items = std::sync::Arc::new(items);
 if let Ok(mut guard) = EMBEDDING_CACHE.lock() {
 *guard = Some(EmbeddingCache {
 fingerprint,
-items: items.clone(),
+items: std::sync::Arc::clone(&items),
 });
 }
 items
@@ -620,6 +628,12 @@ items
 pub fn semantic_search(state: &AppState, query: &str) -> Vec<(i64, f32)> {
 let query = query.trim();
 if query.is_empty() {
+return Vec::new();
+}
+// 无模型时不预加载向量：旧顺序先 load_embeddings 再查模型，
+// 有向量无模型时每次搜索白花约 232ms（30000 条基准）。
+let (model, vocab) = cnclip_paths(state);
+if !model.exists() || !vocab.exists() {
 return Vec::new();
 }
 let embeddings = load_embeddings(state);
@@ -679,6 +693,39 @@ assert_eq!(&ids2[..6], &[101, 200, 201, 7213, 6121, 1305]);
 fn embedding_blob_roundtrip() {
 let emb = vec![0.1f32, -0.2, 0.3];
 assert_eq!(blob_to_embedding(&embedding_to_blob(&emb)), emb);
+}
+
+#[test]
+fn embedding_cache_arc_shared_and_no_model_no_preload() {
+let dir = std::env::temp_dir().join(format!("picnest-emb-cache-{}", std::process::id()));
+let _ = std::fs::remove_dir_all(&dir);
+let state = AppState::new(dir.clone());
+db::init_db(&state.db_path).unwrap();
+{
+let mut conn = db::connect(&state).unwrap();
+let assets: Vec<db::NewAsset> = (0..3).map(|i| db::NewAsset {
+path: format!("/tmp/emb{}.jpg", i), filename: format!("emb{}.jpg", i),
+format: "jpg".into(), kind: "image".into(), size: 1, width: 10, height: 10,
+duration: 0.0, taken_at: None, mtime: 1, sha256: None, phash: None,
+exif_json: "{}".into(),
+}).collect();
+let ids = db::insert_assets_batch(&mut conn, &assets).unwrap();
+for id in &ids {
+conn.execute("INSERT INTO embeddings (asset_id, vec) VALUES (?1, ?2)",
+rusqlite::params![id, embedding_to_blob(&[0.1f32, 0.2, 0.3])]).unwrap();
+}
+}
+invalidate_embedding_cache();
+// 无模型：语义搜索直接返回空，且不预加载向量进缓存
+assert!(semantic_search(&state, "海边").is_empty());
+assert!(EMBEDDING_CACHE.lock().unwrap().is_none(), "no model must not preload embeddings");
+// Arc 共享：两次加载同一份向量，不克隆
+let a = load_embeddings(&state);
+let b = load_embeddings(&state);
+assert_eq!(a.len(), 3);
+assert!(std::sync::Arc::ptr_eq(&a, &b), "cache hit must share Arc");
+invalidate_embedding_cache();
+let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 真实模型验证（默认忽略）：

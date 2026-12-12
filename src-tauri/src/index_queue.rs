@@ -1,6 +1,6 @@
 //! 自动后台索引队列：导入/扫描完成后自动增量跑 OCR、语义、人脸、AI 分类。
 //!
-//! - 只处理未索引项（ocr_text/clip_embedding 为 NULL、faces_checked=0、
+//! - 只处理未索引项（ocr_text 为 NULL、embeddings 无向量、faces_checked=0、
 //!   ai_tags 为空），靠已有增量标记断点续跑，不重复跑。
 //! - 对应模型未下载的任务跳过并在状态里说明，不假装完成；
 //!   模型下载完成后由 download_model 重新入队自动补跑。
@@ -91,7 +91,7 @@ pub fn cancel_queue(state: &AppState) -> bool {
 fn pending_sql(kind_name: &str) -> Option<&'static str> {
     match kind_name {
         "ocr" => Some("SELECT id FROM assets WHERE kind='image' AND deleted_at IS NULL AND hidden=0 AND ocr_text IS NULL ORDER BY id"),
-        "semantic" => Some("SELECT id FROM assets WHERE kind='image' AND deleted_at IS NULL AND hidden=0 AND clip_embedding IS NULL ORDER BY id"),
+        "semantic" => Some("SELECT a.id FROM assets a LEFT JOIN embeddings e ON e.asset_id = a.id WHERE a.kind='image' AND a.deleted_at IS NULL AND a.hidden=0 AND e.asset_id IS NULL ORDER BY a.id"),
         "faces" => Some("SELECT id FROM assets WHERE kind='image' AND deleted_at IS NULL AND hidden=0 AND faces_checked=0 ORDER BY id"),
         "classify" => Some("SELECT id FROM assets WHERE deleted_at IS NULL AND hidden=0 AND (ai_tags='[]' OR ai_tags='' OR ai_tags IS NULL) ORDER BY id"),
         _ => None,
