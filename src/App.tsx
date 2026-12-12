@@ -1064,10 +1064,21 @@ export default function App() {
                   <input
                     ref={searchInputRef}
                     value={queryInput}
-                    onChange={(e) => setQueryInput(e.target.value)}
+                    onChange={(e) => { setQueryInput(e.target.value); if (!e.target.value) setQuery(""); }}
                     placeholder="搜索文件名、图片文字或描述"
                     className="h-8 w-full rounded-full bg-black/[0.06] pl-8 pr-9 text-[13px] outline-none transition duration-150 placeholder:text-[#86868B] focus:bg-white focus:shadow-[0_0_0_3px_rgba(0,122,255,0.25)]"
                   />
+                  {(queryInput || query) && (
+                    <button
+                      type="button"
+                      onClick={() => { setQueryInput(""); setQuery(""); }}
+                      title="清除搜索"
+                      aria-label="清除搜索"
+                      className="absolute right-8 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-full text-[#86868B] transition hover:bg-black/[0.06] hover:text-[#1D1D1F]"
+                    >
+                      <IconX size={12} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={startVoiceSearch}
