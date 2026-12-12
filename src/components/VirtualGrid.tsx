@@ -16,6 +16,8 @@ export default function VirtualGrid({
   onOpen,
   onContextMenu,
   focusedId,
+  targetCell = 176,
+  onTargetCellChange,
   onFocusIndex,
   onColumnsChange,
   onLoadMore,
@@ -30,6 +32,9 @@ export default function VirtualGrid({
   onOpen: (asset: Asset) => void;
   onContextMenu?: (asset: Asset, e: React.MouseEvent) => void;
   focusedId?: number | null;
+  /** 目标格子边长（密度），Ctrl+滚轮连续缩放 */
+  targetCell?: number;
+  onTargetCellChange?: (cell: number) => void;
   onFocusIndex?: (index: number) => void;
   onColumnsChange?: (columns: number) => void;
   onLoadMore: () => void;
@@ -43,7 +48,7 @@ export default function VirtualGrid({
   const [viewportHeight, setViewportHeight] = useState(600);
   const [containerWidth, setContainerWidth, ] = useState(900);
 
-  const columns = Math.max(3, Math.floor(containerWidth / 176));
+  const columns = Math.max(2, Math.floor(containerWidth / targetCell));
   const cell = Math.max(80, (containerWidth - GAP * (columns + 1)) / columns);
   const rowHeight = cell + GAP;
 
@@ -88,6 +93,20 @@ export default function VirtualGrid({
     }
     return rows;
   }, [items, startRow, endRow, columns]);
+
+  // Ctrl+滚轮缩放密度（需 non-passive 才能 preventDefault 阻止页面缩放）
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !onTargetCellChange) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const next = Math.min(360, Math.max(72, Math.round(targetCell * Math.exp(-e.deltaY * 0.0012))));
+      if (next !== targetCell) onTargetCellChange(next);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [targetCell, onTargetCellChange]);
 
   const onScroll = useCallback(() => {
     const el = containerRef.current;

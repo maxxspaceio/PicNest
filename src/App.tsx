@@ -133,6 +133,14 @@ export default function App() {
   const [menuDelete, setMenuDelete] = useState<{ ids: number[] } | null>(null);
   const [deleteSmartTarget, setDeleteSmartTarget] = useState<SmartFolder | null>(null);
   const [focusedIndex, setFocusedIndex] = useState(0);
+  const [gridCell, setGridCell] = useState(() => {
+    const v = Number(localStorage.getItem("picnest.gridCell"));
+    return v >= 72 && v <= 360 ? v : 176;
+  });
+  const changeGridCell = useCallback((cell: number) => {
+    setGridCell(cell);
+    localStorage.setItem("picnest.gridCell", String(cell));
+  }, []);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [toast, setToast] = useState<{ label: string; undo: () => Promise<void> } | null>(null);
   const undoStackRef = useRef<{ label: string; undo: () => Promise<void> }[]>([]);
@@ -948,6 +956,16 @@ export default function App() {
                 <button type="button" onClick={() => setShowFilters((v) => !v)} title="筛选" aria-label="筛选" className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition duration-150 ${showFilters ? "bg-[#007AFF] text-white" : "bg-black/[0.06] text-[#1D1D1F] hover:bg-black/[0.09]"}`}>
                   <IconSliders size={15} />
                 </button>
+                <label className="flex shrink-0 items-center gap-1.5 text-xs text-[#86868B]" title="网格密度（也可 Ctrl+滚轮缩放）">
+                  <span className="text-[10px]">小</span>
+                  <input
+                    type="range" min={72} max={360} step={4} value={gridCell}
+                    aria-label="网格密度"
+                    onChange={(e) => changeGridCell(Number(e.target.value))}
+                    className="h-1 w-20 cursor-pointer accent-[#007AFF]"
+                  />
+                  <span className="text-[13px]">大</span>
+                </label>
                 <button type="button" onClick={selectAllCurrentView} disabled={selectingAll || total === 0} title="全选当前筛选下的全部素材（Ctrl+A）" className="h-8 shrink-0 rounded-full px-3 text-[13px] text-[#007AFF] transition duration-150 hover:bg-black/[0.05] disabled:opacity-40">
                   {selectingAll ? "全选中…" : "全选"}
                 </button>
@@ -1008,7 +1026,7 @@ export default function App() {
               ) : loading ? (
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : (
-                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} hasMore={items.length < total} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)} />
+                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} hasMore={items.length < total} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)} />
               )}
             </div>
 
