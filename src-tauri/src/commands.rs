@@ -604,6 +604,8 @@ pub fn import_folders(
     paths: Vec<String>,
 ) -> Result<ImportResult, String> {
     let outcome = scanner::scan_folders(&state, &paths);
+    // 导入/扫描完成后自动排队增量索引
+    crate::index_queue::enqueue(state.library_dir.clone());
     Ok(ImportResult {
         scanned: outcome.scanned,
         added: outcome.added,
@@ -611,6 +613,25 @@ pub fn import_folders(
         skipped: outcome.skipped,
         errors: outcome.errors,
     })
+}
+
+#[tauri::command]
+pub fn get_index_queue_status(
+    state: State<'_, AppState>,
+) -> Result<crate::index_queue::IndexQueueStatus, String> {
+    Ok(crate::index_queue::status(&state))
+}
+
+#[tauri::command]
+pub fn enqueue_index_queue(state: State<'_, AppState>) -> Result<bool, String> {
+    crate::index_queue::enqueue(state.library_dir.clone());
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn set_index_queue_paused(paused: bool) -> Result<bool, String> {
+    crate::index_queue::set_paused(paused);
+    Ok(true)
 }
 
 #[tauri::command]

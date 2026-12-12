@@ -750,6 +750,13 @@ pub fn detect_faces(state: &AppState, ids: Option<Vec<i64>>) -> DetectResult {
             }
         }
     }
+    // 标记已检测（无脸也算），自动索引队列据此增量跳过
+    for asset in &assets {
+        let _ = conn.execute(
+            "UPDATE assets SET faces_checked = 1 WHERE id = ?1",
+            rusqlite::params![asset.id],
+        );
+    }
     let mut message = if has_rec {
         format!("检测完成，共 {} 张人脸（余弦阈值 0.5 聚类）。", total_faces)
     } else {

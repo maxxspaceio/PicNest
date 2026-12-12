@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { api, formatSize, loadAiLabels, saveAiLabelsLocal, type AiStatus, type LibraryStats, type OcrStatus, type SemanticStatus } from "../lib/api";
+import { api, formatSize, loadAiLabels, saveAiLabelsLocal, type AiStatus, type IndexQueueStatus, type LibraryStats, type OcrStatus, type SemanticStatus } from "../lib/api";
 import { Badge, Button, ConfirmDialog, Input, Spinner } from "./ui";
 
 export default function SettingsView({ onError }: { onError: (msg: string) => void }) {
@@ -20,6 +20,20 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
   const [semanticMsg, setSemanticMsg] = useState<string | null>(null);
   const [semanticProgress, setSemanticProgress] = useState<string | null>(null);
   const [clearSemanticOpen, setClearSemanticOpen] = useState(false);
+  const [queue, setQueue] = useState<IndexQueueStatus | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      try {
+        const q = await api.getIndexQueueStatus();
+        if (alive) setQueue(q);
+      } catch { /* 轮询失败不打扰 */ }
+    };
+    tick();
+    const id = setInterval(tick, 2000);
+    return () => { alive = false; clearInterval(id); };
+  }, []);
 
   const load = async () => {
     setLoading(true);
@@ -193,6 +207,39 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
           )}
         </section></div>
 
+
+        {/* 自动后台索引 */}
+        <div><h3 className="mb-1.5 px-1 text-xs font-medium uppercase tracking-[0.04em] text-[#86868B]">自动后台索引</h3>
+        <section className="rounded-[10px] bg-white px-4 py-3">
+          <p className="text-[13px] leading-relaxed">
+            导入或扫描完成后，会自动增量运行 OCR、语义、人脸与 AI 分类，只处理未索引项，可暂停、断点续跑。
+            对应模型未下载的任务会跳过并在下方说明，下载后会自动补跑。手动入口仍在各模型区保留。
+          </p>
+          <dl className="mt-3 space-y-1 text-[13px] tabular-nums text-[#86868B]">
+            <div className="flex justify-between"><dt>状态</dt><dd className="text-[#1D1D1F]">{queue ? (queue.state === "running" ? `运行中 · ${queue.current}` : queue.state === "paused" ? "已暂停" : "空闲") : "—"}</dd></div>
+            <div className="flex justify-between"><dt>待处理</dt><dd>OCR {queue?.pending_ocr ?? "—"} · 语义 {queue?.pending_semantic ?? "—"} · 人脸 {queue?.pending_faces ?? "—"} · 分类 {queue?.pending_classify ?? "—"}</dd></div>
+            {queue && queue.total > 0 && (
+              <div className="flex justify-between"><dt>当前进度</dt><dd>{queue.done.toLocaleString()} / {queue.total.toLocaleString()}</dd></div>
+            )}
+          </dl>
+          {queue?.last_message && (
+            <p className="mt-3 rounded-lg bg-[#F5F5F7] p-2.5 text-xs leading-relaxed text-[#86868B]">{queue.last_message}</p>
+          )}
+          <div className="mt-3 flex flex-wrap gap-2 border-t border-black/[0.06] pt-3">
+            <Button size="sm" variant="outline" onClick={async () => {
+              try { await api.enqueueIndexQueue(); }
+              catch (e) { onError(`启动自动索引失败：${String(e)}`); }
+            }}>
+              立即运行自动索引
+            </Button>
+            <Button size="sm" variant="outline" disabled={!queue || queue.state === "idle"} onClick={async () => {
+              try { await api.setIndexQueuePaused(queue?.state !== "paused"); }
+              catch (e) { onError(`暂停/恢复失败：${String(e)}`); }
+            }}>
+              {queue?.state === "paused" ? "恢复" : "暂停"}
+            </Button>
+          </div>
+        </section></div>
 
         {/* OCR 文字搜索 */}
         <div><h3 className="mb-1.5 px-1 text-xs font-medium uppercase tracking-[0.04em] text-[#86868B]">OCR 文字搜索</h3>

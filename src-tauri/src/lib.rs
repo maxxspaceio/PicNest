@@ -8,6 +8,7 @@ pub mod backup;
 pub mod commands;
 pub mod db;
 pub mod hash;
+pub mod index_queue;
 pub mod ocr;
 pub mod semantic;
 pub mod scanner;
@@ -114,7 +115,9 @@ pub fn run() {
                 eprintln!("[picnest] 最近删除过期清理 {} 项，错误 {:?}", purged, purge_errors);
             }
             // 文件监听失败不崩溃：watcher 内部自行吞错并重试。
-            watcher::start_watcher(library_dir, db_path);
+            watcher::start_watcher(library_dir.clone(), db_path);
+            // 启动后自动补跑未完成的索引（模型未下载的任务会跳过并说明）
+            index_queue::enqueue(library_dir);
             app.manage(state);
             Ok(())
         })
@@ -184,6 +187,9 @@ pub fn run() {
             commands::get_semantic_status,
             commands::run_semantic_index,
             commands::clear_semantic_index,
+            commands::get_index_queue_status,
+            commands::enqueue_index_queue,
+            commands::set_index_queue_paused,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PicNest application");

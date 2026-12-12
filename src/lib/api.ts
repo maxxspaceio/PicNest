@@ -218,6 +218,18 @@ export interface DownloadModelResult {
   message: string;
 }
 
+export interface IndexQueueStatus {
+  state: string; // idle | running | paused
+  current: string;
+  done: number;
+  total: number;
+  pending_ocr: number;
+  pending_semantic: number;
+  pending_faces: number;
+  pending_classify: number;
+  last_message: string;
+}
+
 export interface BatchMoveResult {
   moved: number;
   errors: string[];
@@ -365,6 +377,10 @@ export const api = {
   runSemanticIndex: (ids?: number[] | null) =>
     invoke<SemanticIndexResult>("run_semantic_index", { ids: ids ?? null }),
   clearSemanticIndex: () => invoke<number>("clear_semantic_index"),
+  getIndexQueueStatus: () => invoke<IndexQueueStatus>("get_index_queue_status"),
+  enqueueIndexQueue: () => invoke<boolean>("enqueue_index_queue"),
+  setIndexQueuePaused: (paused: boolean) =>
+    invoke<boolean>("set_index_queue_paused", { paused }),
 };
 
 // ---------- Helpers ----------

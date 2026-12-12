@@ -82,7 +82,7 @@ fn handle_event(library_dir: &Path, db_path: &Path, event: &Event) {
                     // 与 watcher 传入的 db_path 一致。
                     let state = crate::AppState::new(library_dir.to_path_buf());
                     match scanner::scan_single_file(&state, path) {
-                        Ok(_) => {}
+                        Ok(_) => crate::index_queue::enqueue(library_dir.to_path_buf()),
                         Err(e) => eprintln!("[picnest watcher] 重扫 {} 失败: {}", path.display(), e),
                     }
                 }

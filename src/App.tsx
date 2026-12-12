@@ -12,6 +12,7 @@ import {
   type ScanProgress,
   type SmartFolder,
   type Tag,
+  type IndexQueueStatus,
   type TimeBucket,
 } from "./lib/api";
 import { Button, ConfirmDialog, Dialog, ErrorBar, Input, Select, Spinner } from "./components/ui";
@@ -65,6 +66,7 @@ export default function App() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [scan, setScan] = useState<ScanProgress | null>(null);
+  const [indexQueue, setIndexQueue] = useState<IndexQueueStatus | null>(null);
   const [importing, setImporting] = useState(false);
 
   // filters
@@ -302,6 +304,8 @@ export default function App() {
       try {
         const p = await api.getScanProgress();
         if (alive) setScan(p);
+        const q = await api.getIndexQueueStatus().catch(() => null);
+        if (alive && q) setIndexQueue(q);
       } catch {
         // polling failure must not blank the UI
       }
@@ -325,6 +329,17 @@ export default function App() {
       loadPage(0, false);
     }
   }, [scan, refreshAll, loadPage]);
+
+  const wasIndexing = useRef(false);
+  useEffect(() => {
+    if (indexQueue?.state === "running" || indexQueue?.state === "paused") {
+      wasIndexing.current = true;
+    } else if (wasIndexing.current && indexQueue?.state === "idle") {
+      wasIndexing.current = false;
+      refreshAll();
+      loadPage(0, false);
+    }
+  }, [indexQueue?.state, refreshAll, loadPage]);
 
   const loadMore = useCallback(() => {
     if (offsetRef.current >= total || loadingMore) return;
@@ -780,6 +795,30 @@ export default function App() {
               <div className="h-full rounded-full bg-[#007AFF] transition-all duration-200" style={{ width: `${Math.min(100, (scan.done / scan.total) * 100)}%` }} />
             </div>
           )}
+        </div>
+      )}
+
+      {indexQueue && indexQueue.state !== "idle" && (
+        <div className="flex items-center gap-3 border-b border-black/[0.08] bg-white/80 px-5 py-2 text-xs text-[#86868B] backdrop-blur-xl">
+          <Spinner label={indexQueue.state === "paused" ? "自动索引已暂停" : `自动索引 · ${indexQueue.current || "准备中"}`} />
+          {indexQueue.total > 0 && (
+            <>
+              <span className="tabular-nums">{indexQueue.done.toLocaleString()}/{indexQueue.total.toLocaleString()}</span>
+              <div className="h-1 flex-1 overflow-hidden rounded-full bg-black/[0.08]">
+                <div className="h-full rounded-full bg-[#AF52DE] transition-all duration-200" style={{ width: `${Math.min(100, (indexQueue.done / indexQueue.total) * 100)}%` }} />
+              </div>
+            </>
+          )}
+          <button
+            type="button"
+            className="shrink-0 rounded-full px-2.5 py-1 text-[13px] text-[#007AFF] transition hover:bg-black/[0.05]"
+            onClick={async () => {
+              try { await api.setIndexQueuePaused(indexQueue.state !== "paused"); }
+              catch (e) { setError(`暂停/恢复自动索引失败：${String(e)}`); }
+            }}
+          >
+            {indexQueue.state === "paused" ? "恢复" : "暂停"}
+          </button>
         </div>
       )}
 
