@@ -6,7 +6,9 @@ use std::io::Write;
 use std::path::PathBuf;
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
+    // 先剔除 XML 1.0 非法控制字符
+    let cleaned: String = s.chars().filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r')).collect();
+    cleaned.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
@@ -47,14 +49,31 @@ picnest:aiTags=\"{ai_tags}\">\n   \
         ai_tags = ai_tags,
         subjects = subjects,
         description = xml_escape(description),
-        taken = taken,
+        taken = xml_escape(&taken),
     )
 }
 
 /// 写 sidecar 文件 `<原文件>.xmp`，返回 sidecar 路径。
 pub fn write_sidecar(asset: &Asset, tags: &[Tag], description: &str) -> std::io::Result<PathBuf> {
+    if !std::path::Path::new(&asset.path).is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "原文件不存在，跳过 XMP 写回"));
+    }
     let sidecar = PathBuf::from(format!("{}.xmp", asset.path));
-    let mut file = std::fs::File::create(&sidecar)?;
-    file.write_all(render_xmp(asset, tags, description).as_bytes())?;
+    // 已有其他软件（如 Lightroom）写的 sidecar 不覆盖，只更新 PicNest 自己写的
+    if sidecar.exists() {
+        let existing = std::fs::read_to_string(&sidecar).unwrap_or_default();
+        if !existing.contains("PicNest") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "已有其他软件的 XMP sidecar，未覆盖",
+            ));
+        }
+    }
+    let tmp = PathBuf::from(format!("{}.xmp.tmp", asset.path));
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(render_xmp(asset, tags, description).as_bytes())?;
+    }
+    std::fs::rename(&tmp, &sidecar)?;
     Ok(sidecar)
 }

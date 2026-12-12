@@ -104,7 +104,7 @@ pub fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStats, Str
         .query_row("SELECT COUNT(*) FROM assets WHERE kind='video' AND deleted_at IS NULL AND hidden = 0", [], |r| r.get(0))
         .unwrap_or(0);
     let total_size: i64 = conn
-        .query_row("SELECT COALESCE(SUM(size),0) FROM assets WHERE deleted_at IS NULL", [], |r| r.get(0))
+        .query_row("SELECT COALESCE(SUM(size),0) FROM assets WHERE deleted_at IS NULL AND hidden = 0", [], |r| r.get(0))
         .unwrap_or(0);
     let duplicates: i64 = conn
         .query_row("SELECT COUNT(*) FROM duplicates", [], |r| r.get(0))
@@ -115,7 +115,7 @@ pub fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStats, Str
     let persons: i64 = conn
         .query_row(
             "SELECT COUNT(DISTINCT f.person_id) FROM faces f JOIN assets a ON a.id = f.asset_id \
-             WHERE f.person_id IS NOT NULL AND a.deleted_at IS NULL",
+             WHERE f.person_id IS NOT NULL AND a.deleted_at IS NULL AND a.hidden = 0",
             [],
             |r| r.get(0),
         )
@@ -1191,14 +1191,27 @@ pub fn permanent_delete_assets(
             continue;
         }
         let path = Path::new(&asset.path);
-        let res = if path.exists() { deleter(path) } else { Ok(()) };
-        match res {
-            Ok(()) => {
-                let _ = conn.execute("DELETE FROM assets WHERE id = ?1", params![id]);
-                let _ = std::fs::remove_file(crate::thumbs::small_path(library_dir, *id));
-                let _ = std::fs::remove_file(crate::thumbs::large_path(library_dir, *id));
-                deleted += 1;
+        // 删除前核对：必须是普通文件且大小与入库记录一致，
+        // 防止软删除后同路径被新文件/目录/链接替换时误删
+        let res = match std::fs::symlink_metadata(path) {
+            Err(_) => Ok(()), // 文件已不存在，只清记录
+            Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
+                Err("原路径已不是普通文件（目录或链接），拒绝删除".to_string())
             }
+            Ok(md) if asset.size > 0 && md.len() != asset.size as u64 => {
+                Err(format!("文件大小与入库记录不一致（{} vs {}），可能是新文件，拒绝删除", md.len(), asset.size))
+            }
+            Ok(_) => deleter(path),
+        };
+        match res {
+            Ok(()) => match conn.execute("DELETE FROM assets WHERE id = ?1", params![id]) {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(crate::thumbs::small_path(library_dir, *id));
+                    let _ = std::fs::remove_file(crate::thumbs::large_path(library_dir, *id));
+                    deleted += 1;
+                }
+                Err(e) => errors.push(format!("{}: 删除记录失败 ({})", asset.path, e)),
+            },
             Err(e) => errors.push(format!("{}: 移入系统回收站失败 ({})，已保留记录", asset.path, e)),
         }
     }
@@ -1282,7 +1295,7 @@ pub fn find_duplicates(state: State<'_, AppState>) -> Result<Vec<DuplicateGroup>
         let mut stmt = conn
             .prepare(
                 "SELECT sha256, GROUP_CONCAT(id) FROM assets \
-                 WHERE deleted_at IS NULL AND sha256 IS NOT NULL AND sha256 != '' \
+                 WHERE deleted_at IS NULL AND hidden = 0 AND sha256 IS NOT NULL AND sha256 != '' \
                  GROUP BY sha256 HAVING COUNT(*) > 1",
             )
             .map_err(|e| e.to_string())?;
@@ -1314,7 +1327,7 @@ pub fn find_duplicates(state: State<'_, AppState>) -> Result<Vec<DuplicateGroup>
     // 2) pHash 近似重复（汉明距离 <= 8）：按前 4 位 hex 分桶，桶内两两比较
     {
         let mut stmt = conn
-            .prepare("SELECT id, phash FROM assets WHERE deleted_at IS NULL AND phash IS NOT NULL AND phash != ''")
+            .prepare("SELECT id, phash FROM assets WHERE deleted_at IS NULL AND hidden = 0 AND phash IS NOT NULL AND phash != ''")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
@@ -1392,7 +1405,7 @@ pub struct AiTagCount {
 pub fn ai_tag_counts(conn: &rusqlite::Connection) -> Result<Vec<AiTagCount>, String> {
     let mut stmt = conn.prepare(
         "SELECT je.value, COUNT(*) FROM assets a, json_each(a.ai_tags) je \
-         WHERE a.deleted_at IS NULL GROUP BY je.value ORDER BY COUNT(*) DESC, je.value ASC",
+         WHERE a.deleted_at IS NULL AND a.hidden = 0 GROUP BY je.value ORDER BY COUNT(*) DESC, je.value ASC",
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], |r| Ok(AiTagCount { name: r.get(0)?, count: r.get(1)? }))
         .map_err(|e| e.to_string())?;
@@ -1419,7 +1432,7 @@ pub fn list_albums_impl(state: &AppState) -> Result<Vec<Album>, String> {
     let conn = db::connect(state).map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare(
-            "SELECT a.id, a.name, a.created_at,              (SELECT COUNT(*) FROM album_assets aa JOIN assets s ON s.id = aa.asset_id               WHERE aa.album_id = a.id AND s.deleted_at IS NULL),              (SELECT aa.asset_id FROM album_assets aa JOIN assets s ON s.id = aa.asset_id               WHERE aa.album_id = a.id AND s.deleted_at IS NULL ORDER BY aa.added_at DESC, aa.asset_id DESC LIMIT 1)              FROM albums a ORDER BY a.created_at, a.id",
+            "SELECT a.id, a.name, a.created_at,              (SELECT COUNT(*) FROM album_assets aa JOIN assets s ON s.id = aa.asset_id               WHERE aa.album_id = a.id AND s.deleted_at IS NULL AND s.hidden = 0),              (SELECT aa.asset_id FROM album_assets aa JOIN assets s ON s.id = aa.asset_id               WHERE aa.album_id = a.id AND s.deleted_at IS NULL AND s.hidden = 0 ORDER BY aa.added_at DESC, aa.asset_id DESC LIMIT 1)              FROM albums a ORDER BY a.created_at, a.id",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -1685,7 +1698,7 @@ fn resume_decision(status: u16, existing: u64, range_start: Option<u64>, total: 
             }
         }
         416 => match total {
-            Some(t) if existing >= t && existing > 0 => ResumeAction::AlreadyComplete,
+            Some(t) if existing == t && existing > 0 => ResumeAction::AlreadyComplete,
             _ => ResumeAction::Overwrite,
         },
         408 | 429 => ResumeAction::Retryable,
@@ -1773,8 +1786,13 @@ fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, Stri
             .and_then(|v| v.parse::<u64>().ok());
         match resume_decision(status, existing, range_start, range_total) {
             ResumeAction::Fatal => {
+                // 4xx 先换源再放弃（镜像 404 时官方可能可用）
+                if (attempt as usize) + 1 < sources.len() {
+                    last_err = format!("{} 返回 HTTP {}", src, status);
+                    continue;
+                }
                 return Err(format!(
-                    "下载失败: {} 返回 HTTP {}（不重试）。已试来源: {}；已下载 {} 字节保留断点",
+                    "下载失败: {} 返回 HTTP {}。已试来源: {}；已下载 {} 字节保留断点",
                     src, status, tried.join(", "), existing
                 ));
             }
@@ -1975,9 +1993,9 @@ pub fn list_persons(state: State<'_, AppState>) -> Result<Vec<Person>, String> {
         .prepare(
             "SELECT p.id, p.name, COUNT(f.id), \
              (SELECT f2.asset_id FROM faces f2 JOIN assets a2 ON a2.id = f2.asset_id \
-              WHERE f2.person_id = p.id AND a2.deleted_at IS NULL LIMIT 1) \
+              WHERE f2.person_id = p.id AND a2.deleted_at IS NULL AND a2.hidden = 0 LIMIT 1) \
              FROM persons p LEFT JOIN faces f ON f.person_id = p.id \
-             AND f.asset_id IN (SELECT id FROM assets WHERE deleted_at IS NULL) \
+             AND f.asset_id IN (SELECT id FROM assets WHERE deleted_at IS NULL AND hidden = 0) \
              GROUP BY p.id HAVING COUNT(f.id) > 0 ORDER BY p.id",
         )
         .map_err(|e| e.to_string())?;
@@ -2084,7 +2102,7 @@ pub fn search_person_assets(
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {} FROM assets WHERE id IN \
-             (SELECT asset_id FROM faces WHERE person_id = ?1) AND deleted_at IS NULL ORDER BY taken_at DESC, id DESC",
+             (SELECT asset_id FROM faces WHERE person_id = ?1) AND deleted_at IS NULL AND hidden = 0 ORDER BY COALESCE(taken_at, created_at) DESC, id DESC",
             db::ASSET_COLUMNS
         ))
         .map_err(|e| e.to_string())?;
@@ -2102,7 +2120,7 @@ pub fn search_person_assets(
 pub fn list_faces(state: State<'_, AppState>) -> Result<Vec<Face>, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let mut stmt = conn
-        .prepare("SELECT f.id, f.asset_id, f.person_id, f.bbox, f.confidence, f.ignored, f.removed_person_id FROM faces f JOIN assets a ON a.id = f.asset_id WHERE a.deleted_at IS NULL AND f.ignored = 0 ORDER BY f.id LIMIT 5000")
+        .prepare("SELECT f.id, f.asset_id, f.person_id, f.bbox, f.confidence, f.ignored, f.removed_person_id FROM faces f JOIN assets a ON a.id = f.asset_id WHERE a.deleted_at IS NULL AND a.hidden = 0 AND f.ignored = 0 ORDER BY f.id LIMIT 5000")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |r| {
@@ -2231,11 +2249,7 @@ pub fn write_xmp(state: State<'_, AppState>, ids: Vec<i64>) -> Result<WriteXmpRe
             continue;
         }
         let tags = db::tags_for_asset(&conn, id).unwrap_or_default();
-        let description = asset
-            .exif
-            .get("DateTimeOriginal")
-            .cloned()
-            .unwrap_or_default();
+        let description = asset.caption.clone().unwrap_or_default();
         match crate::xmp::write_sidecar(&asset, &tags, &description) {
             Ok(_) => written += 1,
             Err(e) => errors.push(format!("{}: {}", asset.path, e)),
