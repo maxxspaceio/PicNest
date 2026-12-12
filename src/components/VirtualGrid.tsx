@@ -15,6 +15,9 @@ export default function VirtualGrid({
   onToggleSelect,
   onOpen,
   onContextMenu,
+  focusedId,
+  onFocusIndex,
+  onColumnsChange,
   onLoadMore,
   hasMore,
   loadingMore,
@@ -26,6 +29,9 @@ export default function VirtualGrid({
   onToggleSelect: (id: number, additive: boolean, shiftKey?: boolean) => void;
   onOpen: (asset: Asset) => void;
   onContextMenu?: (asset: Asset, e: React.MouseEvent) => void;
+  focusedId?: number | null;
+  onFocusIndex?: (index: number) => void;
+  onColumnsChange?: (columns: number) => void;
   onLoadMore: () => void;
   hasMore: boolean;
   loadingMore: boolean;
@@ -53,6 +59,21 @@ export default function VirtualGrid({
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  useEffect(() => { onColumnsChange?.(columns); }, [columns, onColumnsChange]);
+
+  // 键盘焦点滚动到可见区
+  useEffect(() => {
+    if (focusedId == null) return;
+    const idx = items.findIndex((a) => a.id === focusedId);
+    const el = containerRef.current;
+    if (idx < 0 || !el) return;
+    const row = Math.floor(idx / columns);
+    const top = GAP + row * rowHeight;
+    if (top < el.scrollTop) el.scrollTop = top - GAP;
+    else if (top + cell > el.scrollTop + el.clientHeight) el.scrollTop = top + cell - el.clientHeight + GAP;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusedId]);
 
   const rowCount = Math.ceil(items.length / columns);
   const totalHeight = rowCount * rowHeight + GAP;
@@ -104,13 +125,13 @@ export default function VirtualGrid({
                 gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
               }}
             >
-              {row.map((asset) => {
+              {row.map((asset, ci) => {
                 const selected = selectedIds.has(asset.id);
                 const url = thumbUrl(asset);
                 return (
                   <div
                     key={asset.id}
-                    onClick={(e) => onToggleSelect(asset.id, e.metaKey || e.ctrlKey, e.shiftKey)}
+                    onClick={(e) => { onFocusIndex?.(rowIndex * columns + ci); onToggleSelect(asset.id, e.metaKey || e.ctrlKey, e.shiftKey); }}
                     onDoubleClick={() => onOpen(asset)}
                     onContextMenu={(e) => {
                       if (onContextMenu) {
@@ -131,6 +152,7 @@ export default function VirtualGrid({
                       </div>
                     )}
                     {selected && <span className="pointer-events-none absolute inset-0 shadow-[inset_0_0_0_3px_#007AFF]" />}
+                    {focusedId === asset.id && !selected && <span className="pointer-events-none absolute inset-0 shadow-[inset_0_0_0_2px_rgba(0,122,255,0.65)]" />}
                     {asset.kind === "video" && (
                       <span className="absolute bottom-1.5 right-1.5 flex items-center gap-1 rounded-full bg-black/55 px-1.5 py-px text-[11px] tabular-nums text-white backdrop-blur-sm">
                         <IconPlay size={9} />

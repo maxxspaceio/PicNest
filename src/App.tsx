@@ -132,6 +132,36 @@ export default function App() {
   const [menuRenamePattern, setMenuRenamePattern] = useState("{date}_{name}_{n}");
   const [menuDelete, setMenuDelete] = useState<{ ids: number[] } | null>(null);
   const [deleteSmartTarget, setDeleteSmartTarget] = useState<SmartFolder | null>(null);
+  const [focusedIndex, setFocusedIndex] = useState(0);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [toast, setToast] = useState<{ label: string; undo: () => Promise<void> } | null>(null);
+  const undoStackRef = useRef<{ label: string; undo: () => Promise<void> }[]>([]);
+  const toastTimerRef = useRef<number | null>(null);
+  const columnsRef = useRef(6);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  /** 注册可撤销操作：底部 toast 5 秒 + Ctrl+Z 撤销最近一步。 */
+  const pushUndo = useCallback((label: string, undo: () => Promise<void>) => {
+    const entry = { label, undo };
+    undoStackRef.current.push(entry);
+    if (undoStackRef.current.length > 20) undoStackRef.current.shift();
+    setToast(entry);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 5000);
+  }, []);
+
+  const refreshRef = useRef<() => Promise<void>>(async () => {});
+  const runUndo = useCallback(async () => {
+    const entry = undoStackRef.current.pop();
+    if (!entry) return;
+    setToast(null);
+    try {
+      await entry.undo();
+      await refreshRef.current();
+    } catch (e) {
+      setError(`撤销失败：${String(e)}`);
+    }
+  }, []);
   const [newTagName, setNewTagName] = useState("");
   const [showFilters, setShowFilters] = useState(false);
   const [deleteTagTarget, setDeleteTagTarget] = useState<Tag | null>(null);
@@ -236,6 +266,7 @@ export default function App() {
   useEffect(() => {
     setSelectedIds(new Set());
     setDetailAsset(null);
+    setFocusedIndex(0);
     offsetRef.current = 0;
     loadPage(0, false);
   }, [loadPage]);
@@ -348,6 +379,110 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [selectAllCurrentView, view.type]);
 
+  // 键盘体系：方向键焦点、空格/Enter 查看、F 收藏、Delete 删除、1-5 评分、
+  // Ctrl+F 搜索、? 快捷键表、Ctrl+Z 撤销。输入框/查看器打开时不拦截。
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return;
+      if (viewerIndex !== null || menu) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        void runUndo();
+        return;
+      }
+      if (view.type === "duplicates" || view.type === "settings" || view.type === "persons" || view.type === "recently_deleted") return;
+      const list = itemsRef.current;
+      if (list.length === 0) return;
+      const cols = Math.max(1, columnsRef.current);
+      const focused = list[Math.min(focusedIndex, list.length - 1)];
+      const targetIds = selectedIds.size > 0 ? [...selectedIds] : focused ? [focused.id] : [];
+      switch (e.key) {
+        case "ArrowRight":
+          e.preventDefault();
+          setFocusedIndex((i) => Math.min(list.length - 1, i + 1));
+          break;
+        case "ArrowLeft":
+          e.preventDefault();
+          setFocusedIndex((i) => Math.max(0, i - 1));
+          break;
+        case "ArrowDown":
+          e.preventDefault();
+          setFocusedIndex((i) => {
+            const next = Math.min(list.length - 1, i + cols);
+            if (next >= list.length - cols) loadMore();
+            return next;
+          });
+          break;
+        case "ArrowUp":
+          e.preventDefault();
+          setFocusedIndex((i) => Math.max(0, i - cols));
+          break;
+        case " ":
+        case "Enter":
+          e.preventDefault();
+          if (focused) openViewer(focused);
+          break;
+        case "Delete":
+        case "Backspace":
+          e.preventDefault();
+          if (targetIds.length) setMenuDelete({ ids: targetIds });
+          break;
+        case "?":
+          setShowShortcuts(true);
+          break;
+        default: {
+          const k = e.key.toLowerCase();
+          if (k === "f" && focused) {
+            if (selectedIds.size > 1) {
+              const ids = [...selectedIds];
+              void (async () => {
+                try {
+                  for (const id of ids) await api.setFavorite(id, true);
+                  await refreshGrid();
+                  pushUndo(`已收藏 ${ids.length} 项`, async () => {
+                    for (const id of ids) await api.setFavorite(id, false);
+                    await refreshGrid();
+                  });
+                } catch (err) { setError(`收藏失败：${String(err)}`); }
+              })();
+            } else {
+              const wasFav = focused.favorite;
+              void toggleFavorite(focused).then(() =>
+                pushUndo(wasFav ? "已取消收藏" : "已收藏", async () => {
+                  await api.setFavorite(focused.id, wasFav);
+                  await refreshGrid();
+                }),
+              );
+            }
+          } else if (/^[1-5]$/.test(k) && targetIds.length) {
+            const n = Number(k);
+            const prev = new Map(list.filter((a) => targetIds.includes(a.id)).map((a) => [a.id, a.rating]));
+            void (async () => {
+              try {
+                for (const id of targetIds) await api.setRating(id, n);
+                setItems((p) => p.map((a) => (targetIds.includes(a.id) ? { ...a, rating: n } : a)));
+                pushUndo(`已评分 ${n} 星`, async () => {
+                  for (const [id, r] of prev) await api.setRating(id, r);
+                  await refreshGrid();
+                });
+              } catch (err) { setError(`评分失败：${String(err)}`); }
+            })();
+          }
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusedIndex, selectedIds, viewerIndex, menu, view.type, runUndo, pushUndo, loadMore]);
+
   const openDetail = async (asset: Asset) => {
     setDetailAsset(asset);
     try {
@@ -377,6 +512,7 @@ export default function App() {
     await refreshAll();
     await loadPage(0, false);
   }, [refreshAll, loadPage]);
+  refreshRef.current = refreshGrid;
 
   /** 右键菜单：作用于选中集（右键项在选中集内）或单项。 */
   const openAssetMenu = (asset: Asset, e: React.MouseEvent) => {
@@ -397,8 +533,17 @@ export default function App() {
               if (multi) {
                 for (const id of ids) await api.setFavorite(id, true);
                 await refreshGrid();
+                pushUndo(`已收藏 ${ids.length} 项`, async () => {
+                  for (const id of ids) await api.setFavorite(id, false);
+                  await refreshGrid();
+                });
               } else {
+                const wasFav = asset.favorite;
                 await toggleFavorite(asset);
+                pushUndo(wasFav ? "已取消收藏" : "已收藏", async () => {
+                  await api.setFavorite(asset.id, wasFav);
+                  await refreshGrid();
+                });
               }
             } catch (err) { setError(`收藏操作失败：${String(err)}`); }
           },
@@ -409,7 +554,11 @@ export default function App() {
             ? albums.map((a) => ({
                 label: a.name,
                 onClick: async () => {
-                  try { await api.addToAlbum(a.id, ids); await refreshGrid(); }
+                  try {
+                    await api.addToAlbum(a.id, ids);
+                    await refreshGrid();
+                    pushUndo(`已加入相簿「${a.name}」`, async () => { await api.removeFromAlbum(a.id, ids); await refreshGrid(); });
+                  }
                   catch (err) { setError(`加入相簿失败：${String(err)}`); }
                 },
               }))
@@ -421,7 +570,14 @@ export default function App() {
             ? tags.map((t) => ({
                 label: t.name,
                 onClick: async () => {
-                  try { await api.batchTag(ids, [t.id]); await refreshGrid(); }
+                  try {
+                    await api.batchTag(ids, [t.id]);
+                    await refreshGrid();
+                    pushUndo(`已打标签「${t.name}」`, async () => {
+                      for (const id of ids) await api.removeTagFromAsset(id, t.id);
+                      await refreshGrid();
+                    });
+                  }
                   catch (err) { setError(`打标签失败：${String(err)}`); }
                 },
               }))
@@ -434,8 +590,13 @@ export default function App() {
             shortcut: n > 0 ? String(n) : undefined,
             onClick: async () => {
               try {
+                const prevRatings = new Map(itemsRef.current.filter((a) => ids.includes(a.id)).map((a) => [a.id, a.rating]));
                 for (const id of ids) await api.setRating(id, n);
                 setItems((prev) => prev.map((a) => (ids.includes(a.id) ? { ...a, rating: n } : a)));
+                pushUndo(n === 0 ? "已清除评分" : `已评分 ${n} 星`, async () => {
+                  for (const [id, r] of prevRatings) await api.setRating(id, r);
+                  await refreshGrid();
+                });
               } catch (err) { setError(`评分失败：${String(err)}`); }
             },
           })),
@@ -760,6 +921,7 @@ export default function App() {
                 >
                   <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[#86868B]"><IconSearch size={14} /></span>
                   <input
+                    ref={searchInputRef}
                     value={queryInput}
                     onChange={(e) => setQueryInput(e.target.value)}
                     placeholder="搜索文件名、图片文字或描述"
@@ -846,7 +1008,7 @@ export default function App() {
               ) : loading ? (
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : (
-                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} onLoadMore={loadMore} hasMore={items.length < total} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)} />
+                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} hasMore={items.length < total} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)} />
               )}
             </div>
 
@@ -881,10 +1043,45 @@ export default function App() {
               personContext={view.type === "person" ? { personId: view.personId, personName: view.personName ?? `人物 #${view.personId}` } : null}
               albums={albums}
               albumContext={view.type === "album" ? { albumId: view.albumId, albumName: view.name } : null}
+              onUndoable={pushUndo}
             />
           )}
         </main>
       </div>
+      {toast && (
+        <div className="fixed bottom-20 left-1/2 z-[55] flex -translate-x-1/2 items-center gap-3 rounded-full bg-[#1D1D1F]/90 py-2 pl-4 pr-2 text-[13px] text-white shadow-[0_8px_32px_rgba(0,0,0,0.3)] backdrop-blur-xl">
+          <span>{toast.label}</span>
+          <button type="button" onClick={() => void runUndo()} className="rounded-full bg-white/15 px-3 py-1 font-medium text-[#64B5FF] transition hover:bg-white/25">
+            撤销
+          </button>
+          <button type="button" aria-label="关闭提示" onClick={() => setToast(null)} className="rounded-full p-1 text-white/60 transition hover:text-white">
+            <IconX size={13} />
+          </button>
+        </div>
+      )}
+      <Dialog open={showShortcuts} onClose={() => setShowShortcuts(false)} title="键盘快捷键">
+        <dl className="space-y-1.5 text-[13px]">
+          {[
+            ["方向键", "移动焦点"],
+            ["空格 / Enter", "打开查看器"],
+            ["← / →（查看器内）", "上一张 / 下一张"],
+            ["Esc", "关闭查看器 / 菜单 / 弹窗"],
+            ["F", "收藏 / 取消收藏"],
+            ["1 – 5", "评分"],
+            ["Delete", "移入最近删除"],
+            ["Ctrl+A", "全选当前视图"],
+            ["Ctrl+F", "搜索"],
+            ["Ctrl+Z", "撤销上一步"],
+            ["Ctrl+滚轮", "缩放网格密度"],
+            ["?", "显示本表"],
+          ].map(([k, v]) => (
+            <div key={k} className="flex justify-between gap-6">
+              <dt className="rounded-md bg-black/[0.06] px-2 py-0.5 font-mono text-xs">{k}</dt>
+              <dd className="text-[#86868B]">{v}</dd>
+            </div>
+          ))}
+        </dl>
+      </Dialog>
       <ContextMenu menu={menu} onClose={() => setMenu(null)} />
       <ConfirmDialog
         open={menuDelete !== null}
@@ -898,9 +1095,14 @@ export default function App() {
           try {
             const r = await api.batchDelete(menuDelete.ids);
             if (r.errors.length > 0) setError(`删除部分失败：${r.errors.join("; ")}`);
+            const deletedIds = menuDelete.ids;
             setMenuDelete(null);
             setSelectedIds(new Set());
             await refreshGrid();
+            pushUndo(`已移入最近删除 ${deletedIds.length} 项`, async () => {
+              await api.restoreDeleted(deletedIds);
+              await refreshGrid();
+            });
           } catch (err) { setError(`删除失败：${String(err)}`); }
         }}
       />
@@ -926,6 +1128,10 @@ export default function App() {
         onConfirm={async () => {
           if (!menuMove) return;
           try {
+            const originals = new Map<number, string>();
+            for (const id of menuMove.ids) {
+              try { originals.set(id, (await api.getAsset(id)).path); } catch { /* 忽略单项 */ }
+            }
             const r = await api.batchMove(menuMove.ids, menuMove.dest);
             if (r.errors.length > 0) setError(`移动部分失败：${r.errors.join("; ")}`);
             if (!menuMove.inLibrary && menuMoveAddLib) {
@@ -935,6 +1141,15 @@ export default function App() {
             setMenuMove(null);
             setSelectedIds(new Set());
             await refreshGrid();
+            pushUndo(`已移动 ${menuMove.ids.length} 项`, async () => {
+              const byDir = new Map<string, number[]>();
+              for (const [id, path] of originals) {
+                const dir = path.replace(/[/\\][^/\\]*$/, "");
+                byDir.set(dir, [...(byDir.get(dir) ?? []), id]);
+              }
+              for (const [dir, dirIds] of byDir) await api.batchMove(dirIds, dir);
+              await refreshGrid();
+            });
           } catch (err) { setError(`移动失败：${String(err)}`); }
         }}
       />
@@ -1000,10 +1215,14 @@ export default function App() {
           try {
             const r = await api.batchDelete([viewerDeleteTarget.id]);
             if (r.errors.length > 0) setError(`删除部分失败：${r.errors.join("; ")}`);
+            const deletedId = viewerDeleteTarget.id;
             setViewerDeleteTarget(null);
             setViewerIndex(null);
-            await refreshAll();
-            await loadPage(0, false);
+            await refreshGrid();
+            pushUndo("已移入最近删除", async () => {
+              await api.restoreDeleted([deletedId]);
+              await refreshGrid();
+            });
           } catch (err) { setError(`删除失败：${String(err)}`); }
         }}
       />

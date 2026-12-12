@@ -23,6 +23,7 @@ export default function BatchBar({
   personContext,
   albums,
   albumContext,
+  onUndoable,
 }: {
   count: number;
   ids: number[];
@@ -33,6 +34,7 @@ export default function BatchBar({
   personContext?: { personId: number; personName: string } | null;
   albums?: Album[];
   albumContext?: { albumId: number; albumName: string } | null;
+  onUndoable?: (label: string, undo: () => Promise<void>) => void;
 }) {
   const [tagOpen, setTagOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -146,7 +148,12 @@ export default function BatchBar({
             disabled={selectedTagIds.length === 0 || busy}
             onClick={() =>
               run(async () => {
-                await api.batchTag(ids, selectedTagIds);
+                const tagIds = [...selectedTagIds];
+                const targetIds = [...ids];
+                await api.batchTag(targetIds, tagIds);
+                onUndoable?.(`已打标签 ${targetIds.length} 项`, async () => {
+                  for (const id of targetIds) for (const tid of tagIds) await api.removeTagFromAsset(id, tid);
+                });
                 setTagOpen(false);
                 setSelectedTagIds([]);
               })
@@ -167,7 +174,9 @@ export default function BatchBar({
               type="button"
               disabled={busy}
               onClick={() => run(async () => {
-                await api.addToAlbum(a.id, ids);
+                const targetIds = [...ids];
+                await api.addToAlbum(a.id, targetIds);
+                onUndoable?.(`已加入相簿「${a.name}」`, async () => { await api.removeFromAlbum(a.id, targetIds); });
                 setAlbumOpen(false);
               })}
               className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-[13px] transition hover:bg-black/[0.05]"
@@ -183,7 +192,9 @@ export default function BatchBar({
             disabled={!newAlbumName.trim() || busy}
             onClick={() => run(async () => {
               const album = await api.createAlbum(newAlbumName.trim());
-              await api.addToAlbum(album.id, ids);
+              const targetIds = [...ids];
+              await api.addToAlbum(album.id, targetIds);
+              onUndoable?.(`已加入相簿「${album.name}」`, async () => { await api.removeFromAlbum(album.id, targetIds); });
               setNewAlbumName("");
               setAlbumOpen(false);
             })}
@@ -203,7 +214,11 @@ export default function BatchBar({
         onCancel={() => setRemoveAlbumOpen(false)}
         onConfirm={() => run(async () => {
           if (!albumContext) return;
-          await api.removeFromAlbum(albumContext.albumId, ids);
+          const targetIds = [...ids];
+          await api.removeFromAlbum(albumContext.albumId, targetIds);
+          onUndoable?.(`已从相簿「${albumContext.albumName}」移除`, async () => {
+            await api.addToAlbum(albumContext.albumId, targetIds);
+          });
           setRemoveAlbumOpen(false);
         })}
       />
@@ -244,8 +259,10 @@ export default function BatchBar({
             disabled={busy}
             onClick={() =>
               run(async () => {
-                const r = await api.batchDelete(ids);
+                const targetIds = [...ids];
+                const r = await api.batchDelete(targetIds);
                 if (r.errors.length > 0) onError(`删除部分失败：${r.errors.join("; ")}`);
+                onUndoable?.(`已移入最近删除 ${targetIds.length} 项`, async () => { await api.restoreDeleted(targetIds); });
                 setDeleteOpen(false);
               })
             }
@@ -297,7 +314,20 @@ export default function BatchBar({
         onCancel={() => setMoveDest(null)}
         onConfirm={() => run(async () => {
           if (!moveDest) return;
-          const r = await api.batchMove(ids, moveDest);
+          const targetIds = [...ids];
+          const originals = new Map<number, string>();
+          for (const id of targetIds) {
+            try { originals.set(id, (await api.getAsset(id)).path); } catch { /* 忽略单项 */ }
+          }
+          const r = await api.batchMove(targetIds, moveDest);
+          onUndoable?.(`已移动 ${targetIds.length} 项`, async () => {
+            const byDir = new Map<string, number[]>();
+            for (const [id, path] of originals) {
+              const dir = path.replace(/[/\\][^/\\]*$/, "");
+              byDir.set(dir, [...(byDir.get(dir) ?? []), id]);
+            }
+            for (const [dir, dirIds] of byDir) await api.batchMove(dirIds, dir);
+          });
           if (r.errors.length > 0) onError(`移动部分失败：${r.errors.join("; ")}`);
           if (!moveDestInLibrary && addDestToLibrary) {
             try { await api.addFolder(moveDest); }
