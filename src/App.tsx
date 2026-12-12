@@ -24,6 +24,8 @@ import SmartFoldersView from "./components/SmartFoldersView";
 import SettingsView from "./components/SettingsView";
 import RecentlyDeletedView from "./components/RecentlyDeletedView";
 import Viewer from "./components/Viewer";
+import ContextMenu, { type MenuState } from "./components/ContextMenu";
+import { isWithinLibrary } from "./components/BatchBar";
 
 type View =
   | { type: "all" }
@@ -123,6 +125,13 @@ export default function App() {
   const [detailAsset, setDetailAsset] = useState<Asset | null>(null);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [viewerDeleteTarget, setViewerDeleteTarget] = useState<Asset | null>(null);
+  const [menu, setMenu] = useState<MenuState | null>(null);
+  const [menuMove, setMenuMove] = useState<{ ids: number[]; dest: string; inLibrary: boolean } | null>(null);
+  const [menuMoveAddLib, setMenuMoveAddLib] = useState(true);
+  const [menuRename, setMenuRename] = useState<{ ids: number[] } | null>(null);
+  const [menuRenamePattern, setMenuRenamePattern] = useState("{date}_{name}_{n}");
+  const [menuDelete, setMenuDelete] = useState<{ ids: number[] } | null>(null);
+  const [deleteSmartTarget, setDeleteSmartTarget] = useState<SmartFolder | null>(null);
   const [newTagName, setNewTagName] = useState("");
   const [showFilters, setShowFilters] = useState(false);
   const [deleteTagTarget, setDeleteTagTarget] = useState<Tag | null>(null);
@@ -364,6 +373,115 @@ export default function App() {
     }
   };
 
+  const refreshGrid = useCallback(async () => {
+    await refreshAll();
+    await loadPage(0, false);
+  }, [refreshAll, loadPage]);
+
+  /** 右键菜单：作用于选中集（右键项在选中集内）或单项。 */
+  const openAssetMenu = (asset: Asset, e: React.MouseEvent) => {
+    const ids = selectedIds.has(asset.id) && selectedIds.size > 1 ? [...selectedIds] : [asset.id];
+    const multi = ids.length > 1;
+    const suffix = multi ? `（${ids.length} 项）` : "";
+    setMenu({
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        { label: "打开", disabled: multi, shortcut: "Enter", onClick: () => openViewer(asset) },
+        { label: "信息", disabled: multi, onClick: () => void openDetail(asset) },
+        {
+          label: multi ? `收藏全部${suffix}` : asset.favorite ? "取消收藏" : "收藏",
+          shortcut: "F",
+          onClick: async () => {
+            try {
+              if (multi) {
+                for (const id of ids) await api.setFavorite(id, true);
+                await refreshGrid();
+              } else {
+                await toggleFavorite(asset);
+              }
+            } catch (err) { setError(`收藏操作失败：${String(err)}`); }
+          },
+        },
+        {
+          label: `加入相簿${suffix}`,
+          children: albums.length
+            ? albums.map((a) => ({
+                label: a.name,
+                onClick: async () => {
+                  try { await api.addToAlbum(a.id, ids); await refreshGrid(); }
+                  catch (err) { setError(`加入相簿失败：${String(err)}`); }
+                },
+              }))
+            : [{ label: "暂无相簿，请先在侧栏新建", disabled: true }],
+        },
+        {
+          label: `打标签${suffix}`,
+          children: tags.length
+            ? tags.map((t) => ({
+                label: t.name,
+                onClick: async () => {
+                  try { await api.batchTag(ids, [t.id]); await refreshGrid(); }
+                  catch (err) { setError(`打标签失败：${String(err)}`); }
+                },
+              }))
+            : [{ label: "暂无标签，请先在侧栏新建", disabled: true }],
+        },
+        {
+          label: `评分${suffix}`,
+          children: [5, 4, 3, 2, 1, 0].map((n) => ({
+            label: n === 0 ? "清除评分" : `${n} 星`,
+            shortcut: n > 0 ? String(n) : undefined,
+            onClick: async () => {
+              try {
+                for (const id of ids) await api.setRating(id, n);
+                setItems((prev) => prev.map((a) => (ids.includes(a.id) ? { ...a, rating: n } : a)));
+              } catch (err) { setError(`评分失败：${String(err)}`); }
+            },
+          })),
+        },
+        { label: "-" },
+        {
+          label: `移动${suffix}…`,
+          onClick: async () => {
+            const dest = await openDialog({ directory: true, multiple: false, title: "选择目标文件夹" });
+            if (!dest || Array.isArray(dest)) return;
+            let inLibrary = true;
+            try { inLibrary = isWithinLibrary(dest, await api.getFolders()); } catch { inLibrary = true; }
+            setMenuMoveAddLib(true);
+            setMenuMove({ ids, dest, inLibrary });
+          },
+        },
+        { label: `重命名${suffix}…`, onClick: () => setMenuRename({ ids }) },
+        {
+          label: multi ? "复制路径（全部）" : "复制路径",
+          onClick: async () => {
+            const paths = multi
+              ? itemsRef.current.filter((a) => ids.includes(a.id)).map((a) => a.path)
+              : [asset.path];
+            try {
+              await navigator.clipboard.writeText(paths.join("\n"));
+            } catch (err) {
+              setError(`复制路径失败：${String(err)}`);
+            }
+          },
+        },
+        {
+          label: "在资源管理器中显示",
+          disabled: multi,
+          onClick: async () => {
+            try {
+              const ok = await api.openInFolder(asset.id);
+              if (!ok) setError("打开所在文件夹失败（文件可能已离线）");
+            } catch (err) { setError(`打开所在文件夹失败：${String(err)}`); }
+          },
+        },
+        { label: "-" },
+        { label: `删除${suffix}`, danger: true, shortcut: "Delete", onClick: () => setMenuDelete({ ids }) },
+      ],
+    });
+  };
+
   const viewTitle = (): string => {
     switch (view.type) {
       case "all": return "全部";
@@ -386,11 +504,12 @@ export default function App() {
   const isGridView =
     view.type !== "duplicates" && view.type !== "settings" && view.type !== "persons" && view.type !== "recently_deleted";
 
-  const navItem = (icon: React.ReactNode, label: string, active: boolean, onClick: () => void, count?: number) => (
+  const navItem = (icon: React.ReactNode, label: string, active: boolean, onClick: () => void, count?: number, onContextMenu?: (e: React.MouseEvent) => void) => (
     <button
       key={label}
       type="button"
       onClick={onClick}
+      onContextMenu={onContextMenu ? (e) => { e.preventDefault(); onContextMenu(e); } : undefined}
       className={`group flex h-[30px] w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] transition duration-150 ${
         active ? "bg-black/[0.08] font-medium text-[#1D1D1F]" : "text-[#1D1D1F] hover:bg-black/[0.04]"
       }`}
@@ -447,7 +566,12 @@ export default function App() {
             {tags.map((t) => {
               const active = view.type === "tag" && view.tagId === t.id;
               return (
-                <div key={t.id} className={`group flex h-[30px] items-center rounded-lg pr-1 transition duration-150 ${active ? "bg-black/[0.08]" : "hover:bg-black/[0.04]"}`}>
+                <div key={t.id} className={`group flex h-[30px] items-center rounded-lg pr-1 transition duration-150 ${active ? "bg-black/[0.08]" : "hover:bg-black/[0.04]"}`}
+                  onContextMenu={(e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, items: [
+                    { label: "打开", onClick: () => setView({ type: "tag", tagId: t.id, name: t.name }) },
+                    { label: "-" },
+                    { label: "删除标签", danger: true, onClick: () => setDeleteTagTarget(t) },
+                  ] }); }}>
                   <button type="button" onClick={() => setView({ type: "tag", tagId: t.id, name: t.name })} className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 text-left text-[13px]">
                     <span className={active ? "text-[#007AFF]" : "text-[#86868B]"}><IconTag /></span>
                     <span className={`min-w-0 flex-1 truncate ${active ? "font-medium" : ""}`}>{t.name}</span>
@@ -517,7 +641,13 @@ export default function App() {
             {albums.map((a) => {
               const active = view.type === "album" && view.albumId === a.id;
               return (
-                <div key={a.id} className={`group flex h-[30px] items-center rounded-lg pr-1 transition duration-150 ${active ? "bg-black/[0.08]" : "hover:bg-black/[0.04]"}`}>
+                <div key={a.id} className={`group flex h-[30px] items-center rounded-lg pr-1 transition duration-150 ${active ? "bg-black/[0.08]" : "hover:bg-black/[0.04]"}`}
+                  onContextMenu={(e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, items: [
+                    { label: "打开", onClick: () => setView({ type: "album", albumId: a.id, name: a.name }) },
+                    { label: "重命名…", onClick: () => { setRenameAlbumTarget(a); setRenameAlbumName(a.name); } },
+                    { label: "-" },
+                    { label: "删除相簿", danger: true, onClick: () => setDeleteAlbumTarget(a) },
+                  ] }); }}>
                   <button type="button" onClick={() => setView({ type: "album", albumId: a.id, name: a.name })} className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 text-left text-[13px]">
                     {a.cover_thumb_small ? (
                       <img src={convertFileSrc(a.cover_thumb_small)} alt="" className="h-[22px] w-[22px] shrink-0 rounded-[5px] object-cover" />
@@ -574,7 +704,12 @@ export default function App() {
           <p className={sectionLabel}>智能文件夹</p>
           <div className="space-y-px">
             {smartFolders.map((f) =>
-              navItem(<IconFolder />, f.name, view.type === "smart" && view.folderId === f.id, () => setView({ type: "smart", folderId: f.id, name: f.name })),
+              navItem(<IconFolder />, f.name, view.type === "smart" && view.folderId === f.id, () => setView({ type: "smart", folderId: f.id, name: f.name }), undefined, (e) => setMenu({ x: e.clientX, y: e.clientY, items: [
+                { label: "打开", onClick: () => setView({ type: "smart", folderId: f.id, name: f.name }) },
+                { label: "管理智能文件夹", onClick: () => setView({ type: "smart", folderId: -1, name: "" }) },
+                { label: "-" },
+                { label: "删除智能文件夹", danger: true, onClick: () => setDeleteSmartTarget(f) },
+              ] })),
             )}
             <button type="button" onClick={() => setView({ type: "smart", folderId: -1, name: "" })} className="flex h-[30px] w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] text-[#007AFF] transition duration-150 hover:bg-black/[0.04]">
               <IconPlus size={15} />
@@ -711,7 +846,7 @@ export default function App() {
               ) : loading ? (
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : (
-                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onLoadMore={loadMore} hasMore={items.length < total} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)} />
+                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} onLoadMore={loadMore} hasMore={items.length < total} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)} />
               )}
             </div>
 
@@ -750,6 +885,94 @@ export default function App() {
           )}
         </main>
       </div>
+      <ContextMenu menu={menu} onClose={() => setMenu(null)} />
+      <ConfirmDialog
+        open={menuDelete !== null}
+        title="删除选中项"
+        message={<>确定删除选中的 <b>{menuDelete?.ids.length}</b> 项吗？文件将移入「最近删除」，30 天内可恢复，标签、评分和收藏都会保留；原文件不会被移动。</>}
+        confirmLabel="移入最近删除"
+        destructive
+        onCancel={() => setMenuDelete(null)}
+        onConfirm={async () => {
+          if (!menuDelete) return;
+          try {
+            const r = await api.batchDelete(menuDelete.ids);
+            if (r.errors.length > 0) setError(`删除部分失败：${r.errors.join("; ")}`);
+            setMenuDelete(null);
+            setSelectedIds(new Set());
+            await refreshGrid();
+          } catch (err) { setError(`删除失败：${String(err)}`); }
+        }}
+      />
+      <ConfirmDialog
+        open={menuMove !== null}
+        title="移动选中项"
+        message={
+          <>
+            <p>确定将选中的 <b>{menuMove?.ids.length}</b> 个真实文件移动到「{menuMove?.dest}」吗？文件路径会改变。同名文件不会被覆盖，会逐个报错跳过。</p>
+            {menuMove && !menuMove.inLibrary && (
+              <div className="mt-3 rounded-[10px] bg-[#F5F5F7] p-3">
+                <p className="text-[#86868B]">该文件夹不在库文件夹内：移动后素材仍会显示，但之后往该文件夹添加的文件不会自动导入。</p>
+                <label className="mt-2 flex cursor-pointer items-center gap-2">
+                  <input type="checkbox" checked={menuMoveAddLib} onChange={(e) => setMenuMoveAddLib(e.target.checked)} className="h-4 w-4 accent-[#007AFF]" />
+                  <span>同时添加到库文件夹并监听</span>
+                </label>
+              </div>
+            )}
+          </>
+        }
+        confirmLabel="移动"
+        onCancel={() => setMenuMove(null)}
+        onConfirm={async () => {
+          if (!menuMove) return;
+          try {
+            const r = await api.batchMove(menuMove.ids, menuMove.dest);
+            if (r.errors.length > 0) setError(`移动部分失败：${r.errors.join("; ")}`);
+            if (!menuMove.inLibrary && menuMoveAddLib) {
+              try { await api.addFolder(menuMove.dest); }
+              catch (e) { setError(`已移动，但添加到库文件夹失败：${String(e)}`); }
+            }
+            setMenuMove(null);
+            setSelectedIds(new Set());
+            await refreshGrid();
+          } catch (err) { setError(`移动失败：${String(err)}`); }
+        }}
+      />
+      <Dialog open={menuRename !== null} onClose={() => setMenuRename(null)} title="重命名">
+        <p className="mb-2 text-[13px] text-[#86868B]">
+          将重命名选中的 {menuRename?.ids.length} 个真实文件。占位符：{"{n}"} 序号、{"{name}"} 原名、{"{date}"} 拍摄日期。
+        </p>
+        <Input className="w-full" value={menuRenamePattern} onChange={(e) => setMenuRenamePattern(e.target.value)} placeholder="{date}_{name}_{n}" />
+        <div className="mt-4 flex justify-end gap-2">
+          <Button variant="outline" onClick={() => setMenuRename(null)}>取消</Button>
+          <Button disabled={!menuRenamePattern.trim()} onClick={async () => {
+            if (!menuRename) return;
+            try {
+              const r = await api.batchRename(menuRename.ids, menuRenamePattern);
+              if (r.errors.length > 0) setError(`重命名部分失败：${r.errors.join("; ")}`);
+              setMenuRename(null);
+              await refreshGrid();
+            } catch (err) { setError(`重命名失败：${String(err)}`); }
+          }}>确认重命名</Button>
+        </div>
+      </Dialog>
+      <ConfirmDialog
+        open={deleteSmartTarget !== null}
+        title="删除智能文件夹"
+        message={<>确定删除智能文件夹「{deleteSmartTarget?.name}」吗？只删除规则本身，不会删除任何照片或真实文件。</>}
+        confirmLabel="删除"
+        destructive
+        onCancel={() => setDeleteSmartTarget(null)}
+        onConfirm={async () => {
+          if (!deleteSmartTarget) return;
+          try {
+            await api.deleteSmartFolder(deleteSmartTarget.id);
+            if (view.type === "smart" && view.folderId === deleteSmartTarget.id) setView({ type: "all" });
+            setDeleteSmartTarget(null);
+            await refreshAll();
+          } catch (err) { setError(`删除智能文件夹失败：${String(err)}`); }
+        }}
+      />
       {viewerIndex !== null && items[viewerIndex] && (
         <Viewer
           items={items}

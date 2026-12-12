@@ -14,6 +14,7 @@ export default function VirtualGrid({
   selectedIds,
   onToggleSelect,
   onOpen,
+  onContextMenu,
   onLoadMore,
   hasMore,
   loadingMore,
@@ -24,6 +25,7 @@ export default function VirtualGrid({
   selectedIds: Set<number>;
   onToggleSelect: (id: number, additive: boolean, shiftKey?: boolean) => void;
   onOpen: (asset: Asset) => void;
+  onContextMenu?: (asset: Asset, e: React.MouseEvent) => void;
   onLoadMore: () => void;
   hasMore: boolean;
   loadingMore: boolean;
@@ -110,6 +112,12 @@ export default function VirtualGrid({
                     key={asset.id}
                     onClick={(e) => onToggleSelect(asset.id, e.metaKey || e.ctrlKey, e.shiftKey)}
                     onDoubleClick={() => onOpen(asset)}
+                    onContextMenu={(e) => {
+                      if (onContextMenu) {
+                        e.preventDefault();
+                        onContextMenu(asset, e);
+                      }
+                    }}
                     className={`group relative cursor-pointer overflow-hidden bg-[#F5F5F7] transition duration-150 ${
                       selected ? "shadow-[inset_0_0_0_3px_#007AFF]" : ""
                     }`}
