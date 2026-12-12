@@ -79,7 +79,7 @@ fn sort_sql(sort: &Option<String>) -> &'static str {
         Some("size_asc") => "size ASC, id ASC",
         Some("name_asc") => "filename ASC, id ASC",
         Some("name_desc") => "filename DESC, id DESC",
-        _ => "taken_at DESC, id DESC",
+        _ => "COALESCE(taken_at, created_at) DESC, id DESC",
     }
 }
 

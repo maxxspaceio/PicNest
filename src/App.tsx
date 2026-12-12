@@ -452,13 +452,15 @@ export default function App() {
         const el = e.target as HTMLElement;
         if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return;
         if (view.type === "duplicates" || view.type === "settings" || view.type === "persons" || view.type === "recently_deleted") return;
+        if (view.type === "smart" && view.folderId === -1) return;
+        if (viewerIndex !== null || document.querySelector('[role="dialog"]')) return;
         e.preventDefault();
         selectAllCurrentView();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectAllCurrentView, view.type]);
+  }, [selectAllCurrentView, view, viewerIndex]);
 
   // 键盘体系：方向键焦点、空格/Enter 查看、F 收藏、Delete 删除、1-5 评分、
   // Ctrl+F 搜索、? 快捷键表、Ctrl+Z 撤销。输入框/查看器打开时不拦截。
@@ -467,6 +469,8 @@ export default function App() {
       const el = e.target as HTMLElement;
       if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return;
       if (viewerIndex !== null || menu) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      if (view.type === "smart" && view.folderId === -1) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
         searchInputRef.current?.focus();
@@ -484,6 +488,7 @@ export default function App() {
       const cols = Math.max(1, columnsRef.current);
       const focused = list[Math.min(focusedIndex, list.length - 1)];
       const targetIds = selectedIds.size > 0 ? [...selectedIds] : focused ? [focused.id] : [];
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       switch (e.key) {
         case "ArrowRight":
           e.preventDefault();
@@ -507,6 +512,7 @@ export default function App() {
           break;
         case " ":
         case "Enter":
+          if (el && el.tagName === "BUTTON") return;
           e.preventDefault();
           if (focused) openViewer(focused);
           break;
@@ -562,7 +568,7 @@ export default function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusedIndex, selectedIds, viewerIndex, menu, view.type, runUndo, pushUndo, loadMore]);
+  }, [focusedIndex, selectedIds, viewerIndex, menu, view, runUndo, pushUndo, loadMore]);
 
   const openDetail = async (asset: Asset) => {
     setDetailAsset(asset);
@@ -1147,7 +1153,7 @@ export default function App() {
               ) : view.type === "settings" ? (
                 <SettingsView onError={onError} />
               ) : view.type === "smart" && view.folderId === -1 ? (
-                <SmartFoldersView tags={tags} onOpen={(f) => setView({ type: "smart", folderId: f.id, name: f.name })} onError={onError} />
+                <SmartFoldersView tags={tags} onOpen={(f) => setView({ type: "smart", folderId: f.id, name: f.name })} onError={onError} onChanged={() => void refreshAll()} />
               ) : view.type === "persons" ? (
                 <PersonsView onOpenPerson={(id, name) => setView({ type: "person", personId: id, personName: name })} onError={onError} />
               ) : loading ? (
@@ -1406,7 +1412,14 @@ export default function App() {
         onCancel={() => setDeleteTagTarget(null)}
         onConfirm={async () => {
           if (!deleteTagTarget) return;
-          try { await api.deleteTag(deleteTagTarget.id); setDeleteTagTarget(null); await refreshAll(); }
+          try {
+            const deletedId = deleteTagTarget.id;
+            await api.deleteTag(deletedId);
+            setDeleteTagTarget(null);
+            if (view.type === "tag" && view.tagId === deletedId) setView({ type: "all" });
+            await refreshAll();
+            await refreshGrid();
+          }
           catch (err) { setError(`删除标签失败：${String(err)}`); }
         }}
       />

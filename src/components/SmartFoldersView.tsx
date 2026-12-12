@@ -27,10 +27,12 @@ export default function SmartFoldersView({
   tags,
   onOpen,
   onError,
+  onChanged,
 }: {
   tags: Tag[];
   onOpen: (folder: SmartFolder) => void;
   onError: (msg: string) => void;
+  onChanged?: () => void;
 }) {
   const [folders, setFolders] = useState<SmartFolder[]>([]);
   const [loading, setLoading] = useState(true);
@@ -90,6 +92,7 @@ export default function SmartFoldersView({
       setAiTag("");
       setFavorite("");
       await load();
+      onChanged?.();
     } catch (e) {
       onError(`创建智能文件夹失败：${String(e)}`);
     } finally {
@@ -159,6 +162,7 @@ export default function SmartFoldersView({
             await api.deleteSmartFolder(deleteTarget.id);
             setDeleteTarget(null);
             await load();
+            onChanged?.();
           } catch (e) {
             onError(`删除失败：${String(e)}`);
           } finally { setBusy(false); }

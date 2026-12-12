@@ -91,7 +91,7 @@ export default function ContextMenu({
             {hasSub && <span className="text-[10px] opacity-60">›</span>}
           </button>
           {hasSub && openSub === i && depth === 0 && (
-            <div className="absolute left-full top-[-5px] z-10 max-h-[70vh] min-w-[180px] overflow-y-auto rounded-[10px] border border-black/[0.08] bg-white/90 p-1 shadow-[0_10px_36px_rgba(0,0,0,0.18)] backdrop-blur-xl">
+            <div className={`absolute top-[-5px] z-10 max-h-[70vh] min-w-[180px] overflow-y-auto rounded-[10px] border border-black/[0.08] bg-white/90 p-1 shadow-[0_10px_36px_rgba(0,0,0,0.18)] backdrop-blur-xl ${(pos?.x ?? menu.x) + 420 > window.innerWidth ? "right-full" : "left-full"}`}>
               {renderItems(item.children!, depth + 1)}
             </div>
           )}
@@ -103,7 +103,7 @@ export default function ContextMenu({
     <div
       ref={ref}
       role="menu"
-      className="fixed z-[60] min-w-[210px] rounded-[10px] border border-black/[0.08] bg-white/90 p-1 shadow-[0_10px_36px_rgba(0,0,0,0.18)] backdrop-blur-xl"
+      className="fixed z-[60] max-h-[90vh] min-w-[210px] overflow-y-auto rounded-[10px] border border-black/[0.08] bg-white/90 p-1 shadow-[0_10px_36px_rgba(0,0,0,0.18)] backdrop-blur-xl"
       style={{ left: pos?.x ?? menu.x, top: pos?.y ?? menu.y }}
       onContextMenu={(e) => e.preventDefault()}
     >
