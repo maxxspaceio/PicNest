@@ -23,6 +23,7 @@ import PersonsView from "./components/PersonsView";
 import SmartFoldersView from "./components/SmartFoldersView";
 import SettingsView from "./components/SettingsView";
 import RecentlyDeletedView from "./components/RecentlyDeletedView";
+import Viewer from "./components/Viewer";
 
 type View =
   | { type: "all" }
@@ -120,6 +121,8 @@ export default function App() {
 
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [detailAsset, setDetailAsset] = useState<Asset | null>(null);
+  const [viewerIndex, setViewerIndex] = useState<number | null>(null);
+  const [viewerDeleteTarget, setViewerDeleteTarget] = useState<Asset | null>(null);
   const [newTagName, setNewTagName] = useState("");
   const [showFilters, setShowFilters] = useState(false);
   const [deleteTagTarget, setDeleteTagTarget] = useState<Tag | null>(null);
@@ -343,6 +346,21 @@ export default function App() {
       setDetailAsset(full);
     } catch {
       // keep the grid copy if the refresh fails
+    }
+  };
+
+  const openViewer = (asset: Asset) => {
+    const idx = itemsRef.current.findIndex((a) => a.id === asset.id);
+    if (idx >= 0) setViewerIndex(idx);
+  };
+
+  const toggleFavorite = async (asset: Asset) => {
+    try {
+      await api.setFavorite(asset.id, !asset.favorite);
+      setItems((prev) => prev.map((a) => (a.id === asset.id ? { ...a, favorite: !a.favorite } : a)));
+      if (detailAsset?.id === asset.id) setDetailAsset({ ...detailAsset, favorite: !asset.favorite });
+    } catch (e) {
+      setError(`收藏操作失败：${String(e)}`);
     }
   };
 
@@ -693,7 +711,7 @@ export default function App() {
               ) : loading ? (
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : (
-                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openDetail} onLoadMore={loadMore} hasMore={items.length < total} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)} />
+                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onLoadMore={loadMore} hasMore={items.length < total} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)} />
               )}
             </div>
 
@@ -732,6 +750,40 @@ export default function App() {
           )}
         </main>
       </div>
+      {viewerIndex !== null && items[viewerIndex] && (
+        <Viewer
+          items={items}
+          index={viewerIndex}
+          total={total}
+          hasMore={items.length < total}
+          onLoadMore={loadMore}
+          onIndexChange={setViewerIndex}
+          onClose={() => setViewerIndex(null)}
+          onToggleFavorite={toggleFavorite}
+          onDelete={(a) => setViewerDeleteTarget(a)}
+          onInfo={(a) => { setViewerIndex(null); void openDetail(a); }}
+          onError={onError}
+        />
+      )}
+      <ConfirmDialog
+        open={viewerDeleteTarget !== null}
+        title="删除素材"
+        message={<>确定删除「{viewerDeleteTarget?.filename}」吗？文件将移入「最近删除」，30 天内可恢复，标签、评分和收藏都会保留；原文件不会被移动。</>}
+        confirmLabel="移入最近删除"
+        destructive
+        onCancel={() => setViewerDeleteTarget(null)}
+        onConfirm={async () => {
+          if (!viewerDeleteTarget) return;
+          try {
+            const r = await api.batchDelete([viewerDeleteTarget.id]);
+            if (r.errors.length > 0) setError(`删除部分失败：${r.errors.join("; ")}`);
+            setViewerDeleteTarget(null);
+            setViewerIndex(null);
+            await refreshAll();
+            await loadPage(0, false);
+          } catch (err) { setError(`删除失败：${String(err)}`); }
+        }}
+      />
       <ConfirmDialog
         open={deleteTagTarget !== null}
         title="删除标签"

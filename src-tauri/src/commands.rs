@@ -1838,6 +1838,27 @@ pub fn open_in_folder(state: State<'_, AppState>, id: i64) -> Result<bool, Strin
     Ok(result.map(|s| s.success()).unwrap_or(false))
 }
 
+/// 用系统默认程序打开原文件（查看器里视频/图片格式无法内嵌解码时的兜底）。
+#[tauri::command]
+pub fn open_file(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let asset = get_asset_or_err(&conn, id)?;
+    let path = PathBuf::from(&asset.path);
+    if !path.exists() {
+        return Ok(false);
+    }
+    #[cfg(target_os = "windows")]
+    let result = std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(&path)
+        .status();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(&path).status();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open").arg(&path).status();
+    Ok(result.map(|s| s.success()).unwrap_or(false))
+}
+
 #[tauri::command]
 pub fn get_folders(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;

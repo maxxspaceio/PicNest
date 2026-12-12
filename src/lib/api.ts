@@ -319,6 +319,7 @@ export const api = {
   backupLibrary: (path: string) =>
     invoke<ExportResult>("backup_library", { path }),
   openInFolder: (id: number) => invoke<boolean>("open_in_folder", { id }),
+  openFile: (id: number) => invoke<boolean>("open_file", { id }),
 
   getFolders: () => invoke<string[]>("get_folders"),
   addFolder: (path: string) => invoke<boolean>("add_folder", { path }),

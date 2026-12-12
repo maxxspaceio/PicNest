@@ -159,6 +159,7 @@ pub fn run() {
             commands::export_library,
             commands::backup_library,
             commands::open_in_folder,
+            commands::open_file,
             commands::get_folders,
             commands::add_folder,
             commands::remove_folder,
