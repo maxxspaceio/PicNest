@@ -92,23 +92,32 @@ pub fn ocr_status(state: &AppState) -> OcrStatus {
 /// 长数字串脱敏：连续数字（允许空格/连字符分组，如卡号 6222 0212 3456 7890）
 /// 中数字个数 >= 9 时，只保留前 4 位与后 4 位数字，其余数字替换为 *。
 /// 短数字（年份、金额、日期等 <9 位）原样保留。
+
+fn is_digit_char(c: char) -> bool {
+    c.is_ascii_digit() || ('０'..='９').contains(&c)
+}
+
 pub fn mask_long_numbers(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<char> = Vec::with_capacity(chars.len());
     let mut i = 0;
     while i < chars.len() {
-        if chars[i].is_ascii_digit() {
+        if is_digit_char(chars[i]) {
             // 收集数字串：数字 + 内部的单个空格/连字符（后面仍是数字）
             let mut j = i;
             let mut digit_positions: Vec<usize> = Vec::new();
             while j < chars.len() {
-                if chars[j].is_ascii_digit() {
+                if is_digit_char(chars[j]) {
                     digit_positions.push(j);
                     j += 1;
-                } else if (chars[j] == ' ' || chars[j] == '-')
-                    && j + 1 < chars.len()
-                    && chars[j + 1].is_ascii_digit()
+                } else if matches!(chars[j], ' ' | '-' | '.' | '/' | '\n' | '\t' | '　')
                     && !digit_positions.is_empty()
+                    && {
+                        // 分隔符串之后仍是数字才算同一串（卡号换行/点号分组）
+                        let mut k = j;
+                        while k < chars.len() && matches!(chars[k], ' ' | '-' | '.' | '/' | '\n' | '\t' | '　') { k += 1; }
+                        k < chars.len() && is_digit_char(chars[k])
+                    }
                 {
                     j += 1;
                 } else {
@@ -121,7 +130,7 @@ pub fn mask_long_numbers(text: &str) -> String {
                 let keep_tail: std::collections::HashSet<usize> =
                     digit_positions.iter().rev().take(4).cloned().collect();
                 for k in i..j {
-                    if chars[k].is_ascii_digit()
+                    if is_digit_char(chars[k])
                         && !keep_head.contains(&k)
                         && !keep_tail.contains(&k)
                     {
@@ -432,7 +441,8 @@ pub fn run_ocr_index(state: &AppState, ids: Option<Vec<i64>>) -> OcrIndexResult 
     let targets: Vec<(i64, String)> = {
         let mut out = Vec::new();
         let sql = match &ids {
-            Some(list) if !list.is_empty() => format!(
+            Some(list) if list.is_empty() => "SELECT id, path FROM assets WHERE 1 = 0".to_string(),
+            Some(list) => format!(
                 "SELECT id, path FROM assets WHERE kind='image' AND deleted_at IS NULL AND id IN ({}) ORDER BY id",
                 list.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
             ),
@@ -530,6 +540,9 @@ mod tests {
 
     #[test]
     fn mask_card_and_id_numbers() {
+        // 全角数字、点号/换行分组也必须脱敏
+        let fw = mask_long_numbers("卡号 ６２２２.０２１２\n３４５６ ７８９０");
+        assert!(!fw.contains("０２１２"), "fullwidth grouped card must be masked: {}", fw);
         assert_eq!(
             mask_long_numbers("6222 0212 3456 7890"),
             "6222 **** **** 7890"

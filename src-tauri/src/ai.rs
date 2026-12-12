@@ -282,7 +282,7 @@ pub fn classify_assets(state: &AppState, ids: Option<Vec<i64>>) -> ClassifyResul
     };
     // 取目标资产（图片优先；视频也参与启发式分类）
     let assets: Vec<Asset> = match &ids {
-        Some(list) if !list.is_empty() => {
+        Some(list) => {
             let mut out = Vec::new();
             for id in list {
                 if let Ok(Some(a)) = db::get_asset_by_id(&conn, *id) {
@@ -563,7 +563,7 @@ pub fn detect_faces(state: &AppState, ids: Option<Vec<i64>>) -> DetectResult {
         }
     };
     let assets: Vec<Asset> = match &ids {
-        Some(list) if !list.is_empty() => {
+        Some(list) => {
             let mut out = Vec::new();
             for id in list {
                 if let Ok(Some(a)) = db::get_asset_by_id(&conn, *id) {

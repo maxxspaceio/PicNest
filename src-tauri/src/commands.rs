@@ -2314,8 +2314,9 @@ pub fn open_file(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
         return Ok(false);
     }
     #[cfg(target_os = "windows")]
-    let result = std::process::Command::new("cmd")
-        .args(["/C", "start", ""])
+    // 不经 cmd shell，避免文件名含 & 等特殊字符被再解析执行
+    let result = std::process::Command::new("rundll32")
+        .arg("url.dll,FileProtocolHandler")
         .arg(&path)
         .status();
     #[cfg(target_os = "macos")]

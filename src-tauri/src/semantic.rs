@@ -360,7 +360,8 @@ message: "打开数据库失败".into(),
 };
 let targets: Vec<(i64, String)> = {
 let sql = match &ids {
-Some(list) if!list.is_empty() => format!(
+Some(list) if list.is_empty() => "SELECT id, path FROM assets WHERE 1 = 0".to_string(),
+            Some(list) => format!(
 "SELECT id, path FROM assets WHERE kind='image' AND deleted_at IS NULL AND id IN ({}) ORDER BY id",
 list.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
 ),
