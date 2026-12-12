@@ -38,6 +38,7 @@ pub struct Asset {
     pub ocr_text: Option<String>,
     /// 语义搜索相似度（仅语义补充结果有值，精确命中为 None）
     pub semantic_score: Option<f32>,
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -102,6 +103,12 @@ pub struct LibraryStats {
     pub persons: i64,
     pub scanned: i64,
     pub recently_deleted: i64,
+    pub hidden: i64,
+    pub screenshots: i64,
+    pub selfies: i64,
+    pub portraits: i64,
+    pub panoramas: i64,
+    pub animated: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,7 +179,8 @@ CREATE TABLE IF NOT EXISTS assets (
     missing INTEGER NOT NULL DEFAULT 0,
     deleted_at TEXT,
     ocr_text TEXT,
-    clip_embedding BLOB
+    clip_embedding BLOB,
+    hidden INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -289,6 +297,13 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
     if !cols.iter().any(|c| c == "clip_embedding") {
         conn.execute("ALTER TABLE assets ADD COLUMN clip_embedding BLOB", [])?;
     }
+    if !cols.iter().any(|c| c == "hidden") {
+        conn.execute("ALTER TABLE assets ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_assets_hidden ON assets(hidden)",
+        [],
+    )?;
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_assets_deleted_at ON assets(deleted_at)",
         [],
@@ -358,11 +373,12 @@ pub fn asset_from_row(row: &rusqlite::Row) -> rusqlite::Result<Asset> {
         deleted_at: row.get("deleted_at")?,
         ocr_text: row.get("ocr_text").unwrap_or(None),
         semantic_score: None,
+        hidden: row.get::<_, i64>("hidden").unwrap_or(0) != 0,
     })
 }
 
 pub const ASSET_COLUMNS: &str = "id, path, filename, format, kind, size, width, height, \
-    duration, taken_at, created_at, rating, favorite, color, sha256, phash, ai_tags, exif, missing, deleted_at, ocr_text";
+    duration, taken_at, created_at, rating, favorite, color, sha256, phash, ai_tags, exif, missing, deleted_at, ocr_text, hidden";
 
 /// 批量 upsert：每 500 条一个事务提交。返回每条记录的 asset id（与输入顺序一致）。
 pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlResult<Vec<i64>> {

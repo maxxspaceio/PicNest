@@ -24,6 +24,7 @@ export default function BatchBar({
   albums,
   albumContext,
   onUndoable,
+  hiddenContext,
 }: {
   count: number;
   ids: number[];
@@ -35,6 +36,7 @@ export default function BatchBar({
   albums?: Album[];
   albumContext?: { albumId: number; albumName: string } | null;
   onUndoable?: (label: string, undo: () => Promise<void>) => void;
+  hiddenContext?: boolean;
 }) {
   const [tagOpen, setTagOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -114,6 +116,22 @@ export default function BatchBar({
             从此人物移除
           </Button>
         )}
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() =>
+            run(async () => {
+              const targetIds = [...ids];
+              await api.setHidden(targetIds, !hiddenContext);
+              onUndoable?.(hiddenContext ? `已取消隐藏 ${targetIds.length} 项` : `已隐藏 ${targetIds.length} 项`, async () => {
+                await api.setHidden(targetIds, !!hiddenContext);
+              });
+            })
+          }
+        >
+          {hiddenContext ? "取消隐藏" : "隐藏"}
+        </Button>
         <Button size="sm" variant="destructive" onClick={() => setDeleteOpen(true)} disabled={busy}>
           删除
         </Button>

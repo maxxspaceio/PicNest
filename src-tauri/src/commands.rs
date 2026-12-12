@@ -62,6 +62,8 @@ pub struct AssetFilter {
     pub deleted_only: Option<bool>,
     pub ai_tag: Option<String>,
     pub album_id: Option<i64>,
+    /// 媒体类型/实用工具集合：screenshots|selfies|portraits|panoramas|animated|recent|hidden
+    pub collection: Option<String>,
     pub sort: Option<String>,
     pub offset: Option<i64>,
     pub limit: Option<i64>,
@@ -89,13 +91,17 @@ fn sort_sql(sort: &Option<String>) -> &'static str {
 pub fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStats, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let total: i64 = conn
-        .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM assets WHERE deleted_at IS NULL AND hidden = 0",
+            [],
+            |r| r.get(0),
+        )
         .unwrap_or(0);
     let images: i64 = conn
-        .query_row("SELECT COUNT(*) FROM assets WHERE kind='image' AND deleted_at IS NULL", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM assets WHERE kind='image' AND deleted_at IS NULL AND hidden = 0", [], |r| r.get(0))
         .unwrap_or(0);
     let videos: i64 = conn
-        .query_row("SELECT COUNT(*) FROM assets WHERE kind='video' AND deleted_at IS NULL", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM assets WHERE kind='video' AND deleted_at IS NULL AND hidden = 0", [], |r| r.get(0))
         .unwrap_or(0);
     let total_size: i64 = conn
         .query_row("SELECT COALESCE(SUM(size),0) FROM assets WHERE deleted_at IS NULL", [], |r| r.get(0))
@@ -121,6 +127,17 @@ pub fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStats, Str
             |r| r.get(0),
         )
         .unwrap_or(0);
+    let count_where = |extra: &str| -> i64 {
+        conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM assets WHERE deleted_at IS NULL AND {}",
+                extra
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    };
     Ok(LibraryStats {
         total,
         images,
@@ -131,6 +148,12 @@ pub fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStats, Str
         persons,
         scanned: total,
         recently_deleted,
+        hidden: count_where("hidden = 1"),
+        screenshots: count_where(&format!("hidden = 0 AND ({})", collection_predicate("screenshots").unwrap())),
+        selfies: count_where(&format!("hidden = 0 AND ({})", collection_predicate("selfies").unwrap())),
+        portraits: count_where(&format!("hidden = 0 AND ({})", collection_predicate("portraits").unwrap())),
+        panoramas: count_where(&format!("hidden = 0 AND ({})", collection_predicate("panoramas").unwrap())),
+        animated: count_where(&format!("hidden = 0 AND ({})", collection_predicate("animated").unwrap())),
     })
 }
 
@@ -154,6 +177,31 @@ pub fn list_asset_ids(
     filter.limit = Some(100_000);
     let out = list_assets_impl(&state, filter, 100_000)?;
     Ok(out.items.into_iter().map(|a| a.id).collect())
+}
+
+/// 媒体类型集合判定（真实可解释的启发式，无可靠依据的集合不做）：
+/// - screenshots：文件名/路径含 Screenshot/截屏 标记，或 PNG 且无相机 Make 且尺寸较大
+/// - selfies：EXIF 含前置镜头标识（front/前置/TrueDepth）
+/// - portraits：EXIF 含人像模式标识（portrait/人像）
+/// - panoramas：宽高比 >= 2.5
+/// - animated：GIF
+/// - recent：按导入时间排序（无额外条件）
+/// - hidden：hidden=1（由调用方处理 hidden 条件）
+pub fn collection_predicate(collection: &str) -> Option<&'static str> {
+    match collection {
+        "screenshots" => Some(
+            "kind='image' AND (lower(filename) LIKE 'screenshot%' OR filename LIKE '截屏%'              OR filename LIKE '屏幕截图%' OR lower(path) LIKE '%screenshot%' OR path LIKE '%截屏%'              OR (format='png' AND exif NOT LIKE '%\"Make\"%' AND width >= 720 AND height >= 720))",
+        ),
+        "selfies" => Some(
+            "kind='image' AND (lower(exif) LIKE '%front%' OR exif LIKE '%前置%' OR lower(exif) LIKE '%truedepth%')",
+        ),
+        "portraits" => Some(
+            "kind='image' AND (lower(exif) LIKE '%portrait%' OR exif LIKE '%人像%')",
+        ),
+        "panoramas" => Some("kind='image' AND width > 0 AND height > 0 AND width * 2 >= height * 5"),
+        "animated" => Some("format='gif'"),
+        _ => None,
+    }
 }
 
 /// 把 AssetFilter 展开为 SQL 条件（智能文件夹规则在此展开）。
@@ -225,6 +273,17 @@ fn build_filter_conditions(
 
     let deleted_only = filter.deleted_only.unwrap_or(false);
     let mut conds: Vec<String> = vec![if deleted_only { "deleted_at IS NOT NULL".to_string() } else { "deleted_at IS NULL".to_string() }];
+    // 已隐藏：普通视图/搜索默认排除；已隐藏集合只看隐藏项；最近删除不受影响
+    match filter.collection.as_deref() {
+        Some("hidden") => conds.push("hidden = 1".to_string()),
+        _ if !deleted_only => conds.push("hidden = 0".to_string()),
+        _ => {}
+    }
+    if let Some(collection) = &filter.collection {
+        if let Some(pred) = collection_predicate(collection) {
+            conds.push(format!("({})", pred));
+        }
+    }
     let mut values: Vec<Value> = Vec::new();
     let mut fts_query: Option<String> = None;
 
@@ -315,7 +374,13 @@ pub fn list_assets_impl(
     let (filter, conds, values, deleted_only, fts_query) = build_filter_conditions(&conn, filter);
 
     let where_sql = conds.join(" AND ");
-    let order = if deleted_only { "deleted_at DESC, id DESC" } else { sort_sql(&filter.sort) };
+    let order = if deleted_only {
+        "deleted_at DESC, id DESC"
+    } else if filter.collection.as_deref() == Some("recent") {
+        "created_at DESC, id DESC"
+    } else {
+        sort_sql(&filter.sort)
+    };
     let limit = filter.limit.unwrap_or(200).clamp(1, max_limit);
     let offset = filter.offset.unwrap_or(0).max(0);
 
@@ -676,6 +741,30 @@ pub fn set_color(
 // ---------------------------------------------------------------------------
 // 资产标签关联
 // ---------------------------------------------------------------------------
+
+/// 隐藏/取消隐藏（只改库标记，不动真实文件；隐藏项不出现在普通视图与搜索）。
+#[tauri::command]
+pub fn set_hidden(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    hidden: bool,
+) -> Result<i64, String> {
+    set_hidden_impl(&state, &ids, hidden)
+}
+
+pub fn set_hidden_impl(state: &AppState, ids: &[i64], hidden: bool) -> Result<i64, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    let mut n = 0i64;
+    for id in ids {
+        n += conn
+            .execute(
+                "UPDATE assets SET hidden = ?1 WHERE id = ?2",
+                params![if hidden { 1i64 } else { 0i64 }, id],
+            )
+            .map_err(|e| e.to_string())? as i64;
+    }
+    Ok(n)
+}
 
 #[tauri::command]
 pub fn add_tags_to_asset(
@@ -2297,5 +2386,50 @@ mod album_tests {
         // 升序
         let buckets = list_time_buckets_impl(&state, AssetFilter { sort: Some("taken_at_asc".into()), ..Default::default() }).unwrap();
         assert_eq!(buckets[0].month, "2026-11");
+    }
+    #[test]
+    fn media_collections_and_hidden_filtering() {
+        let (_conn, lib, ids, _paths) = super::recently_deleted_tests::setup("collections");
+        let state = AppState::new(lib.clone());
+        let conn = db::connect(&state).unwrap();
+        // ids[0] 截屏（文件名标记），ids[1] 全景+自拍 EXIF，ids[2] 动图
+        conn.execute("UPDATE assets SET filename='Screenshot_2026.png', format='png', width=1080, height=2400 WHERE id=?1", params![ids[0]]).unwrap();
+        conn.execute(
+            "UPDATE assets SET width=6000, height=1500, exif='{\"LensModel\":\"front TrueDepth camera\"}' WHERE id=?1",
+            params![ids[1]],
+        ).unwrap();
+        conn.execute("UPDATE assets SET filename='anim.gif', format='gif' WHERE id=?1", params![ids[2]]).unwrap();
+        drop(conn);
+        let total_of = |collection: &str| {
+            list_assets_impl(
+                &state,
+                AssetFilter { collection: Some(collection.into()), ..Default::default() },
+                1000,
+            )
+            .unwrap()
+            .total
+        };
+        assert_eq!(total_of("screenshots"), 1);
+        assert_eq!(total_of("panoramas"), 1);
+        assert_eq!(total_of("selfies"), 1);
+        assert_eq!(total_of("portraits"), 0, "无 EXIF 人像标识应为空集合");
+        assert_eq!(total_of("animated"), 1);
+        assert_eq!(total_of("recent"), 3);
+        // 隐藏 ids[0]：普通列表与搜索排除，已隐藏集合可见
+        assert_eq!(set_hidden_impl(&state, &[ids[0]], true).unwrap(), 1);
+        let all = list_assets_impl(&state, AssetFilter::default(), 1000).unwrap();
+        assert_eq!(all.total, 2);
+        let search = list_assets_impl(
+            &state,
+            AssetFilter { query: Some("Screenshot".into()), ..Default::default() },
+            1000,
+        )
+        .unwrap();
+        assert_eq!(search.total, 0, "隐藏项不应出现在搜索");
+        assert_eq!(total_of("hidden"), 1);
+        assert_eq!(total_of("screenshots"), 0, "隐藏后截屏集合也不再显示");
+        // 取消隐藏恢复
+        assert_eq!(set_hidden_impl(&state, &[ids[0]], false).unwrap(), 1);
+        assert_eq!(list_assets_impl(&state, AssetFilter::default(), 1000).unwrap().total, 3);
     }
 }

@@ -76,6 +76,7 @@ pub fn read_exif(path: &Path) -> (Option<String>, HashMap<String, String>) {
             "Make" | "Model" | "FNumber" | "ExposureTime" | "ISOSpeedRatings"
                 | "FocalLength" | "GPSLatitude" | "GPSLongitude" | "Software"
                 | "ImageWidth" | "ImageLength" | "Orientation" | "DateTimeOriginal" | "DateTime"
+                | "LensModel" | "LensMake" | "UserComment" | "ImageDescription"
         ) {
             out.insert(name, value);
         }

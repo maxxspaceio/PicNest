@@ -15,7 +15,7 @@ import {
   type TimeBucket,
 } from "./lib/api";
 import { Button, ConfirmDialog, Dialog, ErrorBar, Input, Select, Spinner } from "./components/ui";
-import { IconAlbum, IconCopy, IconFolder, IconGrid, IconHeart, IconImage, IconImport, IconMic, IconPlus, IconSearch, IconSettings, IconSliders, IconSparkles, IconTag, IconTrash, IconUser, IconVideo, IconX } from "./components/icons";
+import { IconAlbum, IconClock, IconCopy, IconEyeOff, IconPanorama, IconScreenshot, IconFolder, IconGrid, IconHeart, IconImage, IconImport, IconMic, IconPlay, IconPlus, IconSearch, IconSettings, IconSliders, IconSparkles, IconTag, IconTrash, IconUser, IconVideo, IconX } from "./components/icons";
 import VirtualGrid from "./components/VirtualGrid";
 import DetailPanel from "./components/DetailPanel";
 import BatchBar from "./components/BatchBar";
@@ -41,6 +41,7 @@ type View =
   | { type: "duplicates" }
   | { type: "smart"; folderId: number; name: string }
   | { type: "settings" }
+  | { type: "collection"; key: string; name: string }
   | { type: "recently_deleted" };
 
 const PAGE_LIMIT = 200;
@@ -133,6 +134,8 @@ export default function App() {
   const [menuRenamePattern, setMenuRenamePattern] = useState("{date}_{name}_{n}");
   const [menuDelete, setMenuDelete] = useState<{ ids: number[] } | null>(null);
   const [deleteSmartTarget, setDeleteSmartTarget] = useState<SmartFolder | null>(null);
+  const [hiddenUnlocked, setHiddenUnlocked] = useState(false);
+  const [hiddenConfirmOpen, setHiddenConfirmOpen] = useState(false);
   const [focusedIndex, setFocusedIndex] = useState(0);
   const [gridCell, setGridCell] = useState(() => {
     const v = Number(localStorage.getItem("picnest.gridCell"));
@@ -220,6 +223,9 @@ export default function App() {
           break;
         case "smart":
           f.smart_folder_id = view.folderId;
+          break;
+        case "collection":
+          f.collection = view.key;
           break;
         default:
           break;
@@ -697,6 +703,21 @@ export default function App() {
             } catch (err) { setError(`打开所在文件夹失败：${String(err)}`); }
           },
         },
+        {
+          label: view.type === "collection" && view.key === "hidden" ? `取消隐藏${suffix}` : `隐藏${suffix}`,
+          onClick: async () => {
+            const toHidden = !(view.type === "collection" && view.key === "hidden");
+            try {
+              await api.setHidden(ids, toHidden);
+              setSelectedIds(new Set());
+              await refreshGrid();
+              pushUndo(toHidden ? `已隐藏 ${ids.length} 项` : `已取消隐藏 ${ids.length} 项`, async () => {
+                await api.setHidden(ids, !toHidden);
+                await refreshGrid();
+              });
+            } catch (err) { setError(`隐藏操作失败：${String(err)}`); }
+          },
+        },
         { label: "-" },
         { label: `删除${suffix}`, danger: true, shortcut: "Delete", onClick: () => setMenuDelete({ ids }) },
       ],
@@ -718,6 +739,7 @@ export default function App() {
       case "smart": return `智能文件夹：${view.name}`;
       case "settings": return "设置";
       case "recently_deleted": return "最近删除";
+      case "collection": return view.name;
       default: return "全部";
     }
   };
@@ -780,6 +802,20 @@ export default function App() {
             {navItem(<IconVideo />, "视频", view.type === "videos", () => setView({ type: "videos" }), stats?.videos)}
             {navItem(<IconHeart />, "收藏", view.type === "favorites", () => setView({ type: "favorites" }))}
             {navItem(<IconUser />, "人物", view.type === "persons" || view.type === "person", () => setView({ type: "persons" }), stats?.persons)}
+          </nav>
+
+          <p className={sectionLabel}>媒体类型</p>
+          <nav className="space-y-px">
+            {navItem(<IconScreenshot />, "截屏", view.type === "collection" && view.key === "screenshots", () => setView({ type: "collection", key: "screenshots", name: "截屏" }), stats?.screenshots)}
+            {navItem(<IconUser />, "自拍", view.type === "collection" && view.key === "selfies", () => setView({ type: "collection", key: "selfies", name: "自拍" }), stats?.selfies)}
+            {navItem(<IconImage />, "人像", view.type === "collection" && view.key === "portraits", () => setView({ type: "collection", key: "portraits", name: "人像" }), stats?.portraits)}
+            {navItem(<IconPanorama />, "全景", view.type === "collection" && view.key === "panoramas", () => setView({ type: "collection", key: "panoramas", name: "全景" }), stats?.panoramas)}
+            {navItem(<IconPlay size={14} />, "动图", view.type === "collection" && view.key === "animated", () => setView({ type: "collection", key: "animated", name: "动图" }), stats?.animated)}
+            {navItem(<IconClock />, "最近添加", view.type === "collection" && view.key === "recent", () => setView({ type: "collection", key: "recent", name: "最近添加" }))}
+            {navItem(<IconEyeOff />, "已隐藏", view.type === "collection" && view.key === "hidden", () => {
+              if (hiddenUnlocked) setView({ type: "collection", key: "hidden", name: "已隐藏" });
+              else setHiddenConfirmOpen(true);
+            }, stats?.hidden)}
           </nav>
 
           <p className={sectionLabel}>标签</p>
@@ -1078,7 +1114,20 @@ export default function App() {
               ) : loading ? (
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : (
-                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} onLoadPrev={loadPrev} hasMore={offsetRef.current < total} groupByMonth={groupByMonth} timeBuckets={timeBuckets} onJumpToOffset={jumpToOffset} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)} />
+                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} onLoadPrev={loadPrev} hasMore={offsetRef.current < total} groupByMonth={groupByMonth} timeBuckets={timeBuckets} onJumpToOffset={jumpToOffset} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)}
+                  emptyText={
+                    view.type === "collection"
+                      ? {
+                          screenshots: "暂无截屏。按文件名/路径的 Screenshot、截屏标记，或无相机信息的较大 PNG 自动归入（启发式，可能误判）。",
+                          selfies: "暂无自拍。仅当 EXIF 含前置镜头标识（front/前置/TrueDepth）时自动归入；多数照片不带此信息，所以这里可能一直为空。",
+                          portraits: "暂无人像。仅当 EXIF 含人像模式标识（portrait/人像）时自动归入；无此信息的照片不会被猜测归入。",
+                          panoramas: "暂无全景。宽高比达到 2.5:1 以上的图片会自动归入。",
+                          animated: "暂无动图。GIF 文件会自动归入。",
+                          recent: "暂无素材，导入文件夹后按导入时间显示。",
+                          hidden: "暂无已隐藏素材。右键照片选择「隐藏」后会出现在这里，不会出现在普通视图和搜索中。",
+                        }[view.key] ?? "没有找到素材。"
+                      : undefined
+                  } />
               )}
             </div>
 
@@ -1114,6 +1163,7 @@ export default function App() {
               albums={albums}
               albumContext={view.type === "album" ? { albumId: view.albumId, albumName: view.name } : null}
               onUndoable={pushUndo}
+              hiddenContext={view.type === "collection" && view.key === "hidden"}
             />
           )}
         </main>
@@ -1152,6 +1202,18 @@ export default function App() {
           ))}
         </dl>
       </Dialog>
+      <ConfirmDialog
+        open={hiddenConfirmOpen}
+        title="查看已隐藏"
+        message={<>已隐藏的素材不会出现在普通视图和搜索中。确定要查看吗？（当前版本暂未接入 Windows Hello/密码锁，仅作确认提示。）</>}
+        confirmLabel="查看已隐藏"
+        onCancel={() => setHiddenConfirmOpen(false)}
+        onConfirm={() => {
+          setHiddenUnlocked(true);
+          setHiddenConfirmOpen(false);
+          setView({ type: "collection", key: "hidden", name: "已隐藏" });
+        }}
+      />
       <ContextMenu menu={menu} onClose={() => setMenu(null)} />
       <ConfirmDialog
         open={menuDelete !== null}

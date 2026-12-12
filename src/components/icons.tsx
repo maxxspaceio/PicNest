@@ -43,3 +43,7 @@ export const IconTrash = ({ size = 16, className = "" }: P) => base(size, classN
 export const IconSparkles = ({ size = 16, className = "" }: P) => base(size, className, <><path d="M12 3l1.7 4.6L18 9l-4.3 1.4L12 15l-1.7-4.6L6 9l4.3-1.4Z" /><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8Z" /></>);
 export const IconAlbum = ({ size = 16, className = "" }: P) => base(size, className, <><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 9h18M7 5v14" /></>);
 export const IconMic = ({ size = 16, className = "" }: P) => base(size, className, <><rect x="9" y="2" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 19v3" /></>);
+export const IconEyeOff = ({ size = 16, className = "" }: P) => base(size, className, <><path d="M3 3l18 18" /><path d="M10.6 5.1A9.8 9.8 0 0 1 12 5c7 0 10 7 10 7a17.6 17.6 0 0 1-2.9 3.5M6.6 6.9C3.6 8.7 2 12 2 12s3 7 10 7c1.5 0 2.9-.3 4.1-.9" /><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" /></>);
+export const IconClock = ({ size = 16, className = "" }: P) => base(size, className, <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>);
+export const IconPanorama = ({ size = 16, className = "" }: P) => base(size, className, <><rect x="2" y="7" width="20" height="10" rx="2" /><path d="m7 17 3-4 2.5 3L15 13l3 4" /></>);
+export const IconScreenshot = ({ size = 16, className = "" }: P) => base(size, className, <><rect x="7" y="2" width="10" height="20" rx="2" /><path d="M11 18h2" /></>);
