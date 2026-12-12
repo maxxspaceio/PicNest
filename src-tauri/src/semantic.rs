@@ -26,9 +26,10 @@ pub const CNCLIP_MODEL_URL: &str =
 pub const CNCLIP_VOCAB_URL: &str =
 "https://huggingface.co/Xenova/chinese-clip-vit-base-patch16/resolve/main/vocab.txt";
 
-/// 语义结果最低相似度：真实模型小样本中相关图约 0.35–0.42、无关图约 0.29–0.35，
-/// 取 0.22 作为宽松下限避免漏检，排序仍按相似度，精确命中永远排在前面。
-pub const SEMANTIC_MIN_SCORE: f32 = 0.22;
+/// 语义结果最低相似度：真实模型小样本中相关图约 0.35–0.42、无关图约 0.29–0.35。
+/// 旧值 0.22 会把大量无关图放进结果；取 0.32 卡在无关带上沿，
+/// 相关命中（>=0.35）不受影响，弱相关查询宁可少返回也不刷屏。
+pub const SEMANTIC_MIN_SCORE: f32 = 0.32;
 pub const SEMANTIC_TOP_K: usize = 200;
 const TEXT_MAX_LEN: usize = 52;
 
@@ -253,21 +254,21 @@ for x in v.iter_mut() {
 }
 
 fn preprocess_clip_image(path: &Path) -> Result<Vec<f32>, String> {
-let img = image::ImageReader::open(path)
-.map_err(|e| e.to_string())?
-.with_guessed_format()
-.map_err(|e| e.to_string())?
-.decode()
-.map_err(|e| e.to_string())?
-.to_rgb8();
-let resized = image::imageops::resize(&img, 224, 224, image::imageops::FilterType::CatmullRom);
+let img = crate::orientation::decode_oriented(path)?.to_rgb8();
+// CLIP 标准预处理：短边缩到 224（等比），再中心裁剪 224x224，避免拉伸变形。
+let (w, h) = (img.width(), img.height());
+let scale = 224.0 / w.min(h) as f32;
+let nw = ((w as f32 * scale).round() as u32).max(224);
+let nh = ((h as f32 * scale).round() as u32).max(224);
+let resized = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::CatmullRom);
+let cropped = image::imageops::crop_imm(&resized, (nw - 224) / 2, (nh - 224) / 2, 224, 224).to_image();
 let mean = [0.48145466f32, 0.4578275, 0.40821073];
 let std = [0.26862954f32, 0.26130258, 0.27577711];
 let mut data = Vec::with_capacity(3 * 224 * 224);
 for c in 0..3 {
 for y in 0..224 {
 for x in 0..224 {
-let v = resized.get_pixel(x, y)[c] as f32 / 255.0;
+let v = cropped.get_pixel(x, y)[c] as f32 / 255.0;
 data.push((v - mean[c]) / std[c]);
 }
 }
@@ -319,6 +320,66 @@ let pixels = vec![0f32; 3 * 224 * 224];
 let (mut emb, _) = self.run(ids, attn, pixels)?;
 l2_normalize(&mut emb);
 Ok(emb)
+}
+}
+
+/// 文本向量缓存：同一查询/标签只编码一次（模型文件不变时向量恒定）。
+/// 分类时标签集固定，缓存后每张图只跑图像塔；语义搜索重复查询也受益。
+static TEXT_EMB_CACHE: Mutex<Option<HashMap<String, Vec<f32>>>> = Mutex::new(None);
+
+fn encode_text_cached(engine: &mut ClipEngine, text: &str) -> Result<Vec<f32>, String> {
+if let Ok(guard) = TEXT_EMB_CACHE.lock() {
+if let Some(cache) = guard.as_ref() {
+if let Some(v) = cache.get(text) {
+return Ok(v.clone());
+}
+}
+}
+let emb = engine.encode_text(text)?;
+if let Ok(mut guard) = TEXT_EMB_CACHE.lock() {
+guard.get_or_insert_with(HashMap::new).insert(text.to_string(), emb.clone());
+}
+Ok(emb)
+}
+
+/// zero-shot 标签提示词：CN-CLIP 在中文图文对上训练，
+/// 「一张X的照片」比裸标签更接近训练分布。
+pub fn label_prompt(label: &str) -> String {
+format!("一张{}的照片", label)
+}
+
+/// 真 zero-shot 分类器：复用 Chinese-CLIP 双塔，标签文本向量构造时编码一次并缓存。
+/// 英文 CLIP 导出只有图像塔、做不了文本匹配，故分类统一走 CN-CLIP（中文标签原生）。
+pub struct ZeroShotClassifier {
+engine: ClipEngine,
+labels: Vec<String>,
+text_embs: Vec<Vec<f32>>,
+}
+
+impl ZeroShotClassifier {
+pub fn new(state: &AppState, labels: &[String]) -> Result<Self, String> {
+let mut engine = load_engine(state)?;
+let mut text_embs = Vec::with_capacity(labels.len());
+for label in labels {
+text_embs.push(encode_text_cached(&mut engine, &label_prompt(label))?);
+}
+Ok(Self { engine, labels: labels.to_vec(), text_embs })
+}
+
+pub fn encode_image(&mut self, path: &Path) -> Result<Vec<f32>, String> {
+self.engine.encode_image(path)
+}
+
+/// 对已归一化的图像向量打分，返回按余弦相似度降序的 (标签, 分数)。
+pub fn score_embedding(&self, emb: &[f32]) -> Vec<(String, f32)> {
+let mut scored: Vec<(String, f32)> = self.labels.iter().zip(self.text_embs.iter())
+.map(|(label, text)| {
+let dot: f32 = emb.iter().zip(text.iter()).map(|(a, b)| a * b).sum();
+(label.clone(), dot)
+})
+.collect();
+scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+scored
 }
 }
 
@@ -516,7 +577,7 @@ let mut engine = match load_engine(state) {
 Ok(e) => e,
 Err(e) => { eprintln!("[semantic] load_engine: {}", e); return Vec::new(); }
 };
-let text_emb = match engine.encode_text(query) {
+let text_emb = match encode_text_cached(&mut engine, query) {
 Ok(v) => v,
 Err(e) => { eprintln!("[semantic] encode_text: {}", e); return Vec::new(); }
 };
@@ -572,34 +633,35 @@ assert_eq!(blob_to_embedding(&embedding_to_blob(&emb)), emb);
 }
 
 /// 真实模型验证（默认忽略）：
-/// PICNEST_CLIP_TEST_DIR=<含 cnclip_quantized.onnx/vocab.txt/test_*.png>
+/// PICNEST_MODELS_DIR=/tmp/picnest-models PICNEST_SAMPLES_DIR=/tmp/picnest-samples
 /// cargo test real_semantic -- --ignored --nocapture
 #[test]
 #[ignore]
 fn real_semantic_ranking() {
-let src = std::env::var("PICNEST_CLIP_TEST_DIR").expect("set PICNEST_CLIP_TEST_DIR");
-let src = Path::new(&src);
+let models = std::env::var("PICNEST_MODELS_DIR").unwrap_or_else(|_| "/tmp/picnest-models".into());
+let samples = std::env::var("PICNEST_SAMPLES_DIR").unwrap_or_else(|_| "/tmp/picnest-samples".into());
+let models = Path::new(&models);
+let samples = Path::new(&samples);
 let dir = std::env::temp_dir().join(format!("picnest-clip-real-{}", std::process::id()));
 let _ = std::fs::remove_dir_all(&dir);
 let state = AppState::new(dir.clone());
 std::fs::create_dir_all(state.models_dir()).unwrap();
 #[cfg(unix)]
 {
-std::os::unix::fs::symlink(src.join("cnclip_quantized.onnx"), state.models_dir().join(CNCLIP_MODEL_FILE)).unwrap();
-std::os::unix::fs::symlink(src.join("vocab.txt"), state.models_dir().join(CNCLIP_VOCAB_FILE)).unwrap();
+std::os::unix::fs::symlink(models.join("cnclip.onnx"), state.models_dir().join(CNCLIP_MODEL_FILE)).unwrap();
+std::os::unix::fs::symlink(models.join("cnclip-vocab.txt"), state.models_dir().join(CNCLIP_VOCAB_FILE)).unwrap();
 }
 #[cfg(not(unix))]
 {
-std::fs::copy(src.join("cnclip_quantized.onnx"), state.models_dir().join(CNCLIP_MODEL_FILE)).unwrap();
-std::fs::copy(src.join("vocab.txt"), state.models_dir().join(CNCLIP_VOCAB_FILE)).unwrap();
+std::fs::copy(models.join("cnclip.onnx"), state.models_dir().join(CNCLIP_MODEL_FILE)).unwrap();
+std::fs::copy(models.join("cnclip-vocab.txt"), state.models_dir().join(CNCLIP_VOCAB_FILE)).unwrap();
 }
 db::init_db(&state.db_path).unwrap();
-// 导入四张场景图并建语义索引
-let names = ["test_card.png", "test_sunset.png", "test_doc.png", "test_forest.png"];
+let names = ["bankcard.png", "sunset.png", "document.png", "forest.png"];
 {
 let mut conn = db::connect(&state).unwrap();
 let assets: Vec<db::NewAsset> = names.iter().map(|n| db::NewAsset {
-path: src.join(n).to_string_lossy().to_string(),
+path: samples.join(n).to_string_lossy().to_string(),
 filename: n.to_string(), format: "png".into(), kind: "image".into(),
 size: 1, width: 10, height: 10, duration: 0.0, taken_at: None,
 mtime: 1, sha256: None, phash: None, exif_json: "{}".into(),
@@ -610,18 +672,18 @@ let r = run_semantic_index(&state, None);
 println!("index: {} errors={:?}", r.message, r.errors);
 assert_eq!(r.indexed, 4);
 for (query, expect) in [
-("银行卡", "test_card.png"),
-("海边日落", "test_sunset.png"),
-("一份文档", "test_doc.png"),
-("森林里的树", "test_forest.png"),
+("银行卡", "bankcard.png"),
+("海边日落", "sunset.png"),
+("一份文档", "document.png"),
+("森林里的树", "forest.png"),
 ] {
 let hits = semantic_search(&state, query);
-assert!(!hits.is_empty(), "query {} 无结果", query);
+assert!(!hits.is_empty(), "query {} 无结果（阈值 {}）", query, SEMANTIC_MIN_SCORE);
 let conn = db::connect(&state).unwrap();
 let top_name: String = conn.query_row(
 "SELECT filename FROM assets WHERE id =?1", rusqlite::params![hits[0].0],
 |row| row.get(0)).unwrap();
-println!("{} -> {} ({:.4})", query, top_name, hits[0].1);
+println!("{} -> {} ({:.4}) 共{}条 次名分数 {:?}", query, top_name, hits[0].1, hits.len(), hits.get(1).map(|h| h.1));
 assert_eq!(top_name, expect, "query {}", query);
 }
 }

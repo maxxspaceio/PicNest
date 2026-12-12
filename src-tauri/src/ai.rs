@@ -1,25 +1,49 @@
-//! AI：CLIP 自动分类 + 人脸检测/识别（ONNX Runtime，ort 2.x）。
+//! AI：自动分类（Chinese-CLIP 真 zero-shot）+ 人脸检测/识别（YuNet + SFace，ort 2.x）。
 //!
 //! 诚实原则：
 //! - 模型文件不存在 -> 返回明确的 model_missing / used_model=false，绝不编造结果。
-//! - CLIP：models/clip-vit-b32.onnx 若为单图像编码器（常见的 Xenova/ONNX 导出），
-//!   无法做 zero-shot 文本匹配（没有文本编码器输入），此时先用 ort 真跑一次图像编码
-//!   做模型可用性验证，再用启发式 fallback 分类，并明确标注 fallback=true。
-//!   只有模型同时暴露图像与文本输入时才做真正的 zero-shot 余弦相似分类。
-//! - 人脸：检测模型缺失 -> faces=0；识别模型缺失 -> 只做检测框分组，不做向量聚类。
+//! - 分类复用语义搜索的 Chinese-CLIP 双塔（中文标签原生 zero-shot），不再下载英文
+//!   CLIP：其 ONNX 导出只有图像塔、没有文本塔，根本做不了文本匹配，旧实现只能
+//!   启发式冒充。CN-CLIP 未下载时才走启发式 fallback 并明确标注 fallback=true。
+//! - 人脸：YuNet 检测（640x640 letterbox，BGR 原始像素）+ SFace 识别
+//!   （5 点相似变换对齐 112x112，RGB 原始像素，128 维）。参数按 OpenCV Zoo
+//!   官方实现实测（见 docs/feature-audit 与 ignored 真实模型测试）。
+//! - 重检不破坏人工整理：新检测框与已有的人脸按 IoU 匹配，命中的保留原
+//!   person_id（已命名/合并/拆分/改派都不动），ignored 记录防复活；
+//!   只有全新的人脸才走质心聚类。检测失败不标 faces_checked、不动旧记录。
 
 use crate::db::{self, Asset};
 use crate::AppState;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_LABELS: &[&str] = &[
     "风景", "人像", "美食", "建筑", "截图", "文档", "动物", "夜景", "植物", "车辆",
 ];
 
-pub const CLIP_MODEL_FILE: &str = "clip-vit-b32.onnx";
+/// 分类模型文件 = Chinese-CLIP（与语义搜索共用同一文件）。
+/// index_queue 用 clip_model_path 判断分类模型是否就绪，故此常量指向 cnclip。
+pub const CLIP_MODEL_FILE: &str = crate::semantic::CNCLIP_MODEL_FILE;
+/// 旧英文 CLIP 单塔模型（已退役，仅用于状态文案提示可删除）。
+pub const LEGACY_CLIP_MODEL_FILE: &str = "clip-vit-b32.onnx";
 pub const FACE_DET_MODEL_FILE: &str = "face-det.onnx";
-pub const FACE_REC_MODEL_FILE: &str = "face-rec.onnx";
+pub const FACE_REC_MODEL_FILE: &str = "face-rec-sface.onnx";
+
+pub const YUNET_INPUT_SIZE: u32 = 640;
+pub const YUNET_CONF_THRESHOLD: f32 = 0.6;
+pub const YUNET_NMS_IOU: f32 = 0.3;
+/// SFace 余弦聚类阈值：官方同人判定 0.363，取 0.4 略严，减少误合并。
+pub const FACE_CLUSTER_THRESHOLD: f32 = 0.4;
+pub const SFACE_EMBEDDING_DIM: usize = 128;
+/// SFace 112x112 对齐模板（右眼/左眼/鼻/右嘴/左嘴），OpenCV FaceRecognizerSF 同款。
+pub const SFACE_TEMPLATE: [(f32, f32); 5] = [
+    (38.2946, 51.6963),
+    (73.5318, 51.5014),
+    (56.0252, 71.7366),
+    (41.5493, 92.3655),
+    (70.7299, 92.2041),
+];
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ClassifyResult {
@@ -49,8 +73,10 @@ pub fn face_rec_model_path(state: &AppState) -> PathBuf {
 }
 
 /// AI 状态：模型是否存在 + ffmpeg 是否可用。
+/// clip_available = Chinese-CLIP 模型+词表齐全（分类 zero-shot 就绪）；
+/// face_available = YuNet 检测 + SFace 识别两件套齐全。
 pub fn ai_status(state: &AppState) -> db::AiStatus {
-    let clip = clip_model_path(state);
+    let (cnclip, vocab) = crate::semantic::cnclip_paths(state);
     let face_det = face_det_model_path(state);
     let face_rec = face_rec_model_path(state);
     let ffmpeg_available = std::process::Command::new("ffprobe")
@@ -58,29 +84,28 @@ pub fn ai_status(state: &AppState) -> db::AiStatus {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
-    let clip_available = clip.exists();
-    let face_available = face_det.exists();
+    let clip_available = cnclip.exists() && vocab.exists();
+    let face_available = face_det.exists() && face_rec.exists();
     let mut note = String::new();
+    let mut push_note = |s: &str| {
+        if !note.is_empty() {
+            note.push(' ');
+        }
+        note.push_str(s);
+    };
     if !clip_available {
-        note.push_str("CLIP 模型未下载（models/clip-vit-b32.onnx）；分类将使用启发式 fallback。");
+        push_note("Chinese-CLIP 模型未下载（分类与语义搜索共用，约 190.8MB）；分类将使用启发式 fallback。");
     }
-    if !face_available {
-        if !note.is_empty() {
-            note.push(' ');
-        }
-        note.push_str("人脸检测模型未下载（models/face-det.onnx）。");
+    if state.models_dir().join(LEGACY_CLIP_MODEL_FILE).exists() {
+        push_note("检测到旧英文 CLIP 模型 clip-vit-b32.onnx（单图像塔、无法 zero-shot），已不再使用，可手动删除释放空间。");
     }
-    if !face_rec.exists() {
-        if !note.is_empty() {
-            note.push(' ');
-        }
-        note.push_str("人脸识别模型未下载（models/face-rec.onnx）；有人脸检测时只做检测框分组。");
+    if !face_det.exists() {
+        push_note("人脸检测模型未下载（models/face-det.onnx，YuNet）。");
+    } else if !face_rec.exists() {
+        push_note("人脸识别模型未下载（models/face-rec-sface.onnx，SFace）；只能检测人脸框、无法按人物聚类，点「下载」补齐两件套。");
     }
     if !ffmpeg_available {
-        if !note.is_empty() {
-            note.push(' ');
-        }
-        note.push_str("未找到 ffprobe/ffmpeg，视频元数据与首帧缩略图不可用。");
+        push_note("未找到 ffprobe/ffmpeg，视频元数据与首帧缩略图不可用。");
     }
     if note.is_empty() {
         note.push_str("模型齐全。");
@@ -88,8 +113,8 @@ pub fn ai_status(state: &AppState) -> db::AiStatus {
     db::AiStatus {
         clip_available,
         face_available,
-        clip_path: clip_available.then(|| clip.to_string_lossy().to_string()),
-        face_path: face_available.then(|| face_det.to_string_lossy().to_string()),
+        clip_path: clip_available.then(|| cnclip.to_string_lossy().to_string()),
+        face_path: face_det.exists().then(|| face_det.to_string_lossy().to_string()),
         ffmpeg_available,
         models_dir: state.models_dir().to_string_lossy().to_string(),
         note,
@@ -117,62 +142,6 @@ pub fn save_ai_labels(state: &AppState, labels: &[String]) -> Result<(), String>
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// ort 推理
-// ---------------------------------------------------------------------------
-
-/// 图像预处理：resize 到 size x size，CHW，ImageNet 归一化。
-fn preprocess_image(path: &Path, size: u32) -> Result<Vec<f32>, String> {
-    let img = image::ImageReader::open(path)
-        .map_err(|e| e.to_string())?
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .decode()
-        .map_err(|e| e.to_string())?;
-    let rgb = img
-        .resize_exact(size, size, image::imageops::FilterType::Triangle)
-        .to_rgb8();
-    let mean = [0.485f32, 0.456, 0.406];
-    let std = [0.229f32, 0.224, 0.225];
-    let mut data = Vec::with_capacity(3 * size as usize * size as usize);
-    for c in 0..3 {
-        for y in 0..size {
-            for x in 0..size {
-                let v = rgb.get_pixel(x, y)[c] as f32 / 255.0;
-                data.push((v - mean[c]) / std[c]);
-            }
-        }
-    }
-    Ok(data)
-}
-
-/// 用 ort 跑一次图像编码：返回输出 embedding（展平）。
-/// 输入名取模型的第一个输入；输出取第一个输出张量。
-fn run_image_encoder(
-    session: &mut ort::session::Session,
-    img_path: &Path,
-    size: u32,
-) -> Result<Vec<f32>, String> {
-    let data = preprocess_image(img_path, size)?;
-    let n = size as usize;
-    let array = ndarray::Array::from_shape_vec((1, 3, n, n), data)
-        .map_err(|e| format!("构造输入张量失败: {}", e))?;
-    let input_name = session
-        .inputs()
-        .first()
-        .map(|o| o.name().to_string())
-        .ok_or("模型没有输入")?;
-    let tensor =
-        ort::value::Tensor::from_array(array).map_err(|e| format!("Tensor 构造失败: {}", e))?;
-    let outputs = session
-        .run(ort::inputs![input_name.as_str() => tensor])
-        .map_err(|e| format!("ONNX 推理失败: {}", e))?;
-    let (_shape, data) = outputs[0]
-        .try_extract_tensor::<f32>()
-        .map_err(|e| format!("提取输出失败: {}", e))?;
-    Ok(data.to_vec())
-}
-
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -194,6 +163,42 @@ fn l2_normalize(v: &mut [f32]) {
             *x /= n;
         }
     }
+}
+
+fn load_session(path: &Path) -> Result<ort::session::Session, String> {
+    let env = crate::ort_env()?;
+    ort::session::Session::builder(env)
+        .and_then(|mut b| b.commit_from_file(path))
+        .map_err(|e| format!("模型加载失败（{}）: {}", path.display(), e))
+}
+
+/// 单输入模型推理：返回全部输出（name -> 展平数据）。
+fn run_session(
+    session: &mut ort::session::Session,
+    shape: (usize, usize, usize, usize),
+    data: Vec<f32>,
+) -> Result<HashMap<String, Vec<f32>>, String> {
+    let array = ndarray::Array::from_shape_vec(shape, data)
+        .map_err(|e| format!("构造输入张量失败: {}", e))?;
+    let input_name = session
+        .inputs()
+        .first()
+        .map(|o| o.name().to_string())
+        .ok_or("模型没有输入")?;
+    let out_names: Vec<String> = session.outputs().iter().map(|o| o.name().to_string()).collect();
+    let tensor =
+        ort::value::Tensor::from_array(array).map_err(|e| format!("Tensor 构造失败: {}", e))?;
+    let outputs = session
+        .run(ort::inputs![input_name.as_str() => tensor])
+        .map_err(|e| format!("ONNX 推理失败: {}", e))?;
+    let mut map = HashMap::new();
+    for (i, name) in out_names.iter().enumerate() {
+        let (_shape, data) = outputs[i]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("提取输出 {} 失败: {}", name, e))?;
+        map.insert(name.clone(), data.to_vec());
+    }
+    Ok(map)
 }
 
 // ---------------------------------------------------------------------------
@@ -266,7 +271,22 @@ pub fn heuristic_labels(asset: &Asset, labels: &[String]) -> Vec<String> {
     out
 }
 
-/// 分类入口：有 CLIP 且能做 zero-shot 时真跑，否则启发式 fallback。
+/// zero-shot 标签挑选：top1 必选；top2 与 top1 分差 <= 0.02 时一并给出（至多 2 个）。
+fn pick_zero_shot_labels(scored: &[(String, f32)]) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some((label, top)) = scored.first() {
+        out.push(label.clone());
+        if let Some((label2, score2)) = scored.get(1) {
+            if top - score2 <= 0.02 {
+                out.push(label2.clone());
+            }
+        }
+    }
+    out
+}
+
+/// 分类入口：Chinese-CLIP 可用时真 zero-shot（中文标签提示词匹配），
+/// 否则启发式 fallback 并如实说明。视频无图像塔输入，始终启发式。
 pub fn classify_assets(state: &AppState, ids: Option<Vec<i64>>) -> ClassifyResult {
     let labels = load_ai_labels(state);
     let conn = match db::connect(state) {
@@ -280,13 +300,14 @@ pub fn classify_assets(state: &AppState, ids: Option<Vec<i64>>) -> ClassifyResul
             }
         }
     };
-    // 取目标资产（图片优先；视频也参与启发式分类）
     let assets: Vec<Asset> = match &ids {
         Some(list) => {
             let mut out = Vec::new();
             for id in list {
                 if let Ok(Some(a)) = db::get_asset_by_id(&conn, *id) {
-                    if a.deleted_at.is_none() { out.push(a); }
+                    if a.deleted_at.is_none() {
+                        out.push(a);
+                    }
                 }
             }
             out
@@ -321,58 +342,61 @@ pub fn classify_assets(state: &AppState, ids: Option<Vec<i64>>) -> ClassifyResul
         }
     };
 
-    // CLIP 可用性验证：模型存在时用 ort 真加载并跑一次图像编码。
-    // 单图像编码器模型没有文本输入，做不了 zero-shot -> 仍走 fallback 并如实说明。
-    let clip_path = clip_model_path(state);
-    let mut clip_verified = false;
-    let mut clip_note = String::new();
-    if clip_path.exists() {
-        match crate::ort_env() {
-            Ok(env) => match ort::session::Session::builder(env) {
-                Ok(mut builder) => match builder.commit_from_file(&clip_path) {
-                    Ok(mut session) => {
-                        let has_text_input = session.inputs().iter().any(|o| {
-                            let n = o.name().to_lowercase();
-                            n.contains("text") || n.contains("input_ids") || n.contains("token")
-                        });
-                    if has_text_input {
-                        clip_note = "CLIP 模型含文本输入，但本版本未内置 CLIP 分词器，无法做可信的 zero-shot 文本编码；已用启发式分类。".to_string();
-                    } else if let Some(first) = assets.first() {
-                        match run_image_encoder(&mut session, Path::new(&first.path), 224) {
-                            Ok(emb) => {
-                                clip_verified = true;
-                                clip_note = format!(
-                                    "CLIP 模型已加载并完成一次图像编码验证（embedding 维数 {}），但该模型为单图像编码器、无文本编码器，无法做 zero-shot 文本匹配；已用启发式分类。",
-                                    emb.len()
-                                );
-                            }
-                            Err(e) => {
-                                clip_note = format!("CLIP 模型加载成功但推理失败（{}）；已用启发式分类。", e);
-                            }
-                        }
-                    } else {
-                        clip_note = "CLIP 模型已加载，但库中没有可分类的资产。".to_string();
-                    }
-                    }
-                    Err(e) => {
-                        clip_note = format!("CLIP 模型加载失败（{}）；已用启发式分类。", e);
-                    }
-                },
-                Err(e) => {
-                    clip_note = format!("创建 ONNX 会话失败（{}）；已用启发式分类。", e);
-                }
-            },
-            Err(e) => {
-                clip_note = format!("创建 ONNX 环境失败（{}）；已用启发式分类。", e);
+    // 已有语义索引向量可直接复用打分，免重复跑图像塔
+    let mut existing_emb: HashMap<i64, Vec<f32>> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, clip_embedding FROM assets WHERE clip_embedding IS NOT NULL AND deleted_at IS NULL",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        }) {
+            for row in rows.flatten() {
+                existing_emb.insert(row.0, crate::semantic::blob_to_embedding(&row.1));
             }
         }
     }
-    let _ = clip_verified;
 
-    // 启发式分类并写回 ai_tags
+    let mut classifier = match crate::semantic::ZeroShotClassifier::new(state, &labels) {
+        Ok(c) => Some(c),
+        Err(_) => None,
+    };
+    let model_ready = classifier.is_some();
+
     let mut classified = 0i64;
+    let mut zero_shot_count = 0i64;
+    let mut heuristic_count = 0i64;
     for asset in &assets {
-        let tags = heuristic_labels(asset, &labels);
+        let mut tags: Vec<String> = Vec::new();
+        if asset.kind == "image" {
+            if let Some(clf) = classifier.as_mut() {
+                let emb = match existing_emb.get(&asset.id) {
+                    Some(e) if !e.is_empty() => Some(e.clone()),
+                    _ => match clf.encode_image(Path::new(&asset.path)) {
+                        Ok(e) => {
+                            // 顺手回填语义索引，语义搜索可直接用
+                            let _ = conn.execute(
+                                "UPDATE assets SET clip_embedding = ?1 WHERE id = ?2 AND clip_embedding IS NULL",
+                                rusqlite::params![crate::semantic::embedding_to_blob(&e), asset.id],
+                            );
+                            Some(e)
+                        }
+                        Err(_) => None,
+                    },
+                };
+                if let Some(emb) = emb {
+                    tags = pick_zero_shot_labels(&clf.score_embedding(&emb));
+                    if !tags.is_empty() {
+                        zero_shot_count += 1;
+                    }
+                }
+            }
+        }
+        if tags.is_empty() {
+            tags = heuristic_labels(asset, &labels);
+            if !tags.is_empty() {
+                heuristic_count += 1;
+            }
+        }
         if tags.is_empty() {
             continue;
         }
@@ -387,69 +411,306 @@ pub fn classify_assets(state: &AppState, ids: Option<Vec<i64>>) -> ClassifyResul
             classified += 1;
         }
     }
-    let message = if clip_path.exists() {
-        clip_note
+    if zero_shot_count > 0 {
+        crate::semantic::invalidate_embedding_cache();
+    }
+    let legacy = state.models_dir().join(LEGACY_CLIP_MODEL_FILE).exists();
+    let (used_clip, fallback, message) = if zero_shot_count > 0 {
+        (
+            true,
+            false,
+            format!(
+                "Chinese-CLIP zero-shot 分类 {} 张{}。",
+                zero_shot_count,
+                if heuristic_count > 0 {
+                    format!("，另 {} 项为启发式（视频或图片解码失败）", heuristic_count)
+                } else {
+                    String::new()
+                }
+            ),
+        )
+    } else if model_ready {
+        (
+            false,
+            true,
+            "Chinese-CLIP 模型可用，但没有可 zero-shot 分类的图片（可能全是视频或解码失败）；已用启发式分类。".to_string(),
+        )
+    } else if legacy {
+        (
+            false,
+            true,
+            "Chinese-CLIP 模型未下载（model_missing）；旧英文 CLIP 为单图像塔、无文本塔，无法 zero-shot，已用启发式分类（fallback=true）。下载 Chinese-CLIP 后可真 zero-shot 分类。".to_string(),
+        )
     } else {
-        format!(
-            "CLIP 模型未下载（model_missing：{}），已用启发式分类（文件名/EXIF/尺寸/长宽比），fallback=true。",
-            clip_path.display()
+        (
+            false,
+            true,
+            "Chinese-CLIP 模型未下载（model_missing），已用启发式分类（文件名/EXIF/尺寸/长宽比），fallback=true。".to_string(),
         )
     };
     ClassifyResult {
         classified,
-        used_clip: false,
-        fallback: true,
+        used_clip,
+        fallback,
         message,
     }
 }
 
 // ---------------------------------------------------------------------------
-// 人脸检测 + 识别 + 聚类
+// YuNet 人脸检测
 // ---------------------------------------------------------------------------
 
-/// 解析检测输出：按行长 15（YuNet）/ 7 / 5 尝试，每行 [x, y, w, h, score, ...]。
-/// 坐标可能是像素或归一化值；统一归一化为 0..1 的 {x,y,w,h}。
-fn parse_boxes(data: &[f32], img_w: i64, img_h: i64) -> Vec<(String, f64)> {
-    let row_len = if !data.is_empty() && data.len() % 15 == 0 {
-        15
-    } else if !data.is_empty() && data.len() % 7 == 0 {
-        7
-    } else if !data.is_empty() && data.len() % 5 == 0 {
-        5
-    } else {
-        return Vec::new();
-    };
-    let w = img_w.max(1) as f32;
-    let h = img_h.max(1) as f32;
-    let mut out = Vec::new();
-    for row in data.chunks_exact(row_len) {
-        let score = row[4] as f64;
-        if score < 0.5 {
-            continue;
+#[derive(Clone, Debug)]
+pub struct DetectedFace {
+    /// 原图（EXIF 摆正后）像素坐标
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub score: f32,
+    /// 右眼/左眼/鼻/右嘴/左嘴，原图坐标
+    pub landmarks: [(f32, f32); 5],
+}
+
+/// YuNet 预处理：等比缩放 + 黑边 letterbox 到 640x640，BGR、原始 0-255 f32、无归一化。
+/// 返回 (CHW 数据, scale, pad_x, pad_y)，坐标映射回原图：(v - pad) / scale。
+fn yunet_letterbox(img: &image::RgbImage) -> (Vec<f32>, f32, f32, f32) {
+    let size = YUNET_INPUT_SIZE;
+    let (w, h) = (img.width(), img.height());
+    let scale = (size as f32 / w as f32).min(size as f32 / h as f32);
+    let nw = ((w as f32 * scale).round() as u32).clamp(1, size);
+    let nh = ((h as f32 * scale).round() as u32).clamp(1, size);
+    let resized = image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle);
+    let pad_x = (size - nw) / 2;
+    let pad_y = (size - nh) / 2;
+    let n = size as usize;
+    let mut data = vec![0f32; 3 * n * n];
+    for y in 0..nh {
+        for x in 0..nw {
+            let px = resized.get_pixel(x, y);
+            let dx = (x + pad_x) as usize;
+            let dy = (y + pad_y) as usize;
+            // BGR 通道序
+            data[dy * n + dx] = px[2] as f32;
+            data[n * n + dy * n + dx] = px[1] as f32;
+            data[2 * n * n + dy * n + dx] = px[0] as f32;
         }
-        let (mut x, mut y, mut bw, mut bh) = (row[0], row[1], row[2], row[3]);
-        // 若 w/h 看起来像右下角坐标（x2>x 且 y2>y），转为宽高
-        if bw > x && bh > y && bw <= w.max(1.0) * 2.0 && bh <= h.max(1.0) * 2.0 && row_len != 15 {
-            bw -= x;
-            bh -= y;
-        }
-        // 像素 -> 归一化
-        if x > 1.0 || y > 1.0 || bw > 1.0 || bh > 1.0 {
-            x /= w;
-            y /= h;
-            bw /= w;
-            bh /= h;
-        }
-        if bw <= 0.0 || bh <= 0.0 || x < 0.0 || y < 0.0 || x >= 1.0 || y >= 1.0 {
-            continue;
-        }
-        let bbox = serde_json::json!({
-            "x": x, "y": y, "w": bw, "h": bh,
-        })
-        .to_string();
-        out.push((bbox, score));
     }
-    out
+    (data, scale, pad_x as f32, pad_y as f32)
+}
+
+fn box_iou(a: &DetectedFace, b: &DetectedFace) -> f32 {
+    let x1 = a.x.max(b.x);
+    let y1 = a.y.max(b.y);
+    let x2 = (a.x + a.w).min(b.x + b.w);
+    let y2 = (a.y + a.h).min(b.y + b.h);
+    if x2 <= x1 || y2 <= y1 {
+        return 0.0;
+    }
+    let inter = (x2 - x1) * (y2 - y1);
+    let union = a.w * a.h + b.w * b.h - inter;
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+fn nms(mut faces: Vec<DetectedFace>, iou_threshold: f32) -> Vec<DetectedFace> {
+    faces.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    let mut kept: Vec<DetectedFace> = Vec::new();
+    for face in faces {
+        if kept.iter().all(|k| box_iou(k, &face) <= iou_threshold) {
+            kept.push(face);
+        }
+    }
+    kept
+}
+
+/// 解码 YuNet 12 输出（cls/obj/bbox/kps × stride 8/16/32），公式同 OpenCV face_detect.cpp：
+/// score = sqrt(clamp(cls) * clamp(obj))；cx = (col + bbox0) * s；w = exp(bbox2) * s；
+/// 关键点 (col + kps[2i]) * s。坐标经 letterbox 逆映射回原图。
+fn decode_yunet(
+    outputs: &HashMap<String, Vec<f32>>,
+    scale: f32,
+    pad_x: f32,
+    pad_y: f32,
+    img_w: u32,
+    img_h: u32,
+) -> Result<Vec<DetectedFace>, String> {
+    let mut faces = Vec::new();
+    for stride in [8usize, 16, 32] {
+        let get = |kind: &str| -> Result<&Vec<f32>, String> {
+            outputs
+                .get(&format!("{}_{}", kind, stride))
+                .ok_or_else(|| format!("YuNet 输出缺失 {}_{}（模型文件可能不对）", kind, stride))
+        };
+        let cls = get("cls")?;
+        let obj = get("obj")?;
+        let bbox = get("bbox")?;
+        let kps = get("kps")?;
+        let cols = YUNET_INPUT_SIZE as usize / stride;
+        let cells = cols * cols;
+        if cls.len() < cells || obj.len() < cells || bbox.len() < cells * 4 || kps.len() < cells * 10 {
+            return Err(format!("YuNet stride {} 输出尺寸异常", stride));
+        }
+        let s = stride as f32;
+        for idx in 0..cells {
+            let score = (cls[idx].clamp(0.0, 1.0) * obj[idx].clamp(0.0, 1.0)).sqrt();
+            if score < YUNET_CONF_THRESHOLD {
+                continue;
+            }
+            let col = (idx % cols) as f32;
+            let row = (idx / cols) as f32;
+            let b = &bbox[idx * 4..idx * 4 + 4];
+            let cx = (col + b[0]) * s;
+            let cy = (row + b[1]) * s;
+            let w = b[2].exp() * s;
+            let h = b[3].exp() * s;
+            let mut landmarks = [(0f32, 0f32); 5];
+            for i in 0..5 {
+                let kx = (col + kps[idx * 10 + i * 2]) * s;
+                let ky = (row + kps[idx * 10 + i * 2 + 1]) * s;
+                landmarks[i] = ((kx - pad_x) / scale, (ky - pad_y) / scale);
+            }
+            let x = ((cx - w / 2.0) - pad_x) / scale;
+            let y = ((cy - h / 2.0) - pad_y) / scale;
+            let w = w / scale;
+            let h = h / scale;
+            if w <= 1.0 || h <= 1.0 {
+                continue;
+            }
+            // 裁到图像范围内（框可部分出界，关键点保留原值供对齐）
+            let x0 = x.clamp(0.0, img_w as f32);
+            let y0 = y.clamp(0.0, img_h as f32);
+            let x1 = (x + w).clamp(0.0, img_w as f32);
+            let y1 = (y + h).clamp(0.0, img_h as f32);
+            if x1 - x0 <= 1.0 || y1 - y0 <= 1.0 {
+                continue;
+            }
+            faces.push(DetectedFace {
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+                score,
+                landmarks,
+            });
+        }
+    }
+    Ok(nms(faces, YUNET_NMS_IOU))
+}
+
+fn detect_in_image(
+    session: &mut ort::session::Session,
+    img: &image::RgbImage,
+) -> Result<Vec<DetectedFace>, String> {
+    let (data, scale, pad_x, pad_y) = yunet_letterbox(img);
+    let n = YUNET_INPUT_SIZE as usize;
+    let outputs = run_session(session, (1, 3, n, n), data)?;
+    decode_yunet(&outputs, scale, pad_x, pad_y, img.width(), img.height())
+}
+
+// ---------------------------------------------------------------------------
+// SFace 人脸识别：5 点相似变换对齐 + 128 维向量
+// ---------------------------------------------------------------------------
+
+/// 相似变换（Umeyama / estimateAffinePartial2D 等效）：
+/// x' = a*x - b*y + tx；y' = b*x + a*y + ty。返回 [a, b, tx, ty]。
+fn similarity_transform(src: &[(f32, f32); 5], dst: &[(f32, f32); 5]) -> Option<[f32; 4]> {
+    let n = 5.0f32;
+    let (mut msx, mut msy, mut mdx, mut mdy) = (0f32, 0f32, 0f32, 0f32);
+    for i in 0..5 {
+        msx += src[i].0;
+        msy += src[i].1;
+        mdx += dst[i].0;
+        mdy += dst[i].1;
+    }
+    msx /= n;
+    msy /= n;
+    mdx /= n;
+    mdy /= n;
+    // a + i*b = Σ (dst-cd)·conj(src-cs) / Σ |src-cs|²
+    let (mut num_re, mut num_im, mut den) = (0f32, 0f32, 0f32);
+    for i in 0..5 {
+        let (sx, sy) = (src[i].0 - msx, src[i].1 - msy);
+        let (dx, dy) = (dst[i].0 - mdx, dst[i].1 - mdy);
+        num_re += dx * sx + dy * sy;
+        num_im += dy * sx - dx * sy;
+        den += sx * sx + sy * sy;
+    }
+    if den <= f32::EPSILON {
+        return None;
+    }
+    let a = num_re / den;
+    let b = num_im / den;
+    let tx = mdx - (a * msx - b * msy);
+    let ty = mdy - (b * msx + a * msy);
+    Some([a, b, tx, ty])
+}
+
+/// 按关键点对齐裁剪到 112x112：逆映射 + 双线性采样，RGB 原始 0-255，CHW。
+fn align_face(img: &image::RgbImage, landmarks: &[(f32, f32); 5]) -> Result<Vec<f32>, String> {
+    let [a, b, tx, ty] = similarity_transform(landmarks, &SFACE_TEMPLATE)
+        .ok_or("人脸关键点退化，无法对齐")?;
+    let det = a * a + b * b;
+    if det <= f32::EPSILON {
+        return Err("人脸对齐变换退化".into());
+    }
+    // 逆变换：src = R^T (dst - t) / det，其中 R = [[a,-b],[b,a]]
+    let (iw, ih) = (img.width() as f32, img.height() as f32);
+    let size = 112usize;
+    let mut data = vec![0f32; 3 * size * size];
+    for dy in 0..size {
+        for dx in 0..size {
+            let (ux, uy) = (dx as f32 - tx, dy as f32 - ty);
+            let sx = (a * ux + b * uy) / det;
+            let sy = (-b * ux + a * uy) / det;
+            if sx < 0.0 || sy < 0.0 || sx > iw - 1.0 || sy > ih - 1.0 {
+                continue; // 界外填 0
+            }
+            let x0 = sx.floor();
+            let y0 = sy.floor();
+            let x1 = (x0 + 1.0).min(iw - 1.0);
+            let y1 = (y0 + 1.0).min(ih - 1.0);
+            let fx = sx - x0;
+            let fy = sy - y0;
+            for c in 0..3 {
+                let p00 = img.get_pixel(x0 as u32, y0 as u32)[c] as f32;
+                let p10 = img.get_pixel(x1 as u32, y0 as u32)[c] as f32;
+                let p01 = img.get_pixel(x0 as u32, y1 as u32)[c] as f32;
+                let p11 = img.get_pixel(x1 as u32, y1 as u32)[c] as f32;
+                let v = p00 * (1.0 - fx) * (1.0 - fy)
+                    + p10 * fx * (1.0 - fy)
+                    + p01 * (1.0 - fx) * fy
+                    + p11 * fx * fy;
+                data[c * size * size + dy * size + dx] = v;
+            }
+        }
+    }
+    Ok(data)
+}
+
+fn sface_embedding(
+    session: &mut ort::session::Session,
+    img: &image::RgbImage,
+    landmarks: &[(f32, f32); 5],
+) -> Result<Vec<f32>, String> {
+    let data = align_face(img, landmarks)?;
+    let outputs = run_session(session, (1, 3, 112, 112), data)?;
+    let mut emb = outputs
+        .into_values()
+        .next()
+        .ok_or("SFace 无输出")?;
+    if emb.len() != SFACE_EMBEDDING_DIM {
+        return Err(format!(
+            "SFace 输出维数 {} != {}（模型文件可能不对）",
+            emb.len(),
+            SFACE_EMBEDDING_DIM
+        ));
+    }
+    l2_normalize(&mut emb);
+    Ok(emb)
 }
 
 fn embedding_to_blob(emb: &[f32]) -> Vec<u8> {
@@ -466,6 +727,9 @@ fn blob_to_embedding(blob: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// 人工整理保护：ignored 防复活 + 匹配式重检 + 质心聚类
+// ---------------------------------------------------------------------------
 
 /// 用户人工移除（ignored）的人脸记录：重跑检测时用于防复活。
 #[derive(Clone, Debug)]
@@ -484,12 +748,20 @@ pub fn bbox_iou(a: &str, b: &str) -> f64 {
     let (Some((ax, ay, aw, ah)), Some((bx, by, bw, bh))) = (bbox_xywh(a), bbox_xywh(b)) else {
         return 0.0;
     };
-    let x1 = ax.max(bx); let y1 = ay.max(by);
-    let x2 = (ax + aw).min(bx + bw); let y2 = (ay + ah).min(by + bh);
-    if x2 <= x1 || y2 <= y1 { return 0.0; }
+    let x1 = ax.max(bx);
+    let y1 = ay.max(by);
+    let x2 = (ax + aw).min(bx + bw);
+    let y2 = (ay + ah).min(by + bh);
+    if x2 <= x1 || y2 <= y1 {
+        return 0.0;
+    }
     let inter = (x2 - x1) * (y2 - y1);
     let union = aw * ah + bw * bh - inter;
-    if union <= 0.0 { 0.0 } else { inter / union }
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
 }
 
 /// 新检测到的人脸是否应跳过（用户已人工移除过同一张脸）：
@@ -537,6 +809,272 @@ pub fn load_ignored_faces(conn: &rusqlite::Connection, asset_id: i64) -> Vec<Ign
     out
 }
 
+/// 一张新检测到的人脸（bbox 为归一化 JSON；embedding 为空 = 无识别模型/识别失败）。
+#[derive(Clone, Debug)]
+pub struct NewFace {
+    pub bbox: String,
+    pub confidence: f64,
+    pub embedding: Vec<f32>,
+}
+
+struct PersonCluster {
+    person_id: i64,
+    /// 成员向量之和；质心方向 = sum 归一化（余弦与归一化质心等价）
+    sum: Vec<f32>,
+    count: usize,
+}
+
+/// 聚类状态：现有人物的质心（仅 128 维 SFace 向量参与；旧整图向量维数不符自动排除）。
+pub struct ClusterState {
+    persons: Vec<PersonCluster>,
+    next_person_no: i64,
+}
+
+impl ClusterState {
+    pub fn load(conn: &rusqlite::Connection) -> Self {
+        let mut persons: Vec<PersonCluster> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT f.person_id, f.embedding FROM faces f JOIN assets a ON a.id = f.asset_id \
+             WHERE f.person_id IS NOT NULL AND f.embedding IS NOT NULL AND f.ignored = 0 \
+             AND a.deleted_at IS NULL",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    let emb = blob_to_embedding(&row.1);
+                    if emb.len() != SFACE_EMBEDDING_DIM {
+                        continue;
+                    }
+                    match persons.iter_mut().find(|p| p.person_id == row.0) {
+                        Some(p) => {
+                            for (s, v) in p.sum.iter_mut().zip(emb.iter()) {
+                                *s += v;
+                            }
+                            p.count += 1;
+                        }
+                        None => persons.push(PersonCluster {
+                            person_id: row.0,
+                            sum: emb,
+                            count: 1,
+                        }),
+                    }
+                }
+            }
+        }
+        let next_person_no = conn
+            .query_row("SELECT COUNT(*) FROM persons", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            + 1;
+        Self {
+            persons,
+            next_person_no,
+        }
+    }
+
+    /// 与各人物质心的最佳余弦（不落库、不新建）。
+    fn best_match(&self, emb: &[f32]) -> Option<(i64, f32)> {
+        if emb.len() != SFACE_EMBEDDING_DIM {
+            return None;
+        }
+        let mut best: Option<(i64, f32)> = None;
+        for p in &self.persons {
+            let sim = cosine(emb, &p.sum);
+            if best.map(|(_, s)| sim > s).unwrap_or(true) {
+                best = Some((p.person_id, sim));
+            }
+        }
+        best
+    }
+
+    /// 把向量计入某人物质心（新建人物时先建行）。
+    fn absorb(&mut self, conn: &rusqlite::Connection, person_id: Option<i64>, emb: &[f32]) -> Option<i64> {
+        let pid = match person_id {
+            Some(pid) => pid,
+            None => {
+                let name = format!("人物{}", self.next_person_no);
+                self.next_person_no += 1;
+                conn.execute("INSERT INTO persons (name) VALUES (?1)", rusqlite::params![name])
+                    .ok()?;
+                conn.last_insert_rowid()
+            }
+        };
+        if emb.len() == SFACE_EMBEDDING_DIM {
+            match self.persons.iter_mut().find(|p| p.person_id == pid) {
+                Some(p) => {
+                    for (s, v) in p.sum.iter_mut().zip(emb.iter()) {
+                        *s += v;
+                    }
+                    p.count += 1;
+                }
+                None => self.persons.push(PersonCluster {
+                    person_id: pid,
+                    sum: emb.to_vec(),
+                    count: 1,
+                }),
+            }
+        }
+        Some(pid)
+    }
+
+    /// 质心向量替换：已有的人脸向量更新时 sum += new - old，避免重复计数。
+    fn replace(&mut self, person_id: i64, old: &[f32], new: &[f32]) {
+        if new.len() != SFACE_EMBEDDING_DIM {
+            return;
+        }
+        match self.persons.iter_mut().find(|p| p.person_id == person_id) {
+            Some(p) => {
+                for (i, s) in p.sum.iter_mut().enumerate() {
+                    *s += new[i] - old.get(i).cloned().unwrap_or(0.0);
+                }
+                if old.len() != SFACE_EMBEDDING_DIM {
+                    p.count += 1;
+                }
+            }
+            None => self.persons.push(PersonCluster {
+                person_id,
+                sum: new.to_vec(),
+                count: 1,
+            }),
+        }
+    }
+}
+
+/// 把一次检测结果写入某资产，保护人工整理：
+/// - 与已有非 ignored 人脸 IoU>0.5 匹配的：原地更新框/置信度/向量，person_id 不动
+///   （已命名/合并/拆分/改派全部保持）；原本未归属的借此机会聚类。
+/// - 已有但本次未检出的：删除该人脸行（人物行保留，名字不丢）。
+/// - 全新的人脸：先过 ignored 防复活，再按质心余弦 >= 阈值聚类，无识别向量则未归属。
+/// 返回本次确认的人脸数（匹配 + 新增，不含被 ignored 跳过的）。
+pub fn apply_detections(
+    conn: &rusqlite::Connection,
+    asset_id: i64,
+    dets: &[NewFace],
+    clusters: &mut ClusterState,
+) -> i64 {
+    let ignored = load_ignored_faces(conn, asset_id);
+    let mut existing: Vec<(i64, String, Option<i64>, Vec<f32>)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, bbox, person_id, embedding FROM faces WHERE asset_id = ?1 AND ignored = 0",
+    ) {
+        if let Ok(rows) = stmt.query_map(rusqlite::params![asset_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<Vec<u8>>>(3)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                existing.push((
+                    row.0,
+                    row.1,
+                    row.2,
+                    row.3.map(|b| blob_to_embedding(&b)).unwrap_or_default(),
+                ));
+            }
+        }
+    }
+    // 贪心匹配：IoU 降序逐对锁定
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (di, det) in dets.iter().enumerate() {
+        for (ei, ex) in existing.iter().enumerate() {
+            let iou = bbox_iou(&det.bbox, &ex.1);
+            if iou > 0.5 {
+                pairs.push((iou, di, ei));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut det_matched = vec![false; dets.len()];
+    let mut ex_matched = vec![false; existing.len()];
+    let mut confirmed = 0i64;
+    for (_, di, ei) in pairs {
+        if det_matched[di] || ex_matched[ei] {
+            continue;
+        }
+        det_matched[di] = true;
+        ex_matched[ei] = true;
+        let det = &dets[di];
+        let (face_id, _, person_id, old_emb) = &existing[ei];
+        let blob: Option<Vec<u8>> = if det.embedding.is_empty() {
+            None
+        } else {
+            Some(embedding_to_blob(&det.embedding))
+        };
+        // 向量缺失时保留旧向量，不清掉已有识别信息
+        let _ = conn.execute(
+            "UPDATE faces SET bbox = ?1, confidence = ?2, \
+             embedding = COALESCE(?3, embedding) WHERE id = ?4",
+            rusqlite::params![det.bbox, det.confidence, blob, face_id],
+        );
+        match person_id {
+            Some(pid) => clusters.replace(*pid, old_emb, &det.embedding),
+            None => {
+                // 未归属的旧脸：现在有向量了就聚类（仍受 ignored 防复活约束）
+                if det.embedding.len() == SFACE_EMBEDDING_DIM {
+                    let best = clusters.best_match(&det.embedding);
+                    let target = best
+                        .filter(|(_, sim)| *sim >= FACE_CLUSTER_THRESHOLD)
+                        .map(|(pid, _)| pid);
+                    if !should_skip_ignored(&det.bbox, &det.embedding, target, &ignored) {
+                        if let Some(pid) = clusters.absorb(conn, target, &det.embedding) {
+                            let _ = conn.execute(
+                                "UPDATE faces SET person_id = ?1 WHERE id = ?2",
+                                rusqlite::params![pid, face_id],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        confirmed += 1;
+    }
+    // 本次未检出的旧脸删除（人物行保留；空人物在列表查询中被 HAVING 过滤）
+    for (ei, ex) in existing.iter().enumerate() {
+        if !ex_matched[ei] {
+            let _ = conn.execute("DELETE FROM faces WHERE id = ?1", rusqlite::params![ex.0]);
+        }
+    }
+    // 全新的人脸
+    for (di, det) in dets.iter().enumerate() {
+        if det_matched[di] {
+            continue;
+        }
+        if should_skip_ignored(&det.bbox, &[], None, &ignored) {
+            continue;
+        }
+        let person_id = if det.embedding.len() == SFACE_EMBEDDING_DIM {
+            let best = clusters.best_match(&det.embedding);
+            let target = best
+                .filter(|(_, sim)| *sim >= FACE_CLUSTER_THRESHOLD)
+                .map(|(pid, _)| pid);
+            if should_skip_ignored(&det.bbox, &det.embedding, target, &ignored) {
+                continue;
+            }
+            clusters.absorb(conn, target, &det.embedding)
+        } else {
+            None // 无识别向量：未归属，不编造人物
+        };
+        let blob: Option<Vec<u8>> = if det.embedding.is_empty() {
+            None
+        } else {
+            Some(embedding_to_blob(&det.embedding))
+        };
+        if conn
+            .execute(
+                "INSERT INTO faces (asset_id, bbox, embedding, person_id, confidence) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![asset_id, det.bbox, blob, person_id, det.confidence],
+            )
+            .is_ok()
+        {
+            confirmed += 1;
+        }
+    }
+    confirmed
+}
+
 pub fn detect_faces(state: &AppState, ids: Option<Vec<i64>>) -> DetectResult {
     let det_path = face_det_model_path(state);
     if !det_path.exists() {
@@ -550,8 +1088,6 @@ pub fn detect_faces(state: &AppState, ids: Option<Vec<i64>>) -> DetectResult {
         };
     }
     let rec_path = face_rec_model_path(state);
-    let has_rec = rec_path.exists();
-
     let conn = match db::connect(state) {
         Ok(c) => c,
         Err(e) => {
@@ -602,171 +1138,96 @@ pub fn detect_faces(state: &AppState, ids: Option<Vec<i64>>) -> DetectResult {
         }
     };
 
-    let env = match crate::ort_env() {
-        Ok(e) => e,
-        Err(e) => {
-            return DetectResult {
-                faces: 0,
-                used_model: false,
-                message: format!("创建 ONNX 环境失败（{}）；未编造任何人脸。", e),
-            }
-        }
-    };
-    let mut det_session = match ort::session::Session::builder(env)
-        .and_then(|mut b| b.commit_from_file(&det_path))
-    {
+    // 模型加载失败直接返回：不标 faces_checked、不动已有人脸，修好模型后可重跑
+    let mut det_session = match load_session(&det_path) {
         Ok(s) => s,
         Err(e) => {
             return DetectResult {
                 faces: 0,
                 used_model: false,
-                message: format!("人脸检测模型加载失败（{}）；未编造任何人脸。", e),
+                message: format!("{}；未编造任何人脸。", e),
             }
         }
     };
-    let mut rec_session = if has_rec {
-        ort::session::Session::builder(env)
-            .and_then(|mut b| b.commit_from_file(&rec_path))
-            .ok()
+    let mut rec_note = String::new();
+    let mut rec_session = if rec_path.exists() {
+        match load_session(&rec_path) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                rec_note = format!("识别模型加载失败（{}），本次只检测不聚类。", e);
+                None
+            }
+        }
     } else {
+        rec_note = "人脸识别模型未下载（face-rec-sface.onnx），本次只检测人脸框、未按人物聚类；下载后重跑检测即可聚类。".to_string();
         None
     };
 
-    // 现有人物的代表向量（每人取第一张脸的 embedding）
-    let mut person_reps: Vec<(i64, Vec<f32>)> = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT f.person_id, f.embedding FROM faces f JOIN assets a ON a.id = f.asset_id \
-                 WHERE f.person_id IS NOT NULL AND f.embedding IS NOT NULL AND f.ignored = 0 AND a.deleted_at IS NULL",
-            )
-            .unwrap();
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-        });
-        if let Ok(mapped) = rows {
-            for row in mapped.flatten() {
-                let (pid, blob) = row;
-                if !person_reps.iter().any(|(p, _)| *p == pid) {
-                    person_reps.push((pid, blob_to_embedding(&blob)));
-                }
-            }
-        }
-    }
-    let mut next_person_no: i64 = conn
-        .query_row("SELECT COUNT(*) FROM persons", [], |r| r.get(0))
-        .unwrap_or(0)
-        + 1;
-
+    let mut clusters = ClusterState::load(&conn);
     let mut total_faces = 0i64;
     let mut errors: Vec<String> = Vec::new();
     for asset in &assets {
-        // 重新检测前清掉该资产旧的人脸记录，避免重复；
-        // 但保留用户人工移除的 ignored 记录，防止被重新聚类加回。
-        let ignored_faces = load_ignored_faces(&conn, asset.id);
-        let _ = conn.execute(
-            "DELETE FROM faces WHERE asset_id = ?1 AND ignored = 0",
-            rusqlite::params![asset.id],
-        );
-        let emb = match run_image_encoder(&mut det_session, Path::new(&asset.path), 640) {
-            Ok(e) => e,
+        // 解码/检测失败：旧人脸原样保留，不标 faces_checked，下轮可重试
+        let img = match crate::orientation::decode_oriented(Path::new(&asset.path)) {
+            Ok(i) => i.to_rgb8(),
             Err(e) => {
                 errors.push(format!("{}: {}", asset.filename, e));
                 continue;
             }
         };
-        // 注意：run_image_encoder 返回的是首个输出张量的展平数据；
-        // YuNet/RetinaFace 类模型的首个输出即检测框张量，parse_boxes 按行解析。
-        let boxes = parse_boxes(&emb, asset.width, asset.height);
-        for (bbox, confidence) in boxes {
-            // 用户已移除的同一张脸（bbox 重叠）：直接跳过，不重新入库
-            if should_skip_ignored(&bbox, &[], None, &ignored_faces) {
+        let detected = match detect_in_image(&mut det_session, &img) {
+            Ok(d) => d,
+            Err(e) => {
+                errors.push(format!("{}: {}", asset.filename, e));
                 continue;
             }
-            // 识别向量（有 rec 模型时才算）
-            let mut embedding: Vec<f32> = Vec::new();
-            if let Some(rec) = rec_session.as_mut() {
-                if let Ok(v) = run_image_encoder(rec, Path::new(&asset.path), 112) {
-                    embedding = v;
-                    l2_normalize(&mut embedding);
-                }
-            }
-            // 聚类：余弦相似度 >= 0.5 归入现有人物，否则新建人物
-            let person_id: Option<i64> = if embedding.len() == 512 || !embedding.is_empty() {
-                let mut best: Option<(i64, f32)> = None;
-                for (pid, rep) in &person_reps {
-                    let sim = cosine(&embedding, rep);
-                    if sim >= 0.5 && best.map(|(_, s)| sim > s).unwrap_or(true) {
-                        best = Some((*pid, sim));
+        };
+        let (iw, ih) = (img.width() as f64, img.height() as f64);
+        let mut dets: Vec<NewFace> = Vec::with_capacity(detected.len());
+        for face in &detected {
+            let embedding = match rec_session.as_mut() {
+                Some(rec) => match sface_embedding(rec, &img, &face.landmarks) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        errors.push(format!("{}: 识别失败 {}", asset.filename, e));
+                        Vec::new()
                     }
-                }
-                match best {
-                    Some((pid, _)) => Some(pid),
-                    None => {
-                        let name = format!("人物{}", next_person_no);
-                        next_person_no += 1;
-                        match conn.execute(
-                            "INSERT INTO persons (name) VALUES (?1)",
-                            rusqlite::params![name],
-                        ) {
-                            Ok(_) => {
-                                let pid = conn.last_insert_rowid();
-                                person_reps.push((pid, embedding.clone()));
-                                Some(pid)
-                            }
-                            Err(_) => None,
-                        }
-                    }
-                }
-            } else {
-                // 无识别模型：每个检测框暂为独立人物（不做向量聚类，如实说明）
-                let name = format!("人物{}", next_person_no);
-                next_person_no += 1;
-                match conn.execute(
-                    "INSERT INTO persons (name) VALUES (?1)",
-                    rusqlite::params![name],
-                ) {
-                    Ok(_) => Some(conn.last_insert_rowid()),
-                    Err(_) => None,
-                }
+                },
+                None => Vec::new(),
             };
-            if should_skip_ignored(&bbox, &embedding, person_id, &ignored_faces) {
-                continue;
-            }
-            let blob: Option<Vec<u8>> = if embedding.is_empty() {
-                None
-            } else {
-                Some(embedding_to_blob(&embedding))
-            };
-            if conn
-                .execute(
-                    "INSERT INTO faces (asset_id, bbox, embedding, person_id, confidence) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![asset.id, bbox, blob, person_id, confidence],
-                )
-                .is_ok()
-            {
-                total_faces += 1;
-            }
+            dets.push(NewFace {
+                bbox: serde_json::json!({
+                    "x": face.x as f64 / iw,
+                    "y": face.y as f64 / ih,
+                    "w": face.w as f64 / iw,
+                    "h": face.h as f64 / ih,
+                })
+                .to_string(),
+                confidence: face.score as f64,
+                embedding,
+            });
         }
-    }
-    // 标记已检测（无脸也算），自动索引队列据此增量跳过
-    for asset in &assets {
+        total_faces += apply_detections(&conn, asset.id, &dets, &mut clusters);
+        // 只有检测真正成功才标记已检测（无脸也算）
         let _ = conn.execute(
             "UPDATE assets SET faces_checked = 1 WHERE id = ?1",
             rusqlite::params![asset.id],
         );
     }
-    let mut message = if has_rec {
-        format!("检测完成，共 {} 张人脸（余弦阈值 0.5 聚类）。", total_faces)
-    } else {
+    let mut message = if rec_session.is_some() {
         format!(
-            "检测完成，共 {} 张人脸；人脸识别模型未下载，未做向量聚类，每个检测框暂为独立人物。",
-            total_faces
+            "检测完成，共 {} 张人脸（SFace 质心聚类，余弦阈值 {}）。",
+            total_faces, FACE_CLUSTER_THRESHOLD
         )
+    } else {
+        format!("检测完成，共 {} 张人脸。{}", total_faces, rec_note)
     };
     if !errors.is_empty() {
-        message.push_str(&format!(" {} 张图推理失败。", errors.len()));
+        message.push_str(&format!(
+            " {} 项失败（未标记已检测，可重试）：{}",
+            errors.len(),
+            errors.iter().take(3).cloned().collect::<Vec<_>>().join("；")
+        ));
     }
     DetectResult {
         faces: total_faces,
@@ -775,10 +1236,28 @@ pub fn detect_faces(state: &AppState, ids: Option<Vec<i64>>) -> DetectResult {
     }
 }
 
-
 #[cfg(test)]
-mod ignored_face_tests {
+mod tests {
     use super::*;
+
+    fn unit_emb(seed: usize) -> Vec<f32> {
+        // 确定性伪随机 128 维单位向量，不同 seed 近似正交
+        let mut v: Vec<f32> = (0..SFACE_EMBEDDING_DIM)
+            .map(|i| (((seed * 131 + i * 17) % 997) as f32 / 997.0) - 0.5)
+            .collect();
+        l2_normalize(&mut v);
+        v
+    }
+
+    fn blend(a: &[f32], b: &[f32], wa: f32) -> Vec<f32> {
+        let mut v: Vec<f32> = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| wa * x + (1.0 - wa) * y)
+            .collect();
+        l2_normalize(&mut v);
+        v
+    }
 
     #[test]
     fn ignored_face_not_resurrected_by_redetection() {
@@ -787,13 +1266,321 @@ mod ignored_face_tests {
             embedding: vec![1.0, 0.0],
             removed_person_id: Some(7),
         }];
-        // 同位置重检 -> 跳过
         assert!(should_skip_ignored(r#"{"x":0.11,"y":0.1,"w":0.2,"h":0.2}"#, &[], None, &ig));
-        // 不同位置、不同人物 -> 不跳过
         assert!(!should_skip_ignored(r#"{"x":0.7,"y":0.7,"w":0.2,"h":0.2}"#, &[0.0, 1.0], Some(8), &ig));
-        // 位置漂移但向量高度相似且聚类回被移除人物 -> 跳过
         assert!(should_skip_ignored(r#"{"x":0.7,"y":0.7,"w":0.2,"h":0.2}"#, &[1.0, 0.0], Some(7), &ig));
-        // 向量相似但聚类到其他人物 -> 允许（用户可改派）
         assert!(!should_skip_ignored(r#"{"x":0.7,"y":0.7,"w":0.2,"h":0.2}"#, &[1.0, 0.0], Some(9), &ig));
+    }
+
+    #[test]
+    fn similarity_transform_recovers_known() {
+        // 已知变换 a=1.2,b=0.5,tx=10,ty=-7 作用于模板，应能反解
+        let src = SFACE_TEMPLATE;
+        let dst: [(f32, f32); 5] = src.map(|(x, y)| (1.2 * x - 0.5 * y + 10.0, 0.5 * x + 1.2 * y - 7.0));
+        let [a, b, tx, ty] = similarity_transform(&src, &dst).unwrap();
+        assert!((a - 1.2).abs() < 1e-4 && (b - 0.5).abs() < 1e-4);
+        assert!((tx - 10.0).abs() < 1e-3 && (ty + 7.0).abs() < 1e-3);
+        // 模板对齐到自身应为恒等
+        let [a, b, tx, ty] = similarity_transform(&SFACE_TEMPLATE, &SFACE_TEMPLATE).unwrap();
+        assert!((a - 1.0).abs() < 1e-5 && b.abs() < 1e-5 && tx.abs() < 1e-4 && ty.abs() < 1e-4);
+    }
+
+    #[test]
+    fn letterbox_geometry() {
+        let img = image::RgbImage::new(1000, 500);
+        let (data, scale, pad_x, pad_y) = yunet_letterbox(&img);
+        assert_eq!(data.len(), 3 * 640 * 640);
+        assert!((scale - 0.64).abs() < 1e-6);
+        assert_eq!(pad_x, 0.0);
+        assert_eq!(pad_y, 160.0);
+    }
+
+    #[test]
+    fn decode_yunet_synthetic_cell() {
+        // stride 8，cell (row=10,col=20)：score=sqrt(0.81*0.81)=0.81
+        let mut outputs: HashMap<String, Vec<f32>> = HashMap::new();
+        for stride in [8usize, 16, 32] {
+            let cells = (640 / stride) * (640 / stride);
+            outputs.insert(format!("cls_{}", stride), vec![0.0; cells]);
+            outputs.insert(format!("obj_{}", stride), vec![0.0; cells]);
+            outputs.insert(format!("bbox_{}", stride), vec![0.0; cells * 4]);
+            outputs.insert(format!("kps_{}", stride), vec![0.0; cells * 10]);
+        }
+        let idx = 10 * 80 + 20;
+        outputs.get_mut("cls_8").unwrap()[idx] = 0.81;
+        outputs.get_mut("obj_8").unwrap()[idx] = 0.81;
+        // cx=(20+0.5)*8=164, cy=(10+0.5)*8=84, w=exp(ln2)*8=16, h=exp(0)*8=8
+        outputs.get_mut("bbox_8").unwrap()[idx * 4..idx * 4 + 4]
+            .copy_from_slice(&[0.5, 0.5, 2.0f32.ln(), 0.0]);
+        // 右眼关键点偏移 (0.25, 0.75) -> ((20.25)*8, (10.75)*8) = (162, 86)
+        outputs.get_mut("kps_8").unwrap()[idx * 10] = 0.25;
+        outputs.get_mut("kps_8").unwrap()[idx * 10 + 1] = 0.75;
+        // letterbox: scale=0.5, pad=(10,20)；原图 1240x1200
+        let faces = decode_yunet(&outputs, 0.5, 10.0, 20.0, 1240, 1200).unwrap();
+        assert_eq!(faces.len(), 1);
+        let f = &faces[0];
+        assert!((f.score - 0.81).abs() < 1e-6);
+        assert!((f.x - ((164.0 - 8.0 - 10.0) / 0.5)).abs() < 1e-3, "x={}", f.x);
+        assert!((f.y - ((84.0 - 4.0 - 20.0) / 0.5)).abs() < 1e-3, "y={}", f.y);
+        assert!((f.w - 32.0).abs() < 1e-3 && (f.h - 16.0).abs() < 1e-3);
+        assert!((f.landmarks[0].0 - 304.0).abs() < 1e-3);
+        assert!((f.landmarks[0].1 - 132.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn nms_suppresses_overlap() {
+        let mk = |x: f32, score: f32| DetectedFace {
+            x,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+            score,
+            landmarks: [(0.0, 0.0); 5],
+        };
+        let kept = nms(vec![mk(0.0, 0.9), mk(5.0, 0.8), mk(300.0, 0.7)], YUNET_NMS_IOU);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].score, 0.9);
+    }
+
+    #[test]
+    fn pick_labels_top1_and_close_top2() {
+        let scored = vec![
+            ("风景".to_string(), 0.35),
+            ("植物".to_string(), 0.34),
+            ("夜景".to_string(), 0.30),
+        ];
+        assert_eq!(pick_zero_shot_labels(&scored), vec!["风景", "植物"]);
+        let scored2 = vec![("文档".to_string(), 0.40), ("截图".to_string(), 0.35)];
+        assert_eq!(pick_zero_shot_labels(&scored2), vec!["文档"]);
+        assert!(pick_zero_shot_labels(&[]).is_empty());
+    }
+
+    fn test_state(tag: &str) -> AppState {
+        let dir = std::env::temp_dir().join(format!("picnest-ai-test-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(dir);
+        db::init_db(&state.db_path).unwrap();
+        state
+    }
+
+    fn insert_asset(conn: &mut rusqlite::Connection, path: &str) -> i64 {
+        let assets = vec![db::NewAsset {
+            path: path.to_string(),
+            filename: path.rsplit('/').next().unwrap_or(path).to_string(),
+            format: "jpg".into(),
+            kind: "image".into(),
+            size: 1,
+            width: 100,
+            height: 100,
+            duration: 0.0,
+            taken_at: None,
+            mtime: 1,
+            sha256: None,
+            phash: None,
+            exif_json: "{}".into(),
+        }];
+        db::insert_assets_batch(conn, &assets).unwrap()[0]
+    }
+
+    /// 重检保护人工整理：已命名/拆分/移除误认在重跑检测后全部保持，
+    /// 全新的人脸按质心聚类，未再检出的旧脸被清掉但人物名保留。
+    #[test]
+    fn redetection_preserves_manual_organization() {
+        let state = test_state("preserve");
+        let mut conn = db::connect(&state).unwrap();
+        let asset_id = insert_asset(&mut conn, "/tmp/fake/group.jpg");
+        let emb_a = unit_emb(1);
+        let emb_b = unit_emb(2);
+        let emb_c = unit_emb(3);
+        // 人物：张三（已命名）、拆分出来的人物、被移除误认的目标人物
+        conn.execute("INSERT INTO persons (name) VALUES ('张三')", []).unwrap();
+        let zhang = conn.last_insert_rowid();
+        conn.execute("INSERT INTO persons (name) VALUES ('李四')", []).unwrap();
+        let li = conn.last_insert_rowid();
+        let bbox = |x: f64| format!(r#"{{"x":{},"y":0.1,"w":0.15,"h":0.2}}"#, x);
+        let ins = |conn: &rusqlite::Connection, x: f64, emb: &[f32], pid: Option<i64>, ignored: i64, removed: Option<i64>| {
+            conn.execute(
+                "INSERT INTO faces (asset_id, bbox, embedding, person_id, confidence, ignored, removed_person_id) \
+                 VALUES (?1, ?2, ?3, ?4, 0.9, ?5, ?6)",
+                rusqlite::params![asset_id, bbox(x), embedding_to_blob(emb), pid, ignored, removed],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let face_zhang = ins(&conn, 0.05, &emb_a, Some(zhang), 0, None);
+        let face_li = ins(&conn, 0.30, &emb_b, Some(li), 0, None);
+        // 用户把一张误认脸从张三移除（ignored）
+        ins(&conn, 0.55, &emb_c, None, 1, Some(zhang));
+        // 一张旧脸本次不再检出
+        let face_stale = ins(&conn, 0.80, &unit_emb(4), Some(li), 0, None);
+
+        let mut clusters = ClusterState::load(&conn);
+        // 重检：张三/李四同位置（向量略变）、误认脸同位置复现、一张与张三高度相似的新脸
+        let dets = vec![
+            NewFace { bbox: bbox(0.06), confidence: 0.91, embedding: blend(&emb_a, &emb_b, 0.95) },
+            NewFace { bbox: bbox(0.31), confidence: 0.92, embedding: blend(&emb_b, &emb_a, 0.95) },
+            NewFace { bbox: bbox(0.55), confidence: 0.93, embedding: emb_c.clone() },
+            NewFace { bbox: bbox(0.80), confidence: 0.90, embedding: blend(&emb_a, &emb_c, 0.9) },
+        ];
+        // 注意新脸与 stale 旧脸同 bbox 会被匹配保留李四——改到空位验证聚类
+        let mut dets = dets;
+        dets[3].bbox = bbox(0.82);
+        dets[3].bbox = format!(r#"{{"x":0.82,"y":0.6,"w":0.15,"h":0.2}}"#);
+        let confirmed = apply_detections(&conn, asset_id, &dets, &mut clusters);
+        assert_eq!(confirmed, 3, "误认脸不应复活计数");
+
+        let person_of = |face_id: i64| -> Option<i64> {
+            conn.query_row(
+                "SELECT person_id FROM faces WHERE id = ?1",
+                rusqlite::params![face_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(person_of(face_zhang), Some(zhang), "已命名人物归属被重检破坏");
+        assert_eq!(person_of(face_li), Some(li), "拆分人物归属被重检破坏");
+        // stale 旧脸已删，人物李四仍在
+        let stale_left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM faces WHERE id = ?1", rusqlite::params![face_stale], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stale_left, 0);
+        // ignored 仍只有一条且未被加回
+        let ignored_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM faces WHERE asset_id = ?1 AND ignored = 1", rusqlite::params![asset_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ignored_count, 1);
+        // 新脸聚类到张三（质心余弦 >= 0.4）
+        let new_person: Option<i64> = conn
+            .query_row(
+                "SELECT person_id FROM faces WHERE asset_id = ?1 AND ignored = 0 AND bbox LIKE '%0.82%'",
+                rusqlite::params![asset_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_person, Some(zhang));
+        // 张三名字未被改动
+        let name: String = conn
+            .query_row("SELECT name FROM persons WHERE id = ?1", rusqlite::params![zhang], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "张三");
+    }
+
+    /// 检测模型缺失/损坏：不标 faces_checked、不动已有人脸。
+    #[test]
+    fn failed_detection_does_not_mark_checked() {
+        let state = test_state("failmark");
+        let mut conn = db::connect(&state).unwrap();
+        let asset_id = insert_asset(&mut conn, "/tmp/fake/a.jpg");
+        drop(conn);
+        // 模型缺失
+        let r = detect_faces(&state, None);
+        assert!(!r.used_model);
+        // 模型损坏
+        std::fs::create_dir_all(state.models_dir()).unwrap();
+        std::fs::write(face_det_model_path(&state), b"not an onnx model").unwrap();
+        let r = detect_faces(&state, None);
+        assert!(!r.used_model, "损坏模型不应报成功: {}", r.message);
+        let conn = db::connect(&state).unwrap();
+        let checked: i64 = conn
+            .query_row("SELECT faces_checked FROM assets WHERE id = ?1", rusqlite::params![asset_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(checked, 0, "检测失败却标了 faces_checked");
+    }
+
+    // -----------------------------------------------------------------------
+    // 真实模型验证（默认忽略）：
+    // PICNEST_MODELS_DIR=/tmp/picnest-models PICNEST_SAMPLES_DIR=/tmp/picnest-samples \
+    // cargo test real_ -- --ignored --nocapture
+    // -----------------------------------------------------------------------
+
+    fn real_dirs() -> (PathBuf, PathBuf) {
+        let models = std::env::var("PICNEST_MODELS_DIR").unwrap_or_else(|_| "/tmp/picnest-models".into());
+        let samples = std::env::var("PICNEST_SAMPLES_DIR").unwrap_or_else(|_| "/tmp/picnest-samples".into());
+        (PathBuf::from(models), PathBuf::from(samples))
+    }
+
+    #[test]
+    #[ignore]
+    fn real_yunet_sface() {
+        let (models, samples) = real_dirs();
+        let mut det = load_session(&models.join("face-det.onnx")).unwrap();
+        let mut rec = load_session(&models.join("face-rec-sface.onnx")).unwrap();
+        let lena = crate::orientation::decode_oriented(&samples.join("lena.jpg")).unwrap().to_rgb8();
+        let faces = detect_in_image(&mut det, &lena).unwrap();
+        println!("lena faces: {:?}", faces.iter().map(|f| (f.x, f.y, f.w, f.h, f.score)).collect::<Vec<_>>());
+        assert_eq!(faces.len(), 1);
+        let f = &faces[0];
+        assert!((f.x - 209.6).abs() < 8.0 && (f.y - 181.6).abs() < 8.0, "lena 框偏离实测值: {:?}", f);
+        assert!((f.w - 142.0).abs() < 12.0 && (f.h - 205.6).abs() < 12.0);
+        assert!(f.score > 0.85, "score={}", f.score);
+        let emb_lena = sface_embedding(&mut rec, &lena, &f.landmarks).unwrap();
+        assert_eq!(emb_lena.len(), SFACE_EMBEDDING_DIM);
+
+        // 同人变体 vs 异人
+        let variant = crate::orientation::decode_oriented(&samples.join("lena_variant.jpg")).unwrap().to_rgb8();
+        let vf = detect_in_image(&mut det, &variant).unwrap();
+        assert!(!vf.is_empty(), "lena_variant 未检出人脸");
+        let emb_variant = sface_embedding(&mut rec, &variant, &vf[0].landmarks).unwrap();
+        let same = cosine(&emb_lena, &emb_variant);
+        println!("SFace 同人余弦 lena vs variant: {:.4}", same);
+
+        let other = crate::orientation::decode_oriented(&samples.join("face1.jpg")).unwrap().to_rgb8();
+        let of = detect_in_image(&mut det, &other).unwrap();
+        println!("face1 faces: {}", of.len());
+        assert!(!of.is_empty(), "face1 未检出人脸");
+        let emb_other = sface_embedding(&mut rec, &other, &of[0].landmarks).unwrap();
+        let diff = cosine(&emb_lena, &emb_other);
+        println!("SFace 异人余弦 lena vs face1: {:.4}", diff);
+        assert!(same > FACE_CLUSTER_THRESHOLD, "同人余弦 {} 应高于聚类阈值", same);
+        assert!(diff < FACE_CLUSTER_THRESHOLD, "异人余弦 {} 应低于聚类阈值", diff);
+
+        // group.jpg 实为水果图：应 0 人脸（无误检）
+        let group = crate::orientation::decode_oriented(&samples.join("group.jpg")).unwrap().to_rgb8();
+        let gf = detect_in_image(&mut det, &group).unwrap();
+        println!("group(水果) faces: {}", gf.len());
+        assert_eq!(gf.len(), 0, "水果图不应检出人脸");
+    }
+
+    #[test]
+    #[ignore]
+    fn real_cnclip_zero_shot_classify() {
+        let (models, samples) = real_dirs();
+        let state = test_state("realclassify");
+        std::fs::create_dir_all(state.models_dir()).unwrap();
+        for (src, dst) in [
+            ("cnclip.onnx", crate::semantic::CNCLIP_MODEL_FILE),
+            ("cnclip-vocab.txt", crate::semantic::CNCLIP_VOCAB_FILE),
+        ] {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(models.join(src), state.models_dir().join(dst)).unwrap();
+            #[cfg(not(unix))]
+            std::fs::copy(models.join(src), state.models_dir().join(dst)).unwrap();
+        }
+        let labels: Vec<String> = DEFAULT_LABELS.iter().map(|s| s.to_string()).collect();
+        let mut clf = crate::semantic::ZeroShotClassifier::new(&state, &labels).unwrap();
+        for (file, expect_any) in [
+            ("bankcard.png", &["文档", "截图"][..]),
+            ("sunset.png", &["风景", "夜景"][..]),
+            ("document.png", &["文档", "截图"][..]),
+            ("forest.png", &["植物", "风景"][..]),
+            ("lena.jpg", &["人像"][..]),
+            ("group.jpg", &["美食"][..]),
+        ] {
+            let emb = clf.encode_image(&samples.join(file)).unwrap();
+            let scored = clf.score_embedding(&emb);
+            println!(
+                "{} top3: {}",
+                file,
+                scored.iter().take(3).map(|(l, s)| format!("{}={:.4}", l, s)).collect::<Vec<_>>().join(" ")
+            );
+            assert!(
+                expect_any.contains(&scored[0].0.as_str()),
+                "{} top1={} 不在 {:?}",
+                file,
+                scored[0].0,
+                expect_any
+            );
+        }
     }
 }

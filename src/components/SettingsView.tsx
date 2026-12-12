@@ -98,7 +98,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
         <section className="rounded-[10px] bg-white px-4 py-1">
           <dl className="text-[13px]">
             <div className="flex min-h-[44px] items-center justify-between gap-3 border-b border-black/[0.06] py-2 last:border-0">
-              <dt>CLIP 分类模型（ViT-B/32，约 350MB）</dt>
+              <dt>AI 分类模型（Chinese-CLIP，与语义搜索共用，约 190.8MB）</dt>
               <dd className="flex items-center gap-2">
                 {ai?.clip_available ? (
                   <Badge color="green">已下载</Badge>
@@ -117,7 +117,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
               </dd>
             </div>
             <div className="flex min-h-[44px] items-center justify-between gap-3 border-b border-black/[0.06] py-2 last:border-0">
-              <dt>人脸模型（检测 + 识别，约 100–250MB）</dt>
+              <dt>人脸模型（YuNet 检测 + SFace 识别，约 39MB）</dt>
               <dd className="flex items-center gap-2">
                 {ai?.face_available ? (
                   <Badge color="green">已下载</Badge>
@@ -148,7 +148,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
           </p>
           {!ai?.clip_available && (
             <p className="mt-2 rounded-lg bg-[#FFF7E8] p-2.5 text-xs leading-relaxed text-[#8A5A00]">
-              未下载 CLIP 模型时，自动分类为“启发式分类，非 CLIP”（按 EXIF / 文件名 / 尺寸 / 长宽比推断），结果仅供参考；可后台下载模型后重新分类。
+              未下载 Chinese-CLIP 模型时，自动分类为“启发式分类，非 CLIP”（按 EXIF / 文件名 / 尺寸 / 长宽比推断），结果仅供参考；下载后为中文标签真 zero-shot 分类，并同时启用语义搜索。
             </p>
           )}
           {!ai?.face_available && (
@@ -169,7 +169,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                   setClassifyMsg(
                     r.fallback
                       ? `启发式分类，非 CLIP：已分类 ${r.classified} 项。${r.message}`
-                      : `CLIP 分类完成：${r.classified} 项。${r.message}`,
+                      : `Chinese-CLIP zero-shot 分类完成：${r.classified} 项。${r.message}`,
                   );
                 } catch (e) {
                   onError(`分类失败：${String(e)}`);

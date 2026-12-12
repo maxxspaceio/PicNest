@@ -1917,10 +1917,10 @@ pub fn get_ai_status(state: State<'_, AppState>) -> Result<db::AiStatus, String>
     Ok(ai::ai_status(&state))
 }
 
-const CLIP_DOWNLOAD_URL: &str =
-    "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/model_quantized.onnx";
 const FACE_DET_DOWNLOAD_URL: &str =
     "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx";
+const FACE_REC_DOWNLOAD_URL: &str =
+    "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx";
 
 #[derive(Serialize)]
 pub struct DownloadResult {
@@ -1949,6 +1949,8 @@ enum ResumeAction {
     Overwrite,
     /// 416 且已有字节等于总长：其实已下载完整
     AlreadyComplete,
+    /// 416 残文件 / 206 起点错位：响应体不可信，删临时文件从头下
+    RestartFresh,
     Retryable,
     Fatal,
 }
@@ -1959,16 +1961,18 @@ fn resume_decision(status: u16, existing: u64, range_start: Option<u64>, total: 
         206 => {
             if existing > 0 && range_start == Some(existing) {
                 ResumeAction::Append
-            } else if existing == 0 {
+            } else if existing == 0 && range_start == Some(0) {
                 ResumeAction::Overwrite
             } else {
-                // Range 起点对不上，数据不可信，从头来
-                ResumeAction::Overwrite
+                // Range 起点对不上：这段响应体拼不回完整文件，删临时文件重下
+                ResumeAction::RestartFresh
             }
         }
         416 => match total {
             Some(t) if existing == t && existing > 0 => ResumeAction::AlreadyComplete,
-            _ => ResumeAction::Overwrite,
+            // 已有字节 != 总长（或总长未知）：残文件，删掉重下，
+            // 绝不能把 416 错误页写进文件再 finalize 成成功
+            _ => ResumeAction::RestartFresh,
         },
         408 | 429 => ResumeAction::Retryable,
         400..=499 => ResumeAction::Fatal,
@@ -1987,13 +1991,66 @@ fn parse_content_range(v: &str) -> (Option<u64>, Option<u64>) {
     (start, total)
 }
 
-/// 下载单个模型文件到 models/：镜像优先、断点续传、自动重试（5 次退避）、
-/// 大小校验后原子改名。失败保留 .download 临时文件，下次点击从断点继续。
+/// finalize 前的大小校验：期望总长已知时必须严丝合缝，
+/// 多一字节少一字节都说明数据被污染/截断，绝不能把残文件当成功。
+fn check_final_size(size: u64, expected: Option<u64>) -> Result<(), String> {
+    if size < 1_000 {
+        return Err(format!("下载文件过小（{} 字节），可能下载到了错误页面", size));
+    }
+    if let Some(total) = expected {
+        if size != total {
+            return Err(format!(
+                "下载大小不一致：得到 {} 字节，期望 {} 字节",
+                size, total
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 跨源续传污染防护：临时文件来自源 A、现在换源 B 续传，且两边声明的总长
+/// 不一致 -> 说明不是同一份文件（版本/镜像内容不同），必须删掉重下，
+/// 否则拼出来的文件大小对、内容错，模型加载才爆。
+fn cross_source_conflict(
+    prev_src: Option<&str>,
+    prev_total: Option<u64>,
+    new_src: &str,
+    new_total: Option<u64>,
+) -> bool {
+    match (prev_src, prev_total, new_total) {
+        (Some(prev), Some(pt), Some(nt)) => prev != new_src && pt != nt,
+        _ => false,
+    }
+}
+
+/// 临时文件元数据 sidecar（来源 URL + 已知总长），跨会话也能做跨源污染防护。
+fn read_download_meta(meta: &std::path::Path) -> (Option<String>, Option<u64>) {
+    let Ok(text) = std::fs::read_to_string(meta) else {
+        return (None, None);
+    };
+    let mut lines = text.lines();
+    let src = lines.next().map(|s| s.to_string()).filter(|s| !s.is_empty());
+    let total = lines.next().and_then(|s| s.trim().parse::<u64>().ok());
+    (src, total)
+}
+
+fn write_download_meta(meta: &std::path::Path, src: &str, total: Option<u64>) {
+    let _ = std::fs::write(
+        meta,
+        format!("{}\n{}\n", src, total.map(|t| t.to_string()).unwrap_or_default()),
+    );
+}
+
+/// 下载单个模型文件到 models/：镜像优先、断点续传、自动重试（退避）、
+/// 大小校验后原子改名。失败保留 .download 临时文件，下次点击从断点继续；
+/// 但 416/206 错位/跨源大小不一致时临时文件不可信，删掉从头下，
+/// 绝不把错误页或拼接残文件 finalize 成"成功"。
 fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, String> {
     let dir = state.models_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 models 目录失败: {}", e))?;
     let target = dir.join(filename);
     let tmp = dir.join(format!("{}.download", filename));
+    let meta = dir.join(format!("{}.download.meta", filename));
     let sources = download_sources(url);
     let agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -2004,24 +2061,33 @@ fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, Stri
         .build()
         .new_agent();
 
-    let finalize = |tmp: &std::path::Path, target: &std::path::Path| -> Result<u64, String> {
+    let finalize = |tmp: &std::path::Path,
+                    meta: &std::path::Path,
+                    target: &std::path::Path,
+                    expected: Option<u64>|
+     -> Result<u64, String> {
         let size = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
-        if size < 1_000 {
+        check_final_size(size, expected).map_err(|e| {
+            // 大小对不上：残文件不可信，删掉避免下次续传继续污染
             let _ = std::fs::remove_file(tmp);
-            return Err(format!("下载文件过小（{} 字节），可能下载到了错误页面", size));
-        }
+            let _ = std::fs::remove_file(meta);
+            e
+        })?;
         std::fs::rename(tmp, target).map_err(|e| format!("保存模型失败: {}", e))?;
+        let _ = std::fs::remove_file(meta);
         Ok(size)
     };
 
     let mut last_err = String::new();
     let mut tried: Vec<String> = Vec::new();
-    // 初次 + 5 次重试，源之间轮换（镜像/官方交替）
-    for attempt in 0..6u32 {
-        if attempt > 0 {
-            let backoff = std::cmp::min(2u64 << (attempt - 1), 30);
+    let mut skip_backoff = false;
+    // 初次 + 重试，源之间轮换（镜像/官方交替）；RestartFresh 不算失败、不退避
+    for attempt in 0..8u32 {
+        if attempt > 0 && !skip_backoff {
+            let backoff = std::cmp::min(2u64 << (attempt - 1).min(4), 30);
             std::thread::sleep(std::time::Duration::from_secs(backoff));
         }
+        skip_backoff = false;
         let src = &sources[(attempt as usize) % sources.len()];
         if !tried.contains(src) {
             tried.push(src.clone());
@@ -2053,6 +2119,23 @@ fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, Stri
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
+        // 本次响应声明的总长（206/416 看 Content-Range，200 看 Content-Length）
+        let declared_total = range_total.or(content_length);
+        // 跨源污染：已有字节来自别的源且总长对不上 -> 删临时文件，从头来
+        if existing > 0 && status != 200 {
+            let (prev_src, prev_total) = read_download_meta(&meta);
+            if cross_source_conflict(prev_src.as_deref(), prev_total, src, declared_total) {
+                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::remove_file(&meta);
+                last_err = format!(
+                    "来源切换且文件大小不一致（{} 字节 vs {} 字节），已删除临时文件重新下载",
+                    prev_total.unwrap_or(0),
+                    declared_total.unwrap_or(0)
+                );
+                skip_backoff = true;
+                continue;
+            }
+        }
         match resume_decision(status, existing, range_start, range_total) {
             ResumeAction::Fatal => {
                 // 4xx 先换源再放弃（镜像 404 时官方可能可用）
@@ -2070,15 +2153,29 @@ fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, Stri
                 continue;
             }
             ResumeAction::AlreadyComplete => {
-                return finalize(&tmp, &target);
+                // 416 且已有字节 == 总长：校验大小后 finalize（不把残文件当成功）
+                return finalize(&tmp, &meta, &target, range_total);
+            }
+            ResumeAction::RestartFresh => {
+                // 416 残文件 / 206 起点错位：响应体是错误页或错位片段，
+                // 绝不能写入文件。删临时文件，下一轮不带 Range 从头下。
+                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::remove_file(&meta);
+                last_err = format!(
+                    "{} 返回 HTTP {} 且与已有 {} 字节对不上，已删除临时文件重新下载",
+                    src, status, existing
+                );
+                skip_backoff = true;
+                continue;
             }
             action @ (ResumeAction::Append | ResumeAction::Overwrite) => {
                 let append = action == ResumeAction::Append;
                 let expected_total = if append {
-                    range_total
+                    range_total.or_else(|| content_length.map(|cl| existing + cl))
                 } else {
                     content_length
                 };
+                write_download_meta(&meta, src, expected_total);
                 let file = if append {
                     std::fs::OpenOptions::new().append(true).open(&tmp)
                 } else {
@@ -2102,13 +2199,18 @@ fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, Stri
                                 continue;
                             }
                             if size > total {
-                                // 多出的数据不可信，截断到总长再校验
-                                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&tmp) {
-                                    let _ = f.set_len(total);
-                                }
+                                // 多出的数据说明拼接已污染，删掉重下（不截断蒙混）
+                                let _ = std::fs::remove_file(&tmp);
+                                let _ = std::fs::remove_file(&meta);
+                                last_err = format!(
+                                    "{} 下载大小超出期望（{}/{} 字节），已删除临时文件重新下载",
+                                    src, size, total
+                                );
+                                skip_backoff = true;
+                                continue;
                             }
                         }
-                        return finalize(&tmp, &target);
+                        return finalize(&tmp, &meta, &target, expected_total);
                     }
                     Err(e) => {
                         drop(file);
@@ -2122,7 +2224,7 @@ fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, Stri
     }
     let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     Err(format!(
-        "下载失败（重试 5 次仍未完成）: {}。已试来源: {}；已下载 {} 字节保留断点，再次点击下载会从断点继续",
+        "下载失败（多次重试仍未完成）: {}。已试来源: {}；已下载 {} 字节保留断点，再次点击下载会从断点继续",
         last_err,
         tried.join(", "),
         size
@@ -2133,11 +2235,14 @@ fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, Stri
 pub fn download_model(state: State<'_, AppState>, kind: String) -> Result<DownloadResult, String> {
     // kind -> [(url, filename)]；ocr 需检测+识别+字典三件套
     let files: Vec<(&str, &str)> = match kind.as_str() {
-        "clip" => vec![(CLIP_DOWNLOAD_URL, ai::CLIP_MODEL_FILE)],
-        "face" => vec![(FACE_DET_DOWNLOAD_URL, ai::FACE_DET_MODEL_FILE)],
-        "cnclip" => vec![
+        // 分类复用 Chinese-CLIP 双塔（英文 CLIP 单塔无法 zero-shot，已退役）
+        "clip" | "cnclip" => vec![
             (crate::semantic::CNCLIP_MODEL_URL, crate::semantic::CNCLIP_MODEL_FILE),
             (crate::semantic::CNCLIP_VOCAB_URL, crate::semantic::CNCLIP_VOCAB_FILE),
+        ],
+        "face" => vec![
+            (FACE_DET_DOWNLOAD_URL, ai::FACE_DET_MODEL_FILE),
+            (FACE_REC_DOWNLOAD_URL, ai::FACE_REC_MODEL_FILE),
         ],
         "ocr" => vec![
             (crate::ocr::OCR_DET_URL, crate::ocr::OCR_DET_FILE),
@@ -3061,16 +3166,98 @@ mod album_tests {
         assert_eq!(resume_decision(206, 100, Some(100), Some(500)), ResumeAction::Append);
         // 200 服务器忽略 Range -> 覆盖
         assert_eq!(resume_decision(200, 100, None, None), ResumeAction::Overwrite);
-        // 206 起点对不上 -> 覆盖
-        assert_eq!(resume_decision(206, 100, Some(0), Some(500)), ResumeAction::Overwrite);
+        // 206 起点对不上 -> 删临时文件重下（响应体拼不回去）
+        assert_eq!(resume_decision(206, 100, Some(0), Some(500)), ResumeAction::RestartFresh);
         // 416 且已完整 -> 已完成
         assert_eq!(resume_decision(416, 500, None, Some(500)), ResumeAction::AlreadyComplete);
-        // 416 但总长未知/未完整 -> 覆盖重下
-        assert_eq!(resume_decision(416, 100, None, Some(500)), ResumeAction::Overwrite);
+        // 416 但已有字节 != 总长 -> 残文件删掉重下，绝不把错误页当成功
+        assert_eq!(resume_decision(416, 100, None, Some(500)), ResumeAction::RestartFresh);
+        assert_eq!(resume_decision(416, 600, None, Some(500)), ResumeAction::RestartFresh);
+        assert_eq!(resume_decision(416, 100, None, None), ResumeAction::RestartFresh);
         // 404 不重试，503/429 重试
         assert_eq!(resume_decision(404, 0, None, None), ResumeAction::Fatal);
         assert_eq!(resume_decision(503, 0, None, None), ResumeAction::Retryable);
         assert_eq!(resume_decision(429, 0, None, None), ResumeAction::Retryable);
+    }
+
+    #[test]
+    fn check_final_size_cases() {
+        assert!(check_final_size(5000, Some(5000)).is_ok());
+        assert!(check_final_size(5000, None).is_ok());
+        // 少/多一字节都拒绝 finalize
+        assert!(check_final_size(4999, Some(5000)).is_err());
+        assert!(check_final_size(5001, Some(5000)).is_err());
+        // 错误页大小拒绝
+        assert!(check_final_size(500, None).is_err());
+    }
+
+    #[test]
+    fn cross_source_conflict_cases() {
+        // 换源且总长不一致 -> 污染，删掉重下
+        assert!(cross_source_conflict(Some("https://hf-mirror.com/a"), Some(500), "https://huggingface.co/a", Some(600)));
+        // 换源但总长一致 -> 可续传
+        assert!(!cross_source_conflict(Some("https://hf-mirror.com/a"), Some(500), "https://huggingface.co/a", Some(500)));
+        // 同源总长变化不算跨源污染（由 416/大小校验兜底）
+        assert!(!cross_source_conflict(Some("https://hf-mirror.com/a"), Some(500), "https://hf-mirror.com/a", Some(600)));
+        // 信息不全 -> 不误杀
+        assert!(!cross_source_conflict(None, None, "https://huggingface.co/a", Some(600)));
+        assert!(!cross_source_conflict(Some("https://hf-mirror.com/a"), Some(500), "https://huggingface.co/a", None));
+    }
+
+    /// 本地 HTTP 服务器集成测试：416 残文件删掉重下 + 断点续传拼接。
+    #[test]
+    fn download_one_416_restart_and_resume() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("picnest-dl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(dir.clone());
+        std::fs::create_dir_all(state.models_dir()).unwrap();
+        // 预置残文件 100 字节垃圾
+        std::fs::write(state.models_dir().join("m.onnx.download"), vec![b'x'; 100]).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let server_body = body.clone();
+        let server = std::thread::spawn(move || {
+            let mut requests: Vec<String> = Vec::new();
+            // 请求1: 带 Range bytes=100- -> 416 总长 5000（残文件对不上）
+            // 请求2: 无 Range -> 200 但只发 3000 字节就断开
+            // 请求3: Range bytes=3000- -> 206 补齐 2000
+            for round in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                requests.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                match round {
+                    0 => {
+                        let _ = stream.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */5000\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    1 => {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n");
+                        let _ = stream.write_all(&server_body[..3000]);
+                    }
+                    _ => {
+                        let _ = stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3000-4999/5000\r\nContent-Length: 2000\r\nConnection: close\r\n\r\n");
+                        let _ = stream.write_all(&server_body[3000..]);
+                    }
+                }
+                let _ = stream.flush();
+            }
+            requests
+        });
+        let url = format!("http://127.0.0.1:{}/m.onnx", port);
+        let size = download_one(&state, &url, "m.onnx").expect("下载应成功");
+        assert_eq!(size, 5000);
+        let got = std::fs::read(state.models_dir().join("m.onnx")).unwrap();
+        assert_eq!(got, body, "拼接内容应与源文件一致（416 垃圾字节不能混入）");
+        assert!(!state.models_dir().join("m.onnx.download").exists());
+        assert!(!state.models_dir().join("m.onnx.download.meta").exists());
+        let requests = server.join().unwrap();
+        assert!(requests[0].to_lowercase().contains("range: bytes=100-"), "首请求应带断点: {}", requests[0]);
+        assert!(!requests[1].to_lowercase().contains("range:"), "416 后应无 Range 重下: {}", requests[1]);
+        assert!(requests[2].to_lowercase().contains("range: bytes=3000-"), "断开后应从 3000 续传: {}", requests[2]);
     }
 
     #[test]
