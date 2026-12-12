@@ -147,6 +147,9 @@ pub struct ExistingFile {
     pub id: i64,
     pub mtime: i64,
     pub size: i64,
+    pub width: i64,
+    pub height: i64,
+    pub orientation_checked: bool,
     pub sha256: Option<String>,
     pub phash: Option<String>,
     pub deleted_at: Option<String>,
@@ -184,7 +187,8 @@ CREATE TABLE IF NOT EXISTS assets (
     hidden INTEGER NOT NULL DEFAULT 0,
     caption TEXT,
     date_edited INTEGER NOT NULL DEFAULT 0,
-    faces_checked INTEGER NOT NULL DEFAULT 0
+    faces_checked INTEGER NOT NULL DEFAULT 0,
+    orientation_checked INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -313,6 +317,11 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
     if !cols.iter().any(|c| c == "faces_checked") {
         conn.execute("ALTER TABLE assets ADD COLUMN faces_checked INTEGER NOT NULL DEFAULT 0", [])?;
     }
+    // EXIF Orientation 自愈标记：旧库行默认 0，扫描时查一次方向并修正
+    // 显示尺寸/横躺缩略图后置 1，避免每次增量扫描都读 EXIF。
+    if !cols.iter().any(|c| c == "orientation_checked") {
+        conn.execute("ALTER TABLE assets ADD COLUMN orientation_checked INTEGER NOT NULL DEFAULT 0", [])?;
+    }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_assets_hidden ON assets(hidden)",
         [],
@@ -410,12 +419,12 @@ pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlRes
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO assets (path, filename, format, kind, size, width, height, \
-                 duration, taken_at, created_at, mtime, sha256, phash, exif, missing) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0) \
+                 duration, taken_at, created_at, mtime, sha256, phash, exif, missing, orientation_checked) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, 0) \
                  ON CONFLICT(path) DO UPDATE SET filename=excluded.filename, format=excluded.format, \
                  kind=excluded.kind, size=excluded.size, width=excluded.width, height=excluded.height, \
                  duration=excluded.duration, taken_at=CASE WHEN assets.date_edited=1 THEN assets.taken_at ELSE excluded.taken_at END, mtime=excluded.mtime, \
-                 sha256=excluded.sha256, phash=excluded.phash, exif=excluded.exif, missing=0, ocr_text=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ocr_text ELSE NULL END, clip_embedding=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.clip_embedding ELSE NULL END, faces_checked=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.faces_checked ELSE 0 END, ai_tags=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ai_tags ELSE '[]' END /* 文件已变更，OCR/语义索引失效待重跑；deleted_at 不动：最近删除中的文件重扫不复活 */",
+                 sha256=excluded.sha256, phash=excluded.phash, exif=excluded.exif, missing=0, orientation_checked=0 /* 缩略图重生成功后由 scanner 置 1，失败则下轮扫描自愈重试 */, ocr_text=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ocr_text ELSE NULL END, clip_embedding=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.clip_embedding ELSE NULL END, faces_checked=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.faces_checked ELSE 0 END, ai_tags=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ai_tags ELSE '[]' END /* 文件已变更，OCR/语义索引失效待重跑；deleted_at 不动：最近删除中的文件重扫不复活 */",
             )?;
             for a in &assets[offset..end] {
                 let created_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
@@ -440,7 +449,7 @@ pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlRes
 /// 取某路径已入库的增量比对信息。
 pub fn get_existing(conn: &Connection, path: &str) -> SqlResult<Option<ExistingFile>> {
     conn.query_row(
-        "SELECT id, mtime, size, sha256, phash, deleted_at FROM assets WHERE path = ?1",
+        "SELECT id, mtime, size, sha256, phash, deleted_at, width, height, orientation_checked FROM assets WHERE path = ?1",
         params![path],
         |r| {
             Ok(ExistingFile {
@@ -450,6 +459,9 @@ pub fn get_existing(conn: &Connection, path: &str) -> SqlResult<Option<ExistingF
                 sha256: r.get(3)?,
                 phash: r.get(4)?,
                 deleted_at: r.get(5)?,
+                width: r.get(6)?,
+                height: r.get(7)?,
+                orientation_checked: r.get::<_, i64>(8).unwrap_or(0) != 0,
             })
         },
     )

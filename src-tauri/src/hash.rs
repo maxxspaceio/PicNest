@@ -59,12 +59,10 @@ pub fn phash_from_image(img: &DynamicImage) -> String {
 }
 
 /// 直接对图片文件算 pHash；解码失败返回 None（调用方优雅降级）。
+/// 先按 EXIF Orientation 摆正：同一照片旋转标记不同时 pHash 一致，
+/// 近似去重不会因方向标记漏检。
 pub fn phash_file(path: &Path) -> Option<String> {
-    image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .decode()
+    crate::orientation::decode_oriented(path)
         .ok()
         .map(|img| phash_from_image(&img))
 }

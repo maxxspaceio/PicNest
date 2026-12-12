@@ -10,6 +10,7 @@ pub mod db;
 pub mod hash;
 pub mod index_queue;
 pub mod ocr;
+pub mod orientation;
 pub mod semantic;
 pub mod scanner;
 pub mod thumbs;

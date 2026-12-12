@@ -58,6 +58,9 @@ pub struct AssetFilter {
     pub min_duration: Option<f64>,
     pub max_duration: Option<f64>,
     pub person_id: Option<i64>,
+    /// 颜色标记筛选：red|orange|green|blue|purple（与 set_color 存值一致）；
+    /// "none" 表示未标记（color IS NULL）；空字符串不筛选。
+    pub color: Option<String>,
     pub smart_folder_id: Option<i64>,
     pub deleted_only: Option<bool>,
     pub ai_tag: Option<String>,
@@ -273,6 +276,9 @@ fn build_filter_conditions(
                 if filter.ai_tag.is_none() {
                     filter.ai_tag = rules.get("ai_tag").and_then(|v| v.as_str()).map(|s| s.to_string());
                 }
+                if filter.color.is_none() {
+                    filter.color = rules.get("color").and_then(|v| v.as_str()).map(|s| s.to_string());
+                }
             }
         }
     }
@@ -309,7 +315,7 @@ fn build_filter_conditions(
     if let Some(q) = &filter.query {
         let q = q.trim();
         if !q.is_empty() {
-            // 先走 FTS5；语法失败时回退到 LIKE
+            // FTS5 + LIKE 子串并行（见 search_condition）；FTS 语法失败时纯 LIKE
             fts_query = Some(format!("\"{}\"", q.replace('"', "")));
         }
     }
@@ -380,8 +386,58 @@ fn build_filter_conditions(
         );
         values.push(Value::from(pid));
     }
+    if let Some(color) = &filter.color {
+        let color = color.trim();
+        if color.eq_ignore_ascii_case("none") {
+            conds.push("color IS NULL".to_string());
+        } else if !color.is_empty() {
+            conds.push("color = ? COLLATE NOCASE".to_string());
+            values.push(Value::from(color.to_string()));
+        }
+    }
 
     (filter, conds, values, deleted_only, fts_query)
+}
+
+/// LIKE 子串模式：转义 \ % _ 后包 %..%，配合 ESCAPE '\' 使用，
+/// 用户输入的 %/_ 按字面匹配而不是通配符。
+fn like_pattern(q: &str) -> String {
+    let mut out = String::with_capacity(q.len() + 2);
+    out.push('%');
+    for ch in q.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+/// 搜索条件（list 与时间桶共用，保证计数一致）。
+/// FTS5 unicode61 分词把整段中文当一个词，搜「银行」匹配不到
+/// 「中国建设银行」——故文件名/路径同时走 LIKE 子串回退，与说明/OCR/
+/// AI 标签的 LIKE 语义统一；FTS 仍保留（英文整词/短语命中不丢）。
+/// 精确命中集合内部排序不变，语义补充仍排在精确命中之后。
+fn search_condition(query: &str, fts_query: Option<&str>) -> (String, Vec<Value>) {
+    let like = like_pattern(query.trim());
+    let mut vals: Vec<Value> = Vec::new();
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(fq) = fts_query {
+        parts.push("id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?)");
+        vals.push(Value::from(fq.to_string()));
+    }
+    for col in [
+        "filename LIKE ? ESCAPE '\\'",
+        "path LIKE ? ESCAPE '\\'",
+        "EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ? ESCAPE '\\')",
+        "ocr_text LIKE ? ESCAPE '\\'",
+        "caption LIKE ? ESCAPE '\\'",
+    ] {
+        parts.push(col);
+        vals.push(Value::from(like.clone()));
+    }
+    (format!("({})", parts.join(" OR ")), vals)
 }
 
 pub fn list_assets_impl(
@@ -406,24 +462,15 @@ pub fn list_assets_impl(
     let run = |use_fts: bool| -> Result<(Vec<Asset>, i64, String, Vec<Value>), rusqlite::Error> {
         let mut c = where_sql.clone();
         let mut vals = values.clone();
-        if use_fts {
-            if let Some(fq) = &fts_query {
-                c.push_str(" AND (id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?) OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?) OR ocr_text LIKE ? OR caption LIKE ?)");
-                vals.push(Value::from(fq.clone()));
-                let q = filter.query.as_deref().unwrap_or("").trim();
-                let like = format!("%{}%", q.replace(['%', '_'], ""));
-                vals.push(Value::from(like.clone()));
-                vals.push(Value::from(like.clone()));
-                vals.push(Value::from(like));
-            }
-        } else if let Some(q) = &filter.query {
+        if let Some(q) = &filter.query {
             let q = q.trim();
             if !q.is_empty() {
-                c.push_str(" AND (filename LIKE ? OR path LIKE ? OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?) OR ocr_text LIKE ? OR caption LIKE ?)");
-                let like = format!("%{}%", q.replace(['%', '_'], ""));
-                for _ in 0..5 {
-                    vals.push(Value::from(like.clone()));
-                }
+                // use_fts=false 是 FTS 语法失败时的纯 LIKE 回退
+                let (cond, mut cond_vals) =
+                    search_condition(q, if use_fts { fts_query.as_deref() } else { None });
+                c.push_str(" AND ");
+                c.push_str(&cond);
+                vals.append(&mut cond_vals);
             }
         }
         let total: i64 = conn.query_row(
@@ -567,16 +614,15 @@ pub fn list_time_buckets_impl(
 ) -> Result<Vec<TimeBucket>, String> {
     let conn = db::connect(state).map_err(|e| e.to_string())?;
     let asc = matches!(filter.sort.as_deref(), Some("taken_at_asc") | Some("date_asc"));
-    let (filter, conds, mut values, _deleted_only, _fts) = build_filter_conditions(&conn, filter);
+    let (filter, conds, mut values, _deleted_only, fts) = build_filter_conditions(&conn, filter);
     let mut conds = conds;
     if let Some(q) = &filter.query {
         let q = q.trim();
         if !q.is_empty() {
-            conds.push("(filename LIKE ? OR path LIKE ? OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?) OR ocr_text LIKE ? OR caption LIKE ?)".to_string());
-            let like = format!("%{}%", q.replace(['%', '_'], ""));
-            for _ in 0..5 {
-                values.push(Value::from(like.clone()));
-            }
+            // 与 list 相同的搜索条件（含 FTS + LIKE 子串），桶计数才一致
+            let (cond, mut cond_vals) = search_condition(q, fts.as_deref());
+            conds.push(cond);
+            values.append(&mut cond_vals);
         }
     }
     let dir = if asc { "ASC" } else { "DESC" };
@@ -940,22 +986,154 @@ pub fn batch_tag(
     Ok(ok)
 }
 
+/// 移动文件（同盘 rename；跨盘复制+校验+删源）。目标已存在时报错不覆盖。
 fn move_file_cross_device(from: &Path, to: &Path) -> std::io::Result<()> {
+    move_file_with(
+        from,
+        to,
+        false,
+        &|src, dst| std::fs::copy(src, dst),
+        &|p| std::fs::remove_file(p),
+    )
+}
+
+/// move_file_cross_device 的可注入版本（测试模拟跨盘/复制损坏/删源失败）。
+/// 跨盘路径的安全顺序，任一步失败都不丢源文件、不留半成品目标：
+/// 1. 复制到目标同目录临时文件（不直接写目标名，失败只清临时文件）；
+/// 2. 校验临时文件大小与源一致且 SHA256 一致（同大小内容损坏也能发现）；
+/// 3. fsync 后用 hard_link 原子落位到目标名（目标被抢先创建则失败，
+///    不像 rename 在 Unix 上会静默覆盖）；hard_link 不支持时退回
+///    复查不存在 + rename；
+/// 4. 最后才删源文件；删源失败则回滚删除目标副本，源仍是唯一完整副本。
+fn move_file_with(
+    from: &Path,
+    to: &Path,
+    force_copy: bool,
+    copier: &dyn Fn(&Path, &Path) -> std::io::Result<u64>,
+    remover: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if to.exists() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             format!("目标已存在同名文件，跳过不覆盖: {}", to.display()),
         ));
     }
-    match std::fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-            std::fs::copy(from, to)?;
-            std::fs::remove_file(from)?;
-            Ok(())
+    if !force_copy {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+            Err(e) => return Err(e),
         }
-        Err(e) => Err(e),
     }
+    // ---- 跨盘：复制到临时文件 -> 校验 -> 落位 -> 删源 ----
+    let src_meta = std::fs::metadata(from)?;
+    let src_size = src_meta.len();
+    let parent = to.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = to
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = parent.join(format!(
+        ".{}.picnest-partial-{}-{}",
+        file_name,
+        std::process::id(),
+        seq
+    ));
+    let cleanup_temp = |temp: &Path| {
+        let _ = std::fs::remove_file(temp);
+    };
+    let copied = copier(from, &temp).map_err(|e| {
+        cleanup_temp(&temp);
+        std::io::Error::new(
+            e.kind(),
+            format!("跨盘复制失败，源文件未动: {} -> {}: {}", from.display(), to.display(), e),
+        )
+    })?;
+    // 校验：复制字节数、临时文件大小、SHA256 三者与源一致才落位
+    let verify = (|| -> std::io::Result<()> {
+        if copied != src_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("复制字节数不一致（{} vs 源 {}）", copied, src_size),
+            ));
+        }
+        let temp_size = std::fs::metadata(&temp)?.len();
+        if temp_size != src_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("副本大小不一致（{} vs 源 {}）", temp_size, src_size),
+            ));
+        }
+        let src_hash = crate::hash::sha256_file(from)?;
+        let temp_hash = crate::hash::sha256_file(&temp)?;
+        if src_hash != temp_hash {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "副本 SHA256 与源不一致（复制损坏）".to_string(),
+            ));
+        }
+        // 落盘后再落位，避免断电留下空文件冒充完整副本
+        std::fs::File::open(&temp)?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = verify {
+        cleanup_temp(&temp);
+        return Err(std::io::Error::new(
+            e.kind(),
+            format!("跨盘复制校验失败，已删除副本、源文件未动: {}: {}", to.display(), e),
+        ));
+    }
+    // 原子落位：hard_link 在目标已存在时失败，绝不覆盖
+    match std::fs::hard_link(&temp, to) {
+        Ok(()) => cleanup_temp(&temp),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            cleanup_temp(&temp);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("目标在复制期间被创建，跳过不覆盖、源文件未动: {}", to.display()),
+            ));
+        }
+        Err(_) => {
+            // 文件系统不支持硬链接：复查后 rename（同目录，仍是原子改名）
+            if to.exists() {
+                cleanup_temp(&temp);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("目标在复制期间被创建，跳过不覆盖、源文件未动: {}", to.display()),
+                ));
+            }
+            if let Err(e) = std::fs::rename(&temp, to) {
+                cleanup_temp(&temp);
+                return Err(e);
+            }
+        }
+    }
+    // 目标完整落位后才删源；删源失败回滚目标，避免双份且记录指向源
+    if let Err(e) = remover(from) {
+        match std::fs::remove_file(to) {
+            Ok(()) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("删除源文件失败，已回滚目标副本、源文件保留: {}: {}", from.display(), e),
+                ));
+            }
+            Err(rollback_e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "删除源文件失败且回滚目标也失败，源与目标两份都在: {} / {}: {} / {}",
+                        from.display(),
+                        to.display(),
+                        e,
+                        rollback_e
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -1285,6 +1463,116 @@ pub fn empty_recently_deleted(state: State<'_, AppState>) -> Result<BatchResult,
 // 重复识别
 // ---------------------------------------------------------------------------
 
+/// 近似重复阈值：64bit pHash 汉明距离 <= 8 视为近似重复。
+pub const NEAR_DUP_MAX_DISTANCE: u32 = 8;
+
+/// 近似重复分组（可测纯函数）。
+///
+/// 旧实现按 pHash 前 4 位 hex 分桶：只要差异落在前 16bit 内就跨桶漏检
+/// （距离 1 也漏），且贪心配对（每张只配一次、顺序取决于 HashMap）
+/// 会让距离 8 的差配对挡住距离 0 的好配对、链式相似的第三张落单。
+///
+/// 新实现：
+/// - 分桶：64bit 切 9 带（8+7*8）。距离 <=8 时由鸽巢原理至少有一带
+///   完全相同，故按 (带号, 带值) 分桶生成候选对**保证不漏检**；
+///   visited 时间戳数组去重候选对，避免 HashSet 存全部候选对。
+/// - 分组：全部达标边按距离升序做并查集合并（最小生成森林），
+///   连通分量即一组；similarity 取合并所用最弱边的相似度。
+/// - exact_pairs（同 SHA256 的对）不连边，避免与精确组重复；
+///   但它们可经第三方近似图进入同一近似组（组内含新图时不丢信息）。
+/// 输出确定性排序：组内 id 升序，组按首 id 升序。
+pub fn near_duplicate_groups(
+    items: &[(i64, u64)],
+    exact_pairs: &std::collections::HashSet<(i64, i64)>,
+) -> Vec<DuplicateGroup> {
+    // 带划分：(起始位, 位宽)，自高位起 8,7,7,... 合计 64
+    const BANDS: [(u32, u32); 9] = [
+        (56, 8), (49, 7), (42, 7), (35, 7), (28, 7), (21, 7), (14, 7), (7, 7), (0, 7),
+    ];
+    let n = items.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut buckets: std::collections::HashMap<(u8, u64), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, (_, hash)) in items.iter().enumerate() {
+        for (band, (shift, width)) in BANDS.iter().enumerate() {
+            let value = (hash >> shift) & ((1u64 << width) - 1);
+            buckets.entry((band as u8, value)).or_default().push(idx);
+        }
+    }
+    // 候选对 -> 达标边 (距离, i, j)
+    let mut edges: Vec<(u32, usize, usize)> = Vec::new();
+    let mut visited = vec![usize::MAX; n];
+    for i in 0..n {
+        for (band, (shift, width)) in BANDS.iter().enumerate() {
+            let value = (items[i].1 >> shift) & ((1u64 << width) - 1);
+            if let Some(members) = buckets.get(&(band as u8, value)) {
+                for &j in members {
+                    if j <= i || visited[j] == i {
+                        continue;
+                    }
+                    visited[j] = i;
+                    let dist = crate::hash::hamming_distance_u64(items[i].1, items[j].1);
+                    if dist > NEAR_DUP_MAX_DISTANCE {
+                        continue;
+                    }
+                    let (a, b) = (items[i].0, items[j].0);
+                    let pair = if a < b { (a, b) } else { (b, a) };
+                    if exact_pairs.contains(&pair) {
+                        continue;
+                    }
+                    edges.push((dist, i, j));
+                }
+            }
+        }
+    }
+    // 按距离升序合并（同距按 id，保证结果与输入顺序无关地确定）
+    edges.sort_by(|x, y| {
+        x.0.cmp(&y.0)
+            .then(items[x.1].0.cmp(&items[y.1].0))
+            .then(items[x.2].0.cmp(&items[y.2].0))
+    });
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    // 每组最弱合并边距离（按根记录，合并时取 max）
+    let mut weakest = vec![0u32; n];
+    for (dist, i, j) in edges {
+        let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+        if ri != rj {
+            parent[rj] = ri;
+            weakest[ri] = weakest[ri].max(weakest[rj]).max(dist);
+        }
+    }
+    let mut by_root: std::collections::HashMap<usize, Vec<i64>> =
+        std::collections::HashMap::new();
+    for (idx, (id, _)) in items.iter().enumerate() {
+        let root = find(&mut parent, idx);
+        by_root.entry(root).or_default().push(*id);
+    }
+    let mut groups: Vec<DuplicateGroup> = by_root
+        .into_iter()
+        .filter(|(_, ids)| ids.len() > 1)
+        .map(|(root, mut ids)| {
+            ids.sort_unstable();
+            DuplicateGroup {
+                group_id: format!("near-{}", ids[0]),
+                kind: "near".into(),
+                similarity: 1.0 - weakest[root] as f64 / 64.0,
+                asset_ids: ids,
+            }
+        })
+        .collect();
+    groups.sort_by_key(|g| g.asset_ids[0]);
+    groups
+}
+
 #[tauri::command]
 pub fn find_duplicates(state: State<'_, AppState>) -> Result<Vec<DuplicateGroup>, String> {
     let mut conn = db::connect(&state).map_err(|e| e.to_string())?;
@@ -1324,8 +1612,24 @@ pub fn find_duplicates(state: State<'_, AppState>) -> Result<Vec<DuplicateGroup>
         }
     }
 
-    // 2) pHash 近似重复（汉明距离 <= 8）：按前 4 位 hex 分桶，桶内两两比较
+    // 2) pHash 近似重复：9 带分桶不漏检 + 并查集分组（见 near_duplicate_groups）
     {
+        let exact_pairs: std::collections::HashSet<(i64, i64)> = groups
+            .iter()
+            .filter(|g| g.kind == "exact")
+            .flat_map(|g| {
+                let ids = &g.asset_ids;
+                (0..ids.len()).flat_map(move |i| {
+                    ((i + 1)..ids.len()).map(move |j| {
+                        if ids[i] < ids[j] {
+                            (ids[i], ids[j])
+                        } else {
+                            (ids[j], ids[i])
+                        }
+                    })
+                })
+            })
+            .collect();
         let mut stmt = conn
             .prepare("SELECT id, phash FROM assets WHERE deleted_at IS NULL AND hidden = 0 AND phash IS NOT NULL AND phash != ''")
             .map_err(|e| e.to_string())?;
@@ -1334,48 +1638,13 @@ pub fn find_duplicates(state: State<'_, AppState>) -> Result<Vec<DuplicateGroup>
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })
             .map_err(|e| e.to_string())?;
-        let mut buckets: std::collections::HashMap<String, Vec<(i64, String)>> =
-            std::collections::HashMap::new();
-        for row in rows.flatten() {
-            let (id, ph) = row;
-            let key = ph.chars().take(4).collect::<String>();
-            buckets.entry(key).or_default().push((id, ph));
-        }
-        let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
-        for (_key, items) in buckets.iter() {
-            if items.len() < 2 {
-                continue;
-            }
-            for i in 0..items.len() {
-                for j in (i + 1)..items.len() {
-                    let (id_a, ph_a) = &items[i];
-                    let (id_b, ph_b) = &items[j];
-                    let dist = crate::hash::hamming_distance_hex(ph_a, ph_b);
-                    if dist <= 8 {
-                        let sim = 1.0 - dist as f64 / 64.0;
-                        // 避免与精确组重复：同一对已在 exact 组里出现过则跳过
-                        if groups.iter().any(|g| {
-                            g.kind == "exact"
-                                && g.asset_ids.contains(id_a)
-                                && g.asset_ids.contains(id_b)
-                        }) {
-                            continue;
-                        }
-                        if seen.contains(id_a) || seen.contains(id_b) {
-                            continue;
-                        }
-                        seen.insert(*id_a);
-                        seen.insert(*id_b);
-                        groups.push(DuplicateGroup {
-                            group_id: format!("near-{}-{}", id_a, id_b),
-                            kind: "near".into(),
-                            similarity: sim,
-                            asset_ids: vec![*id_a, *id_b],
-                        });
-                    }
-                }
-            }
-        }
+        let items: Vec<(i64, u64)> = rows
+            .flatten()
+            .filter_map(|(id, ph)| {
+                u64::from_str_radix(ph.trim(), 16).ok().map(|h| (id, h))
+            })
+            .collect();
+        groups.extend(near_duplicate_groups(&items, &exact_pairs));
     }
 
     // 写回 duplicates 表（供统计用）
@@ -2818,5 +3087,388 @@ mod album_tests {
         assert!(validate_filename("CON.jpg").is_err());
         assert!(validate_filename("a.").is_err());
         assert!(validate_filename("正常照片 1.jpg").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod backend_core_tests {
+    use super::*;
+    use crate::db::{self, NewAsset};
+
+    fn setup(name: &str, files: &[(&str, &str)]) -> (AppState, Vec<i64>) {
+        // files: (filename, taken_at)
+        let dir = std::env::temp_dir().join(format!(
+            "picnest-core-test-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(dir);
+        db::init_db(&state.db_path).unwrap();
+        let mut conn = db::connect(&state).unwrap();
+        let assets: Vec<NewAsset> = files
+            .iter()
+            .enumerate()
+            .map(|(i, (name, taken))| NewAsset {
+                path: format!("/photos/{}", name),
+                filename: name.to_string(),
+                format: "jpg".into(),
+                kind: "image".into(),
+                size: 100,
+                width: 10,
+                height: 10,
+                duration: 0.0,
+                taken_at: Some(taken.to_string()),
+                mtime: 1,
+                sha256: Some(format!("{:064}", i + 1)),
+                phash: None,
+                exif_json: "{}".into(),
+            })
+            .collect();
+        let ids = db::insert_assets_batch(&mut conn, &assets).unwrap();
+        (state, ids)
+    }
+
+    fn search_ids(state: &AppState, q: &str) -> Vec<i64> {
+        let out = list_assets_impl(
+            state,
+            AssetFilter { query: Some(q.into()), limit: Some(100_000), ..Default::default() },
+            100_000,
+        )
+        .unwrap();
+        assert_eq!(out.total as usize, out.items.len());
+        let mut ids: Vec<i64> = out.items.iter().map(|a| a.id).collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn search_chinese_substring_filename_caption_ocr() {
+        let (state, ids) = setup(
+            "search-substr",
+            &[
+                ("中国建设银行账单.jpg", "2026-11-01T10:00:00"),
+                ("普通照片.jpg", "2026-11-02T10:00:00"),
+                ("截图.png", "2026-11-03T10:00:00"),
+                ("工商银行.jpg", "2026-11-04T10:00:00"),
+            ],
+        );
+        let conn = db::connect(&state).unwrap();
+        // ids[1] 说明含子串，ids[2] OCR 含子串
+        conn.execute(
+            "UPDATE assets SET caption='去中国建设银行取钱' WHERE id=?1",
+            params![ids[1]],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE assets SET ocr_text='中国建设银行 6222' WHERE id=?1",
+            params![ids[2]],
+        )
+        .unwrap();
+        drop(conn);
+        // 搜「银行」：文件名子串(0,3)+说明(1)+OCR(2) 全命中（旧 FTS 整词匹配漏文件名）
+        assert_eq!(search_ids(&state, "银行"), vec![ids[0], ids[1], ids[2], ids[3]]);
+        // 搜「建设银行」：不含工商银行
+        assert_eq!(search_ids(&state, "建设银行"), vec![ids[0], ids[1], ids[2]]);
+        // 时间桶计数与列表一致
+        let buckets = list_time_buckets_impl(
+            &state,
+            AssetFilter { query: Some("银行".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(buckets.iter().map(|b| b.count).sum::<i64>(), 4);
+        // 无命中不报错
+        assert!(search_ids(&state, "不存在的词").is_empty());
+    }
+
+    #[test]
+    fn search_like_wildcards_are_literal() {
+        let (state, ids) = setup(
+            "search-wildcard",
+            &[
+                ("100%_完成.jpg", "2026-11-01T10:00:00"),
+                ("1000x完成.jpg", "2026-11-02T10:00:00"),
+            ],
+        );
+        // % 与 _ 按字面匹配，不能当通配符命中 1000x
+        assert_eq!(search_ids(&state, "100%_"), vec![ids[0]]);
+    }
+
+    #[test]
+    fn color_filter_list_ids_buckets_consistent() {
+        let (state, ids) = setup(
+            "color",
+            &[
+                ("a.jpg", "2026-11-01T10:00:00"),
+                ("b.jpg", "2026-11-02T10:00:00"),
+                ("c.jpg", "2026-12-01T10:00:00"),
+                ("d.jpg", "2026-12-02T10:00:00"),
+            ],
+        );
+        let conn = db::connect(&state).unwrap();
+        conn.execute("UPDATE assets SET color='red' WHERE id IN (?1,?2)", params![ids[0], ids[2]]).unwrap();
+        conn.execute("UPDATE assets SET color='blue' WHERE id=?1", params![ids[1]]).unwrap();
+        drop(conn);
+        let list = |color: &str| {
+            list_assets_impl(
+                &state,
+                AssetFilter { color: Some(color.into()), limit: Some(100_000), ..Default::default() },
+                100_000,
+            )
+            .unwrap()
+        };
+        let red = list("red");
+        assert_eq!(red.total, 2);
+        let mut red_ids: Vec<i64> = red.items.iter().map(|a| a.id).collect();
+        red_ids.sort();
+        assert_eq!(red_ids, vec![ids[0], ids[2]]);
+        assert_eq!(list("blue").total, 1);
+        assert_eq!(list("green").total, 0);
+        // 未标记
+        let none = list("none");
+        assert_eq!(none.total, 1);
+        assert_eq!(none.items[0].id, ids[3]);
+        // 时间桶与列表一致（red 跨 11/12 两月各 1）
+        let buckets = list_time_buckets_impl(
+            &state,
+            AssetFilter { color: Some("red".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(buckets.iter().map(|b| b.count).sum::<i64>(), 2);
+        assert_eq!(buckets.len(), 2);
+        // 与搜索组合
+        let combo = list_assets_impl(
+            &state,
+            AssetFilter {
+                color: Some("red".into()),
+                query: Some("a.jpg".into()),
+                ..Default::default()
+            },
+            1000,
+        )
+        .unwrap();
+        assert_eq!(combo.total, 1);
+        assert_eq!(combo.items[0].id, ids[0]);
+        // 智能文件夹规则 color
+        let conn = db::connect(&state).unwrap();
+        conn.execute(
+            "INSERT INTO smart_folders (name, rules) VALUES ('红标', '{\"color\":\"red\"}')",
+            [],
+        )
+        .unwrap();
+        let sf_id = conn.last_insert_rowid();
+        drop(conn);
+        let out = list_assets_impl(
+            &state,
+            AssetFilter { smart_folder_id: Some(sf_id), ..Default::default() },
+            1000,
+        )
+        .unwrap();
+        assert_eq!(out.total, 2);
+    }
+
+    #[test]
+    fn near_dup_cross_bucket_and_chain_grouping() {
+        let no_exact = std::collections::HashSet::new();
+        // 跨旧分桶边界：前 4 hex 不同（0xxx vs 8xxx）但距离仅 1，旧实现漏检
+        let groups = near_duplicate_groups(
+            &[(1, 0x0123_4567_89ab_cdef), (2, 0x8123_4567_89ab_cdef), (3, 0xffff_0000_ffff_0000)],
+            &no_exact,
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].asset_ids, vec![1, 2]);
+        // 距离 8 分散在 8 个带里（每带 1 bit）：第 9 带相同保证候选生成
+        let base: u64 = 0;
+        let spread: u64 = (1 << 63) | (1 << 55) | (1 << 48) | (1 << 41)
+            | (1 << 34) | (1 << 27) | (1 << 20) | (1 << 13);
+        assert_eq!(crate::hash::hamming_distance_u64(base, spread), 8);
+        let groups = near_duplicate_groups(&[(1, base), (2, spread)], &no_exact);
+        assert_eq!(groups.len(), 1, "distance 8 spread across bands must be found");
+        // 距离 9 不成组
+        let nine = spread | (1 << 6);
+        assert!(near_duplicate_groups(&[(1, base), (2, nine)], &no_exact).is_empty());
+        // 链式相似 A~B~C（A-C 距离 16）：贪心配对会落单 C，分组应三张一组
+        let a: u64 = 0;
+        let b: u64 = 0xff; // 与 A 距离 8
+        let c: u64 = 0xffff; // 与 B 距离 8，与 A 距离 16
+        let groups = near_duplicate_groups(&[(1, a), (2, b), (3, c)], &no_exact);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].asset_ids, vec![1, 2, 3]);
+        // 差配对不挡好配对：A-B 距离 8、A-C 距离 0、B-C 距离 8，
+        // 三张同组且 similarity 按最弱合并边（先合 A-C 距离 0，再合距离 8）
+        let groups = near_duplicate_groups(&[(1, 0), (2, 0xff), (3, 0)], &no_exact);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].asset_ids, vec![1, 2, 3]);
+        assert!((groups[0].similarity - (1.0 - 8.0 / 64.0)).abs() < 1e-9);
+        // exact 对不连边：只有 exact 一对时无近似组
+        let exact: std::collections::HashSet<(i64, i64)> = [(1, 2)].into_iter().collect();
+        assert!(near_duplicate_groups(&[(1, 0), (2, 0)], &exact).is_empty());
+        // exact 对 + 第三张近似：近似组含第三张（信息不丢）
+        let groups = near_duplicate_groups(&[(1, 0), (2, 0), (3, 0b111)], &exact);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].asset_ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn near_dup_matches_brute_force() {
+        // 确定性伪随机哈希 + 植入近似副本，与暴力两两比较的连通分量比对
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut items: Vec<(i64, u64)> = (0..300).map(|i| (i + 1, next())).collect();
+        // 每 10 张植入一张翻转 <=8 bit 的近似副本
+        for k in 0..30 {
+            let src = items[k * 10].1;
+            let mut h = src;
+            for bit in 0..(k % 9) {
+                h ^= 1u64 << ((k * 7 + bit * 13) % 64);
+            }
+            items.push((1000 + k as i64, h));
+        }
+        let groups = near_duplicate_groups(&items, &std::collections::HashSet::new());
+        // 暴力参考：全部边并查集
+        let n = items.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if crate::hash::hamming_distance_u64(items[i].1, items[j].1)
+                    <= NEAR_DUP_MAX_DISTANCE
+                {
+                    let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                    if ri != rj {
+                        parent[rj] = ri;
+                    }
+                }
+            }
+        }
+        let mut expect: std::collections::HashMap<usize, Vec<i64>> =
+            std::collections::HashMap::new();
+        for (idx, (id, _)) in items.iter().enumerate() {
+            expect.entry(find(&mut parent, idx)).or_default().push(*id);
+        }
+        let mut expect_groups: Vec<Vec<i64>> = expect
+            .into_values()
+            .filter(|ids| ids.len() > 1)
+            .map(|mut ids| {
+                ids.sort();
+                ids
+            })
+            .collect();
+        expect_groups.sort();
+        let mut got_groups: Vec<Vec<i64>> =
+            groups.iter().map(|g| g.asset_ids.clone()).collect();
+        got_groups.sort();
+        assert_eq!(got_groups, expect_groups, "banding must not miss any pair");
+        assert!(!got_groups.is_empty());
+    }
+
+    #[test]
+    fn cross_device_move_verified_copy_and_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "picnest-move-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_dir = dir.join("src");
+        let dst_dir = dir.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let content = b"photo-bytes-0123456789".repeat(100);
+
+        // 1) 模拟跨盘成功复制：目标内容一致、源删除、无临时文件残留
+        let from = src_dir.join("a.jpg");
+        let to = dst_dir.join("a.jpg");
+        std::fs::write(&from, &content).unwrap();
+        move_file_with(
+            &from,
+            &to,
+            true,
+            &|s, d| std::fs::copy(s, d),
+            &|p| std::fs::remove_file(p),
+        )
+        .unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), content);
+        assert_eq!(std::fs::read_dir(&dst_dir).unwrap().count(), 1);
+
+        // 2) 复制损坏（同大小错内容）：SHA 校验拦截，源保留、目标不存在、无残留
+        let from = src_dir.join("b.jpg");
+        let to = dst_dir.join("b.jpg");
+        std::fs::write(&from, &content).unwrap();
+        let r = move_file_with(
+            &from,
+            &to,
+            true,
+            &|_s, d| {
+                std::fs::write(d, vec![0u8; content.len()])?;
+                Ok(content.len() as u64)
+            },
+            &|p| std::fs::remove_file(p),
+        );
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&from).unwrap(), content, "source intact");
+        assert!(!to.exists());
+        assert_eq!(std::fs::read_dir(&dst_dir).unwrap().count(), 1, "no partial left");
+
+        // 3) 复制中途失败（写一半报错）：源保留、目标不存在、无残留
+        let from = src_dir.join("c.jpg");
+        let to = dst_dir.join("c.jpg");
+        std::fs::write(&from, &content).unwrap();
+        let r = move_file_with(
+            &from,
+            &to,
+            true,
+            &|_s, d| {
+                std::fs::write(d, b"partial")?;
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "disk full"))
+            },
+            &|p| std::fs::remove_file(p),
+        );
+        assert!(r.is_err());
+        assert!(from.exists() && !to.exists());
+        assert_eq!(std::fs::read_dir(&dst_dir).unwrap().count(), 1);
+
+        // 4) 删源失败：回滚目标副本，源保留
+        let from = src_dir.join("d.jpg");
+        let to = dst_dir.join("d.jpg");
+        std::fs::write(&from, &content).unwrap();
+        let r = move_file_with(
+            &from,
+            &to,
+            true,
+            &|s, d| std::fs::copy(s, d),
+            &|_p| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked")),
+        );
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&from).unwrap(), content, "source kept after rollback");
+        assert!(!to.exists(), "target rolled back");
+
+        // 5) 目标冲突：不覆盖、源保留
+        let from = src_dir.join("e.jpg");
+        let to = dst_dir.join("a.jpg"); // 已存在
+        std::fs::write(&from, &content).unwrap();
+        let r = move_file_with(
+            &from,
+            &to,
+            true,
+            &|s, d| std::fs::copy(s, d),
+            &|p| std::fs::remove_file(p),
+        );
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), content);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

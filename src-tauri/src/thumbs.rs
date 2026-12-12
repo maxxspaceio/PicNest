@@ -47,12 +47,8 @@ pub fn generate_thumb(library_dir: &Path, asset_id: i64, path: &Path, kind: &str
         let _ = std::fs::remove_file(&frame);
         decoded
     } else {
-        image::ImageReader::open(path)
-            .map_err(|e| e.to_string())?
-            .with_guessed_format()
-            .map_err(|e| e.to_string())?
-            .decode()
-            .map_err(|e| e.to_string())?
+        // 按 EXIF Orientation 摆正后再缩放：small/large 两档方向都正确
+        crate::orientation::decode_oriented(path)?
     };
 
     // thumbnail() 按长边等比缩放，不放大
@@ -67,9 +63,9 @@ pub fn generate_thumb(library_dir: &Path, asset_id: i64, path: &Path, kind: &str
     Ok(())
 }
 
-/// 批量生成缩略图（rayon 并行）。返回 (成功数, 失败列表)。
+/// 批量生成缩略图（rayon 并行）。返回 (成功 asset id 列表, 失败列表)。
 /// jobs: (asset_id, 原文件路径, kind)。
-pub fn generate_batch(library_dir: &Path, jobs: &[(i64, PathBuf, String)]) -> (usize, Vec<String>) {
+pub fn generate_batch(library_dir: &Path, jobs: &[(i64, PathBuf, String)]) -> (Vec<i64>, Vec<String>) {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(pool_size())
         .build()
@@ -79,13 +75,13 @@ pub fn generate_batch(library_dir: &Path, jobs: &[(i64, PathBuf, String)]) -> (u
             .map(|(id, path, kind)| generate_thumb(library_dir, *id, path, kind))
             .collect()
     });
-    let mut ok = 0usize;
+    let mut ok_ids = Vec::new();
     let mut errors = Vec::new();
     for (job, r) in jobs.iter().zip(results) {
         match r {
-            Ok(()) => ok += 1,
+            Ok(()) => ok_ids.push(job.0),
             Err(e) => errors.push(format!("{}: {}", job.1.display(), e)),
         }
     }
-    (ok, errors)
+    (ok_ids, errors)
 }

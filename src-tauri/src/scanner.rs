@@ -120,7 +120,13 @@ pub fn process_file(path: &Path) -> Result<(NewAsset, Option<String>), String> {
     let sha256 = crate::hash::sha256_file(path).map_err(|e| format!("SHA256 失败: {}", e))?;
 
     let (width, height, duration, taken_at, phash, exif_json, warning) = if kind == "image" {
-        let (w, h) = image::image_dimensions(path).unwrap_or((0, 0));
+        // 入库宽高为显示尺寸：orientation 5..=8 时与存储尺寸互换
+        let (sw, sh) = image::image_dimensions(path).unwrap_or((0, 0));
+        let (w, h) = crate::orientation::display_dimensions(
+            sw,
+            sh,
+            crate::orientation::read_orientation(path),
+        );
         let (taken, exif_map) = read_exif(path);
         let exif_json =
             serde_json::to_string(&exif_map).unwrap_or_else(|_| "{}".to_string());
@@ -185,12 +191,14 @@ pub fn scan_single_file(state: &AppState, path: &Path) -> Result<i64, String> {
         return Err("不支持或不存在".to_string());
     }
     // 最近删除中的文件被 watcher 触发时不复活
+    let mut orientation_checked_before = false;
     {
         let conn = db::connect(state).map_err(|e| e.to_string())?;
         if let Ok(Some(existing)) = db::get_existing(&conn, &path.to_string_lossy()) {
             if existing.deleted_at.is_some() {
                 return Ok(existing.id);
             }
+            orientation_checked_before = existing.orientation_checked;
         }
     }
     let (asset, warning) = process_file(path)?;
@@ -201,8 +209,26 @@ pub fn scan_single_file(state: &AppState, path: &Path) -> Result<i64, String> {
     let ids = db::insert_assets_batch(&mut conn, std::slice::from_ref(&asset))
         .map_err(|e| e.to_string())?;
     let id = ids.into_iter().next().ok_or("入库失败")?;
-    if !crate::thumbs::thumb_exists(&state.library_dir, id) {
-        let _ = crate::thumbs::generate_thumb(&state.library_dir, id, path, &asset.kind);
+    // 缩略图缺失则补；旧库未检查方向且 orientation!=1 时重生（旧缩略图
+    // 可能横躺/倒置）。重生成功（或方向正常）才置 orientation_checked。
+    let orientation = if asset.kind == "image" {
+        crate::orientation::read_orientation(path)
+    } else {
+        1
+    };
+    let thumb_stale = orientation != 1 && !orientation_checked_before;
+    if thumb_stale || !crate::thumbs::thumb_exists(&state.library_dir, id) {
+        if crate::thumbs::generate_thumb(&state.library_dir, id, path, &asset.kind).is_ok() {
+            let _ = conn.execute(
+                "UPDATE assets SET orientation_checked = 1 WHERE id = ?1",
+                rusqlite::params![id],
+            );
+        }
+    } else if orientation == 1 {
+        let _ = conn.execute(
+            "UPDATE assets SET orientation_checked = 1 WHERE id = ?1",
+            rusqlite::params![id],
+        );
     }
     Ok(id)
 }
@@ -308,18 +334,51 @@ pub fn scan_folders(state: &AppState, paths: &[String]) -> ScanOutcome {
                 }
                 let mtime = file_mtime(path);
                 let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(-1);
+                // 旧库自愈（仅 orientation_checked=0 时查一次）：入库尺寸不是
+                // 显示尺寸 -> 落到下面重新处理（upsert 修正尺寸+pHash 并重生
+                // 缩略图）；orientation!=1 时旧缩略图可能横躺/倒置/镜像
+                // （aspect 查不出倒置），一律重生一次，成功后置 checked。
+                let mut thumb_stale = false;
+                let mut dims_stale = false;
+                let mut orientation_normal = false;
+                if existing.mtime == mtime
+                    && existing.size == size
+                    && !existing.orientation_checked
+                    && kind_of(&ext_of(path)) == Some("image")
+                {
+                    let orientation = crate::orientation::read_orientation(path);
+                    orientation_normal = orientation == 1;
+                    if orientation != 1 {
+                        thumb_stale = true;
+                        if let Ok((sw, sh)) = image::image_dimensions(path) {
+                            let (dw, dh) =
+                                crate::orientation::display_dimensions(sw, sh, orientation);
+                            dims_stale = existing.width != dw as i64
+                                || existing.height != dh as i64;
+                        }
+                    }
+                }
                 if existing.mtime == mtime
                     && existing.size == size
                     && existing.sha256.is_some()
+                    && !dims_stale
                 {
                     // 文件已恢复可达：清除 missing 标记
                     let _ = conn.execute("UPDATE assets SET missing = 0 WHERE id = ?1 AND missing = 1", rusqlite::params![existing.id]);
                     outcome.skipped += 1;
-                    // 缩略图缺失则补
-                    // kind 需再查一次（get_existing 未返回 kind 时用扩展名推断）
+                    // 缩略图缺失则补；方向未检查的旧缩略图重生（成功后置
+                    // orientation_checked，失败下轮重试）
                     let kind = kind_of(&ext_of(path)).unwrap_or("image").to_string();
-                    if !crate::thumbs::thumb_exists(&state.library_dir, existing.id) {
+                    if thumb_stale || !crate::thumbs::thumb_exists(&state.library_dir, existing.id) {
                         thumb_jobs.push((existing.id, path.clone(), kind));
+                    }
+                    // 方向正常可立即置 checked；orientation!=1 的等缩略图
+                    // 重生成功后在下方统一置（失败下轮重试）
+                    if !existing.orientation_checked && orientation_normal {
+                        let _ = conn.execute(
+                            "UPDATE assets SET orientation_checked = 1 WHERE id = ?1",
+                            rusqlite::params![existing.id],
+                        );
                     }
                     {
                         let mut p = state.progress.lock().unwrap();
@@ -371,8 +430,15 @@ pub fn scan_folders(state: &AppState, paths: &[String]) -> ScanOutcome {
             let mut p = state.progress.lock().unwrap();
             p.phase = "缩略图".into();
         }
-        let (_ok, errors) = crate::thumbs::generate_batch(&state.library_dir, &thumb_jobs);
+        let (ok_ids, errors) = crate::thumbs::generate_batch(&state.library_dir, &thumb_jobs);
         outcome.errors.extend(errors);
+        // 缩略图已按显示方向生成：置 orientation_checked，避免下轮重查 EXIF
+        for id in ok_ids {
+            let _ = conn.execute(
+                "UPDATE assets SET orientation_checked = 1 WHERE id = ?1",
+                rusqlite::params![id],
+            );
+        }
     }
 
     // missing 标志由 watcher 实时维护（文件删除/改名时更新），
@@ -391,6 +457,106 @@ pub fn scan_folders(state: &AppState, paths: &[String]) -> ScanOutcome {
         };
     }
     outcome
+}
+
+/// 启动/补扫对账结果：关机期间文件夹里的新增/修改/删除在此收敛。
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ReconcileOutcome {
+    pub scanned: u64,
+    pub added: u64,
+    pub updated: u64,
+    pub skipped: u64,
+    pub marked_missing: u64,
+    pub errors: Vec<String>,
+}
+
+/// 把某文件夹下已不存在的资产标记 missing（最近删除中的不碰）。
+/// 只对**存在**的文件夹调用：文件夹整体不存在多半是移动盘未挂载，
+/// 此时标记会把整盘照片误报丢失，故调用方必须先确认文件夹可达。
+pub fn mark_missing_under(conn: &rusqlite::Connection, folder: &str) -> u64 {
+    let folder_path = Path::new(folder);
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = match conn.prepare(
+            "SELECT id, path FROM assets WHERE missing = 0 AND deleted_at IS NULL",
+        ) {
+            Ok(s) => s,
+            Err(_) => return 0,
+        };
+        let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)));
+        match mapped {
+            Ok(m) => m.filter_map(|r| r.ok()).collect(),
+            Err(_) => return 0,
+        }
+    };
+    let mut marked = 0u64;
+    for (id, path) in rows {
+        let p = Path::new(&path);
+        // 组件级前缀匹配：/photos2 不会被 /photos 误伤
+        if p.starts_with(folder_path) && p != folder_path && !p.exists() {
+            if let Ok(n) = conn.execute(
+                "UPDATE assets SET missing = 1 WHERE id = ?1 AND missing = 0",
+                rusqlite::params![id],
+            ) {
+                marked += n as u64;
+            }
+        }
+    }
+    marked
+}
+
+/// 对一组已导入文件夹做增量对账：新增入库、修改重扫、删除标 missing、
+/// 恢复的文件清 missing（scan_folders 增量逻辑内）。文件夹不存在
+/// （离线盘）整组跳过且不标 missing，只记一条 error。
+pub fn reconcile_folders(state: &AppState, folders: &[String]) -> ReconcileOutcome {
+    let mut outcome = ReconcileOutcome::default();
+    let mut reachable: Vec<String> = Vec::new();
+    for folder in folders {
+        if Path::new(folder).is_dir() {
+            reachable.push(folder.clone());
+        } else {
+            outcome
+                .errors
+                .push(format!("文件夹不可达（离线盘？），跳过对账不标 missing: {}", folder));
+        }
+    }
+    if !reachable.is_empty() {
+        let scan = scan_folders(state, &reachable);
+        outcome.scanned = scan.scanned;
+        outcome.added = scan.added;
+        outcome.updated = scan.updated;
+        outcome.skipped = scan.skipped;
+        outcome.errors.extend(scan.errors);
+        if let Ok(conn) = db::connect(state) {
+            for folder in &reachable {
+                outcome.marked_missing += mark_missing_under(&conn, folder);
+            }
+        }
+    }
+    outcome
+}
+
+/// 对库中全部已导入文件夹对账（启动时调用，收敛关机期间的变化）。
+pub fn reconcile_library(state: &AppState) -> ReconcileOutcome {
+    let folders: Vec<String> = match db::connect(state) {
+        Ok(conn) => {
+            let mut stmt = match conn.prepare("SELECT path FROM folders") {
+                Ok(s) => s,
+                Err(_) => return ReconcileOutcome::default(),
+            };
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(0));
+            match mapped {
+                Ok(m) => m.filter_map(|r| r.ok()).collect(),
+                Err(_) => Vec::new(),
+            }
+        }
+        Err(e) => {
+            return ReconcileOutcome {
+                errors: vec![format!("对账打开数据库失败: {}", e)],
+                ..Default::default()
+            }
+        }
+    };
+    reconcile_folders(state, &folders)
 }
 
 #[cfg(test)]
@@ -432,6 +598,134 @@ mod tests {
         let third = scan_folders(&state, &[src.to_string_lossy().to_string()]);
         assert_eq!(third.updated, 1, "changed file should update: {:?}", third);
         assert_eq!(third.skipped, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exif_orientation_display_dimensions_and_thumb() {
+        use crate::orientation::test_support::*;
+        let base = std::env::temp_dir()
+            .join(format!("picnest-orient-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        // 存储 40x20；orientation 1/3 显示 40x20，6/8 显示 20x40
+        for o in [1u16, 3, 6, 8] {
+            std::fs::write(
+                src.join(format!("o{}.jpg", o)),
+                jpeg_with_orientation(&left_red_right_blue(), o),
+            )
+            .unwrap();
+            let (asset, _) = process_file(&src.join(format!("o{}.jpg", o))).unwrap();
+            let expect = if o >= 6 { (20, 40) } else { (40, 20) };
+            assert_eq!((asset.width, asset.height), expect, "orientation {}", o);
+        }
+        db::init_db(&lib.join("library.db")).unwrap();
+        let state = AppState::new(lib.clone());
+        let out = scan_folders(&state, &[src.to_string_lossy().to_string()]);
+        assert_eq!(out.added, 4, "{:?}", out.errors);
+        let conn = db::connect(&state).unwrap();
+        for o in [1u16, 3, 6, 8] {
+            let a = db::get_asset_by_path(
+                &conn,
+                &src.join(format!("o{}.jpg", o)).to_string_lossy(),
+            )
+            .unwrap()
+            .unwrap();
+            let expect = if o >= 6 { (20, 40) } else { (40, 20) };
+            assert_eq!((a.width, a.height), expect, "db orientation {}", o);
+            // small/large 缩略图方向与显示尺寸一致（thumbnail 放大到长边档位）
+            let (sw, sh) = image::image_dimensions(crate::thumbs::small_path(&lib, a.id)).unwrap();
+            let expect_small = if o >= 6 { (128, 256) } else { (256, 128) };
+            assert_eq!((sw, sh), expect_small, "small thumb o{}", o);
+            let (lw, lh) = image::image_dimensions(crate::thumbs::large_path(&lib, a.id)).unwrap();
+            let expect_large = if o >= 6 { (512, 1024) } else { (1024, 512) };
+            assert_eq!((lw, lh), expect_large, "large thumb o{}", o);
+        }
+        // 旧库自愈：把 o6 记录改回旧版状态（存储尺寸+横躺缩略图+未检查），
+        // 文件本身未变，增量扫描应修正尺寸并重生缩略图
+        let a6 = db::get_asset_by_path(&conn, &src.join("o6.jpg").to_string_lossy())
+            .unwrap()
+            .unwrap();
+        conn.execute(
+            "UPDATE assets SET width=40, height=20, orientation_checked=0 WHERE id=?1",
+            rusqlite::params![a6.id],
+        )
+        .unwrap();
+        left_red_right_blue()
+            .save(crate::thumbs::small_path(&lib, a6.id))
+            .unwrap();
+        drop(conn);
+        let out = scan_folders(&state, &[src.to_string_lossy().to_string()]);
+        assert_eq!(out.updated, 1, "stale orientation dims should reprocess: {:?}", out);
+        let conn = db::connect(&state).unwrap();
+        let a6 = db::get_asset_by_id(&conn, a6.id).unwrap().unwrap();
+        assert_eq!((a6.width, a6.height), (20, 40));
+        let (tw, th) = image::image_dimensions(crate::thumbs::small_path(&lib, a6.id)).unwrap();
+        assert_eq!((tw, th), (128, 256), "thumb regenerated upright");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn reconcile_converges_offline_changes() {
+        let base = std::env::temp_dir()
+            .join(format!("picnest-reconcile-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        make_png(&src.join("a.png"), 200, 30, 30);
+        make_png(&src.join("b.png"), 30, 200, 30);
+        db::init_db(&lib.join("library.db")).unwrap();
+        let state = AppState::new(lib.clone());
+        let first = scan_folders(&state, &[src.to_string_lossy().to_string()]);
+        assert_eq!(first.added, 2);
+
+        // 模拟关机期间变化：新增 c、修改 a（尺寸变）、删除 b
+        let mut big = image::RgbImage::new(64, 48);
+        for px in big.pixels_mut() { *px = image::Rgb([10, 10, 200]); }
+        big.save(src.join("a.png")).unwrap();
+        make_png(&src.join("c.png"), 30, 30, 200);
+        std::fs::remove_file(src.join("b.png")).unwrap();
+
+        let out = reconcile_library(&state);
+        assert_eq!(out.added, 1, "c added: {:?}", out);
+        assert_eq!(out.updated, 1, "a updated: {:?}", out);
+        assert_eq!(out.marked_missing, 1, "b marked missing: {:?}", out);
+        let conn = db::connect(&state).unwrap();
+        let missing: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT filename FROM assets WHERE missing=1").unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        assert_eq!(missing, vec!["b.png".to_string()]);
+        let a = db::get_asset_by_path(&conn, &src.join("a.png").to_string_lossy())
+            .unwrap().unwrap();
+        assert_eq!((a.width, a.height), (64, 48), "a re-scanned with new size");
+        drop(conn);
+
+        // 文件恢复：missing 清除
+        make_png(&src.join("b.png"), 30, 200, 30);
+        let out = reconcile_library(&state);
+        assert_eq!(out.marked_missing, 0);
+        let conn = db::connect(&state).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM assets WHERE missing=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "restored file clears missing");
+        drop(conn);
+
+        // 整个文件夹离线（改名模拟拔盘）：不标 missing、只记 error
+        let offline = base.join("src-offline");
+        std::fs::rename(&src, &offline).unwrap();
+        let out = reconcile_library(&state);
+        assert_eq!(out.marked_missing, 0, "offline folder must not mark missing: {:?}", out);
+        assert!(!out.errors.is_empty());
+        let conn = db::connect(&state).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM assets WHERE missing=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        drop(conn);
+        std::fs::rename(&offline, &src).unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
 }
