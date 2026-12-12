@@ -72,12 +72,27 @@ pub fn export_library(state: &AppState, path: &str) -> Result<String, String> {
     if let Some(parent) = db_target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    // 先做 WAL checkpoint，保证 db 文件完整
+    // 绝不覆盖正在使用的库文件本身（导出到库目录/原 db 路径会清空原库）
+    let same_file = match (std::fs::canonicalize(&state.db_path), db_target.parent().and_then(|d| std::fs::canonicalize(d).ok())) {
+        (Ok(src), Some(dir)) => db_target.file_name().map(|n| dir.join(n) == src).unwrap_or(false),
+        _ => db_target == state.db_path,
+    };
+    if same_file {
+        return Err("导出目标就是正在使用的数据库文件，已拒绝以免清空原库，请换一个目录".into());
+    }
+    // VACUUM INTO 生成一致性快照（不怕 WAL 未合并/并发写），先写临时文件再改名
+    let tmp_target = db_target.with_extension("db.exporting");
+    let _ = std::fs::remove_file(&tmp_target);
     {
         let conn = db::connect(state).map_err(|e| e.to_string())?;
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let escaped = tmp_target.to_string_lossy().replace('\'', "''");
+        conn.execute_batch(&format!("VACUUM INTO '{}';", escaped))
+            .map_err(|e| format!("导出数据库快照失败: {}", e))?;
     }
-    std::fs::copy(&state.db_path, &db_target).map_err(|e| format!("复制数据库失败: {}", e))?;
+    std::fs::rename(&tmp_target, &db_target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_target);
+        format!("保存导出数据库失败: {}", e)
+    })?;
     let meta = build_metadata(state)?;
     let json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
     std::fs::write(&meta_target, json).map_err(|e| format!("写 metadata.json 失败: {}", e))?;
@@ -104,4 +119,30 @@ pub fn backup_library(state: &AppState, path: &str) -> Result<String, String> {
         path.to_string()
     };
     export_library(state, &target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_refuses_to_overwrite_live_db() {
+        let base = std::env::temp_dir().join(format!("picnest-backup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        db::init_db(&base.join("library.db")).unwrap();
+        let state = AppState::new(base.clone());
+        // 导出到库目录本身 / 直接指向原 db 都必须拒绝且原库完好
+        assert!(export_library(&state, base.to_string_lossy().as_ref()).is_err());
+        assert!(export_library(&state, base.join("library.db").to_string_lossy().as_ref()).is_err());
+        let conn = db::connect(&state).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        // 正常导出到别处成功
+        let out = base.join("out");
+        let msg = export_library(&state, out.to_string_lossy().as_ref()).unwrap();
+        assert!(msg.contains("已导出"));
+        assert!(out.join("library.db").exists());
+        assert!(out.join("metadata.json").exists());
+    }
 }
