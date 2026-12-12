@@ -291,18 +291,18 @@ export const api = {
   setCaption: (id: number, caption: string | null) =>
     invoke<boolean>("set_caption", { id, caption }),
   setTakenAt: (ids: number[], taken_at: string | null) =>
-    invoke<number>("set_taken_at", { ids, taken_at }),
+    invoke<number>("set_taken_at", { ids, takenAt: taken_at }),
   addTagsToAsset: (id: number, tag_ids: number[]) =>
-    invoke<boolean>("add_tags_to_asset", { id, tag_ids }),
+    invoke<boolean>("add_tags_to_asset", { id, tagIds: tag_ids }),
   removeTagFromAsset: (id: number, tag_id: number) =>
-    invoke<boolean>("remove_tag_from_asset", { id, tag_id }),
+    invoke<boolean>("remove_tag_from_asset", { id, tagId: tag_id }),
   listAssetTags: (id: number) =>
     invoke<Tag[]>("list_asset_tags", { id }),
 
   batchTag: (ids: number[], tag_ids: number[]) =>
-    invoke<number>("batch_tag", { ids, tag_ids }),
+    invoke<number>("batch_tag", { ids, tagIds: tag_ids }),
   batchMove: (ids: number[], dest_dir: string) =>
-    invoke<BatchMoveResult>("batch_move", { ids, dest_dir }),
+    invoke<BatchMoveResult>("batch_move", { ids, destDir: dest_dir }),
   batchRename: (ids: number[], pattern: string) =>
     invoke<BatchRenameResult>("batch_rename", { ids, pattern }),
   batchDelete: (ids: number[]) =>
@@ -334,18 +334,18 @@ export const api = {
   renamePerson: (id: number, name: string) =>
     invoke<boolean>("rename_person", { id, name }),
   mergePersons: (source_id: number, target_id: number) =>
-    invoke<boolean>("merge_persons", { source_id, target_id }),
+    invoke<boolean>("merge_persons", { sourceId: source_id, targetId: target_id }),
   splitPerson: (person_id: number, face_ids: number[]) =>
-    invoke<number>("split_person", { person_id, face_ids }),
+    invoke<number>("split_person", { personId: person_id, faceIds: face_ids }),
   searchPersonAssets: (person_id: number) =>
-    invoke<Asset[]>("search_person_assets", { person_id }),
+    invoke<Asset[]>("search_person_assets", { personId: person_id }),
   listFaces: () => invoke<Face[]>("list_faces"),
   removeFromPerson: (person_id: number, asset_ids: number[]) =>
-    invoke<RemoveFacesResult>("remove_from_person", { person_id, asset_ids }),
+    invoke<RemoveFacesResult>("remove_from_person", { personId: person_id, assetIds: asset_ids }),
   listAssetPersons: (asset_id: number) =>
-    invoke<AssetPerson[]>("list_asset_persons", { asset_id }),
+    invoke<AssetPerson[]>("list_asset_persons", { assetId: asset_id }),
   assignFaceToPerson: (face_id: number, person_id: number) =>
-    invoke<boolean>("assign_face_to_person", { face_id, person_id }),
+    invoke<boolean>("assign_face_to_person", { faceId: face_id, personId: person_id }),
 
   writeXmp: (ids: number[]) => invoke<WriteXmpResult>("write_xmp", { ids }),
   exportLibrary: (path: string) =>
@@ -370,9 +370,9 @@ export const api = {
   renameAlbum: (id: number, name: string) => invoke<boolean>("rename_album", { id, name }),
   deleteAlbum: (id: number) => invoke<boolean>("delete_album", { id }),
   addToAlbum: (album_id: number, asset_ids: number[]) =>
-    invoke<number>("add_to_album", { album_id, asset_ids }),
+    invoke<number>("add_to_album", { albumId: album_id, assetIds: asset_ids }),
   removeFromAlbum: (album_id: number, asset_ids: number[]) =>
-    invoke<number>("remove_from_album", { album_id, asset_ids }),
+    invoke<number>("remove_from_album", { albumId: album_id, assetIds: asset_ids }),
   getSemanticStatus: () => invoke<SemanticStatus>("get_semantic_status"),
   runSemanticIndex: (ids?: number[] | null) =>
     invoke<SemanticIndexResult>("run_semantic_index", { ids: ids ?? null }),
