@@ -36,6 +36,12 @@ export default function DetailPanel({
   const [allPersons, setAllPersons] = useState<Person[]>([]);
   const [removeTarget, setRemoveTarget] = useState<AssetPerson | null>(null);
   const [reassign, setReassign] = useState<Record<number, string>>({});
+  const [caption, setCaption] = useState(asset.caption ?? "");
+  const [takenAtInput, setTakenAtInput] = useState((asset.taken_at ?? "").slice(0, 16));
+  useEffect(() => {
+    setCaption(asset.caption ?? "");
+    setTakenAtInput((asset.taken_at ?? "").slice(0, 16));
+  }, [asset.id, asset.caption, asset.taken_at]);
   const loadPersons = async () => {
     try {
       const [ap, ps] = await Promise.all([api.listAssetPersons(asset.id), api.listPersons()]);
@@ -109,6 +115,43 @@ export default function DetailPanel({
           {asset.missing && (
             <p className="mt-1 text-xs text-[#FF9500]">文件离线（原路径不可访问）</p>
           )}
+        </div>
+
+        <div>
+          <p className="mb-1.5 text-xs font-medium text-[#86868B]">说明</p>
+          <textarea
+            value={caption}
+            onChange={(e) => setCaption(e.target.value)}
+            onBlur={() => {
+              if ((caption.trim() || null) !== (asset.caption ?? null)) {
+                mutate(() => api.setCaption(asset.id, caption.trim() || null));
+              }
+            }}
+            placeholder="添加说明（可搜索）"
+            rows={2}
+            className="w-full resize-none rounded-lg bg-black/[0.05] px-3 py-2 text-[13px] outline-none transition placeholder:text-[#86868B] focus:bg-white focus:shadow-[0_0_0_3px_rgba(0,122,255,0.25)]"
+          />
+        </div>
+
+        <div>
+          <p className="mb-1.5 text-xs font-medium text-[#86868B]">拍摄日期</p>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="datetime-local"
+              value={takenAtInput}
+              onChange={(e) => setTakenAtInput(e.target.value)}
+              className="h-8 min-w-0 flex-1 rounded-lg bg-black/[0.05] px-2 text-[13px] outline-none focus:bg-white focus:shadow-[0_0_0_3px_rgba(0,122,255,0.25)]"
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || !takenAtInput || takenAtInput === (asset.taken_at ?? "").slice(0, 16)}
+              onClick={() => mutate(() => api.setTakenAt([asset.id], takenAtInput))}
+            >
+              保存
+            </Button>
+          </div>
+          <p className="mt-1 text-xs text-[#86868B]">只改库记录，不动原文件 EXIF；改后重扫不会被覆盖。</p>
         </div>
 
         <div className="flex items-center gap-2">

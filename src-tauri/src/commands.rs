@@ -389,22 +389,22 @@ pub fn list_assets_impl(
         let mut vals = values.clone();
         if use_fts {
             if let Some(fq) = &fts_query {
-                c.push_str(" AND (id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?) OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?) OR ocr_text LIKE ?)");
+                c.push_str(" AND (id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?) OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?) OR ocr_text LIKE ? OR caption LIKE ?)");
                 vals.push(Value::from(fq.clone()));
                 let q = filter.query.as_deref().unwrap_or("").trim();
                 let like = format!("%{}%", q.replace(['%', '_'], ""));
+                vals.push(Value::from(like.clone()));
                 vals.push(Value::from(like.clone()));
                 vals.push(Value::from(like));
             }
         } else if let Some(q) = &filter.query {
             let q = q.trim();
             if !q.is_empty() {
-                c.push_str(" AND (filename LIKE ? OR path LIKE ? OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?) OR ocr_text LIKE ?)");
+                c.push_str(" AND (filename LIKE ? OR path LIKE ? OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?) OR ocr_text LIKE ? OR caption LIKE ?)");
                 let like = format!("%{}%", q.replace(['%', '_'], ""));
-                vals.push(Value::from(like.clone()));
-                vals.push(Value::from(like.clone()));
-                vals.push(Value::from(like.clone()));
-                vals.push(Value::from(like));
+                for _ in 0..5 {
+                    vals.push(Value::from(like.clone()));
+                }
             }
         }
         let total: i64 = conn.query_row(
@@ -553,9 +553,9 @@ pub fn list_time_buckets_impl(
     if let Some(q) = &filter.query {
         let q = q.trim();
         if !q.is_empty() {
-            conds.push("(filename LIKE ? OR path LIKE ? OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?) OR ocr_text LIKE ?)".to_string());
+            conds.push("(filename LIKE ? OR path LIKE ? OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?) OR ocr_text LIKE ? OR caption LIKE ?)".to_string());
             let like = format!("%{}%", q.replace(['%', '_'], ""));
-            for _ in 0..4 {
+            for _ in 0..5 {
                 values.push(Value::from(like.clone()));
             }
         }
@@ -760,6 +760,72 @@ pub fn set_hidden_impl(state: &AppState, ids: &[i64], hidden: bool) -> Result<i6
             .execute(
                 "UPDATE assets SET hidden = ?1 WHERE id = ?2",
                 params![if hidden { 1i64 } else { 0i64 }, id],
+            )
+            .map_err(|e| e.to_string())? as i64;
+    }
+    Ok(n)
+}
+
+/// 设置说明文字（只改库记录，不动真实文件；空字符串清除）。
+#[tauri::command]
+pub fn set_caption(state: State<'_, AppState>, id: i64, caption: Option<String>) -> Result<bool, String> {
+    set_caption_impl(&state, id, caption)
+}
+
+pub fn set_caption_impl(state: &AppState, id: i64, caption: Option<String>) -> Result<bool, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    if !db::asset_exists(&conn, id).map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+    let caption = caption.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+    conn.execute("UPDATE assets SET caption = ?1 WHERE id = ?2", params![caption, id])
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// 修改拍摄日期（批量；只改库记录。date_edited=1 后重扫不被 EXIF 覆盖。
+/// taken_at 传 None 清除并恢复跟随 EXIF。格式 YYYY-MM-DDTHH:MM:SS 或 YYYY-MM-DD。）
+#[tauri::command]
+pub fn set_taken_at(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    taken_at: Option<String>,
+) -> Result<i64, String> {
+    set_taken_at_impl(&state, &ids, taken_at)
+}
+
+pub fn set_taken_at_impl(
+    state: &AppState,
+    ids: &[i64],
+    taken_at: Option<String>,
+) -> Result<i64, String> {
+    let normalized = match taken_at {
+        Some(v) => {
+            let v = v.trim().to_string();
+            if v.is_empty() {
+                None
+            } else if v.len() == 10 {
+                Some(format!("{}T00:00:00", v))
+            } else if v.len() == 16 {
+                Some(format!("{}:00", v))
+            } else {
+                Some(v)
+            }
+        }
+        None => None,
+    };
+    if let Some(v) = &normalized {
+        if chrono::NaiveDateTime::parse_from_str(v, "%Y-%m-%dT%H:%M:%S").is_err() {
+            return err(format!("日期格式不正确: {}", v));
+        }
+    }
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    let mut n = 0i64;
+    for id in ids {
+        n += conn
+            .execute(
+                "UPDATE assets SET taken_at = ?1, date_edited = ?2 WHERE id = ?3",
+                params![normalized, if normalized.is_some() { 1i64 } else { 0i64 }, id],
             )
             .map_err(|e| e.to_string())? as i64;
     }
@@ -2431,5 +2497,37 @@ mod album_tests {
         // 取消隐藏恢复
         assert_eq!(set_hidden_impl(&state, &[ids[0]], false).unwrap(), 1);
         assert_eq!(list_assets_impl(&state, AssetFilter::default(), 1000).unwrap().total, 3);
+    }
+    #[test]
+    fn caption_search_and_taken_at_edit_survives_rescan() {
+        let (_conn, lib, ids, paths) = super::recently_deleted_tests::setup("caption");
+        let state = AppState::new(lib.clone());
+        assert!(set_caption_impl(&state, ids[0], Some("外婆的生日蛋糕".into())).unwrap());
+        let out = list_assets_impl(
+            &state,
+            AssetFilter { query: Some("生日蛋糕".into()), ..Default::default() },
+            1000,
+        )
+        .unwrap();
+        assert_eq!(out.total, 1, "说明文字应可搜索");
+        assert_eq!(out.items[0].caption.as_deref(), Some("外婆的生日蛋糕"));
+        // 改拍摄日期到 2020-01，时间分组随之变化
+        assert_eq!(set_taken_at_impl(&state, &[ids[0]], Some("2020-01-15T08:30".into())).unwrap(), 1);
+        let buckets = list_time_buckets_impl(&state, AssetFilter::default()).unwrap();
+        assert!(buckets.iter().any(|b| b.month == "2020-01" && b.count == 1));
+        // 文件变更重扫 upsert 不覆盖用户改的日期
+        let mut conn = db::connect(&state).unwrap();
+        let again = vec![NewAsset {
+            path: paths[0].to_string_lossy().to_string(), filename: "photo0.jpg".into(),
+            format: "jpg".into(), kind: "image".into(), size: 10, width: 10, height: 10,
+            duration: 0.0, taken_at: Some("2026-12-01T00:00:00".into()), mtime: 1700000002,
+            sha256: Some(format!("{:064}", 0)), phash: None, exif_json: "{}".into(),
+        }];
+        db::insert_assets_batch(&mut conn, &again).unwrap();
+        let a = db::get_asset_by_id(&conn, ids[0]).unwrap().unwrap();
+        assert_eq!(a.taken_at.as_deref(), Some("2020-01-15T08:30:00"));
+        assert_eq!(a.caption.as_deref(), Some("外婆的生日蛋糕"), "说明文字重扫保留");
+        // 非法日期报错
+        assert!(set_taken_at_impl(&state, &[ids[0]], Some("not-a-date".into())).is_err());
     }
 }

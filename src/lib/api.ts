@@ -32,6 +32,7 @@ export interface Asset {
   ocr_text: string | null; // OCR 识别文本（已脱敏）；null=未索引
   semantic_score: number | null; // 语义补充结果相似度，精确命中为 null
   hidden: boolean;
+  caption: string | null;
 }
 
 export interface Tag {
@@ -275,6 +276,10 @@ export const api = {
     invoke<boolean>("set_color", { id, color }),
   setHidden: (ids: number[], hidden: boolean) =>
     invoke<number>("set_hidden", { ids, hidden }),
+  setCaption: (id: number, caption: string | null) =>
+    invoke<boolean>("set_caption", { id, caption }),
+  setTakenAt: (ids: number[], taken_at: string | null) =>
+    invoke<number>("set_taken_at", { ids, taken_at }),
   addTagsToAsset: (id: number, tag_ids: number[]) =>
     invoke<boolean>("add_tags_to_asset", { id, tag_ids }),
   removeTagFromAsset: (id: number, tag_id: number) =>

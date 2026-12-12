@@ -39,6 +39,7 @@ pub struct Asset {
     /// 语义搜索相似度（仅语义补充结果有值，精确命中为 None）
     pub semantic_score: Option<f32>,
     pub hidden: bool,
+    pub caption: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -180,7 +181,9 @@ CREATE TABLE IF NOT EXISTS assets (
     deleted_at TEXT,
     ocr_text TEXT,
     clip_embedding BLOB,
-    hidden INTEGER NOT NULL DEFAULT 0
+    hidden INTEGER NOT NULL DEFAULT 0,
+    caption TEXT,
+    date_edited INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -300,6 +303,12 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
     if !cols.iter().any(|c| c == "hidden") {
         conn.execute("ALTER TABLE assets ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", [])?;
     }
+    if !cols.iter().any(|c| c == "caption") {
+        conn.execute("ALTER TABLE assets ADD COLUMN caption TEXT", [])?;
+    }
+    if !cols.iter().any(|c| c == "date_edited") {
+        conn.execute("ALTER TABLE assets ADD COLUMN date_edited INTEGER NOT NULL DEFAULT 0", [])?;
+    }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_assets_hidden ON assets(hidden)",
         [],
@@ -374,11 +383,12 @@ pub fn asset_from_row(row: &rusqlite::Row) -> rusqlite::Result<Asset> {
         ocr_text: row.get("ocr_text").unwrap_or(None),
         semantic_score: None,
         hidden: row.get::<_, i64>("hidden").unwrap_or(0) != 0,
+        caption: row.get("caption").unwrap_or(None),
     })
 }
 
 pub const ASSET_COLUMNS: &str = "id, path, filename, format, kind, size, width, height, \
-    duration, taken_at, created_at, rating, favorite, color, sha256, phash, ai_tags, exif, missing, deleted_at, ocr_text, hidden";
+    duration, taken_at, created_at, rating, favorite, color, sha256, phash, ai_tags, exif, missing, deleted_at, ocr_text, hidden, caption";
 
 /// 批量 upsert：每 500 条一个事务提交。返回每条记录的 asset id（与输入顺序一致）。
 pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlResult<Vec<i64>> {
@@ -394,7 +404,7 @@ pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlRes
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0) \
                  ON CONFLICT(path) DO UPDATE SET filename=excluded.filename, format=excluded.format, \
                  kind=excluded.kind, size=excluded.size, width=excluded.width, height=excluded.height, \
-                 duration=excluded.duration, taken_at=excluded.taken_at, mtime=excluded.mtime, \
+                 duration=excluded.duration, taken_at=CASE WHEN assets.date_edited=1 THEN assets.taken_at ELSE excluded.taken_at END, mtime=excluded.mtime, \
                  sha256=excluded.sha256, phash=excluded.phash, exif=excluded.exif, missing=0, ocr_text=NULL, clip_embedding=NULL /* 文件已变更，OCR/语义索引失效待重跑；deleted_at 不动：最近删除中的文件重扫不复活 */",
             )?;
             for a in &assets[offset..end] {

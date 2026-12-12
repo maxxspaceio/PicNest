@@ -52,6 +52,8 @@ export default function BatchBar({
   const [albumOpen, setAlbumOpen] = useState(false);
   const [newAlbumName, setNewAlbumName] = useState("");
   const [removeAlbumOpen, setRemoveAlbumOpen] = useState(false);
+  const [dateOpen, setDateOpen] = useState(false);
+  const [dateInput, setDateInput] = useState("");
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -116,6 +118,9 @@ export default function BatchBar({
             从此人物移除
           </Button>
         )}
+        <Button size="sm" variant="outline" onClick={() => setDateOpen(true)} disabled={busy}>
+          改日期
+        </Button>
         <Button
           size="sm"
           variant="outline"
@@ -259,6 +264,35 @@ export default function BatchBar({
             }
           >
             确认重命名
+          </Button>
+        </div>
+      </Dialog>
+
+      <Dialog open={dateOpen} onClose={() => setDateOpen(false)} title="批量修改拍摄日期">
+        <p className="mb-3 text-[13px] text-[#86868B]">
+          将选中的 {count} 项拍摄日期统一改为下方时间。只改库记录，不动原文件 EXIF；时间分组会随之变化。
+        </p>
+        <Input type="datetime-local" className="w-full" value={dateInput} onChange={(e) => setDateInput(e.target.value)} />
+        <div className="mt-4 flex justify-end gap-2">
+          <Button variant="outline" onClick={() => setDateOpen(false)}>取消</Button>
+          <Button
+            disabled={!dateInput || busy}
+            onClick={() =>
+              run(async () => {
+                const targetIds = [...ids];
+                const prev = new Map<number, string | null>();
+                for (const id of targetIds) {
+                  try { prev.set(id, (await api.getAsset(id)).taken_at); } catch { /* 忽略 */ }
+                }
+                await api.setTakenAt(targetIds, dateInput);
+                onUndoable?.(`已修改 ${targetIds.length} 项拍摄日期`, async () => {
+                  for (const [id, taken] of prev) await api.setTakenAt([id], taken);
+                });
+                setDateOpen(false);
+              })
+            }
+          >
+            确认修改
           </Button>
         </div>
       </Dialog>

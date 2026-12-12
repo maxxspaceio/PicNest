@@ -133,6 +133,8 @@ pub fn run() {
             commands::set_favorite,
             commands::set_color,
             commands::set_hidden,
+            commands::set_caption,
+            commands::set_taken_at,
             commands::add_tags_to_asset,
             commands::remove_tag_from_asset,
             commands::list_asset_tags,
