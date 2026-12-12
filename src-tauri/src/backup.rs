@@ -68,6 +68,17 @@ fn resolve_targets(path: &str) -> (PathBuf, PathBuf) {
 
 /// 导出库：复制 library.db（WAL 检查点后复制）+ metadata.json。
 pub fn export_library(state: &AppState, path: &str) -> Result<String, String> {
+    export_library_ctx(state, path, &crate::tasks::TaskContext::none())
+}
+
+pub fn export_library_ctx(
+    state: &AppState,
+    path: &str,
+    ctx: &crate::tasks::TaskContext,
+) -> Result<String, String> {
+    if ctx.checkpoint() {
+        return Err("导出已取消".into());
+    }
     let (db_target, meta_target) = resolve_targets(path);
     if let Some(parent) = db_target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -89,6 +100,11 @@ pub fn export_library(state: &AppState, path: &str) -> Result<String, String> {
         conn.execute_batch(&format!("VACUUM INTO '{}';", escaped))
             .map_err(|e| format!("导出数据库快照失败: {}", e))?;
     }
+    // VACUUM 本身不可中断；取消在落位前生效：删临时快照，不动目标
+    if ctx.checkpoint() {
+        let _ = std::fs::remove_file(&tmp_target);
+        return Err("导出已取消（临时快照已删除，目标未改动）".into());
+    }
     std::fs::rename(&tmp_target, &db_target).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_target);
         format!("保存导出数据库失败: {}", e)
@@ -108,6 +124,14 @@ pub fn export_library(state: &AppState, path: &str) -> Result<String, String> {
 /// 备份库：与导出相同（数据库 + 元数据），默认写到库 exports/ 下带时间戳的目录
 /// 除非调用方给了明确路径。
 pub fn backup_library(state: &AppState, path: &str) -> Result<String, String> {
+    backup_library_ctx(state, path, &crate::tasks::TaskContext::none())
+}
+
+pub fn backup_library_ctx(
+    state: &AppState,
+    path: &str,
+    ctx: &crate::tasks::TaskContext,
+) -> Result<String, String> {
     let target = if path.trim().is_empty() {
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
         state
@@ -118,7 +142,7 @@ pub fn backup_library(state: &AppState, path: &str) -> Result<String, String> {
     } else {
         path.to_string()
     };
-    export_library(state, &target)
+    export_library_ctx(state, &target, ctx)
 }
 
 #[cfg(test)]

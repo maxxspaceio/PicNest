@@ -12,6 +12,7 @@ pub mod index_queue;
 pub mod ocr;
 pub mod orientation;
 pub mod semantic;
+pub mod tasks;
 pub mod scanner;
 pub mod thumbs;
 pub mod video;
@@ -20,7 +21,7 @@ pub mod xmp;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
 /// 全进程共享的 ONNX Runtime 环境：ort 只允许创建一次 environment，
@@ -39,6 +40,29 @@ pub fn ort_env() -> Result<&'static ort::environment::Environment, String> {
     .map_err(|e| e.clone())
 }
 
+/// 模型文件指纹（路径+大小+修改时间）：引擎会话缓存据此判断
+/// 模型是否被重新下载/替换，指纹变了才重载 Session。
+pub type ModelFingerprint = (std::path::PathBuf, u64, i64);
+pub fn model_fingerprint(path: &std::path::Path) -> ModelFingerprint {
+    let (len, mtime_nanos) = std::fs::metadata(path)
+        .map(|m| {
+            let nanos = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or(0);
+            (m.len(), nanos)
+        })
+        .unwrap_or((0, 0));
+    (path.to_path_buf(), len, mtime_nanos)
+}
+
+/// 毒锁容忍的 Mutex 锁定：推理 panic 不应让引擎缓存永久砖化。
+pub fn lock_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 扫描进度（前端轮询 `get_scan_progress`）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ScanProgress {
@@ -51,11 +75,17 @@ pub struct ScanProgress {
     pub running: bool,
 }
 
-/// 全局应用状态：库目录 + 数据库路径 + 扫描进度。
+/// 全局应用状态：库目录 + 数据库路径 + 扫描进度 + 长任务注册表。
+/// Clone 廉价且共享内部状态（Arc）：async command 把克隆移进
+/// spawn_blocking，watcher/自动索引队列也持有克隆，
+/// 三方看到的进度与取消状态是同一份（旧实现各建 AppState，
+/// 队列写入的进度 UI 永远看不到）。
+#[derive(Clone)]
 pub struct AppState {
     pub library_dir: PathBuf,
     pub db_path: PathBuf,
-    pub progress: Mutex<ScanProgress>,
+    pub progress: Arc<Mutex<ScanProgress>>,
+    pub tasks: Arc<tasks::TaskRegistry>,
 }
 
 impl AppState {
@@ -64,7 +94,8 @@ impl AppState {
         Self {
             library_dir,
             db_path,
-            progress: Mutex::new(ScanProgress::default()),
+            progress: Arc::new(Mutex::new(ScanProgress::default())),
+            tasks: Arc::new(tasks::TaskRegistry::new()),
         }
     }
 
@@ -113,15 +144,29 @@ pub fn run() {
             let db_path = library_dir.join("library.db");
             db::init_db(&db_path).map_err(|e| anyhow_err(&e.to_string()))?;
             let state = AppState::new(library_dir.clone());
-            // 启动清理超过30天的最近删除（移入系统回收站；失败保留记录）
-            let (purged, purge_errors) = commands::purge_expired_on_startup(&state);
-            if purged > 0 || !purge_errors.is_empty() {
-                eprintln!("[picnest] 最近删除过期清理 {} 项，错误 {:?}", purged, purge_errors);
+            // 启动清理超过30天的最近删除（移入系统回收站；失败保留记录）。
+            // 放后台线程：过期项很多时逐个移回收站不阻塞窗口出现。
+            {
+                let purge_state = state.clone();
+                std::thread::Builder::new()
+                    .name("picnest-purge-expired".into())
+                    .spawn(move || {
+                        let (purged, purge_errors) =
+                            commands::purge_expired_on_startup(&purge_state);
+                        if purged > 0 || !purge_errors.is_empty() {
+                            eprintln!(
+                                "[picnest] 最近删除过期清理 {} 项，错误 {:?}",
+                                purged, purge_errors
+                            );
+                        }
+                    })
+                    .ok();
             }
             // 文件监听失败不崩溃：watcher 内部自行吞错并重试。
-            watcher::start_watcher(library_dir.clone(), db_path);
+            // 传 AppState 克隆（共享进度/任务注册表），不再各建一份。
+            watcher::start_watcher(state.clone());
             // 启动后自动补跑未完成的索引（模型未下载的任务会跳过并说明）
-            index_queue::enqueue(library_dir);
+            index_queue::enqueue(state.clone());
             app.manage(state);
             Ok(())
         })
@@ -194,6 +239,8 @@ pub fn run() {
             commands::get_index_queue_status,
             commands::enqueue_index_queue,
             commands::set_index_queue_paused,
+            commands::get_task_progress,
+            commands::cancel_task,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PicNest application");

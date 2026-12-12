@@ -104,3 +104,10 @@ interface ScanProgress { phase:string; done:number; total:number; added:number; 
 - `download_model(kind)` kind 增加 `cnclip`（Chinese-CLIP 量化模型+词表，约 190.8MB，HuggingFace Xenova/chinese-clip-vit-base-patch16）
 - `get_semantic_status() / run_semantic_index(ids?) / clear_semantic_index()`
 - 顶部搜索：精确命中（文件名/路径/AI标签/OCR）在前，语义结果按相似度补充在后；搜索框麦克风走 WebView 语音识别，不可用时提示 Win+H
+
+## 长任务异步化与取消（2026-12-13 追加）
+- 长任务/批量/大查询 command 改 async + spawn_blocking（invoke 签名与返回不变）：import_folders、download_model、classify_assets、detect_faces、run_ocr_index、run_semantic_index、find_duplicates、batch_move/batch_rename/batch_delete/restore_deleted/permanent_delete/empty_recently_deleted、write_xmp、export_library/backup_library，及 list_*/get_library_stats/get_index_queue_status 等查询与批量标记。单行小写（评分/收藏/颜色/说明/标签/相簿改名等）保持同步，保快速连续编辑的顺序。
+- `get_task_progress() -> TaskProgress[]`：{ kind, label, phase, done, total(0=未知), running, cancelled, message }；kind = scan|download|classify|faces|ocr|semantic|duplicates|batch|xmp|export。
+- `cancel_task(kind) -> boolean`：协作式取消（kind 同上，或 "index_queue" 取消整个自动索引轮次）。已处理项保留落库，未处理项不标记已索引，可断点续跑；下载取消保留 .download 断点；扫描取消注销本次新注册文件夹且不标 missing。返回是否有运行中任务被取消。
+- 同类任务互斥：手动任务与自动索引同类不双跑（手动点击返回「已在运行」提示，队列等待手动任务结束）。不同类可并发，模型 Session 全进程缓存复用（指纹变化/下载完成失效重载）。
+- 自动索引触发：启动、导入完成、watcher 新文件/对账、模型下载完成、设置页手动入队；暂停/取消在单张粒度生效。IndexQueueStatus 增加 `current_kind`。

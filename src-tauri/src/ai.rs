@@ -173,6 +173,68 @@ fn load_session(path: &Path) -> Result<ort::session::Session, String> {
 }
 
 /// 单输入模型推理：返回全部输出（name -> 展平数据）。
+/// 人脸模型会话缓存：YuNet+SFace 两个 Session 全进程只保留一份，
+/// 模型文件指纹变化或下载完成后显式失效才重载。
+/// 旧实现每次检测（自动队列每块 20 张）都重载两个模型。
+/// 按单张图粒度取锁。识别模型缺失/加载失败时缓存「只检测」状态
+/// 与说明文案，文件补齐后指纹变化自动重载。
+struct FaceSessions {
+    det: ort::session::Session,
+    rec: Option<ort::session::Session>,
+    rec_note: String,
+}
+
+static FACE_CACHE: std::sync::Mutex<
+    Option<(
+        (crate::ModelFingerprint, Option<crate::ModelFingerprint>),
+        FaceSessions,
+    )>,
+> = std::sync::Mutex::new(None);
+
+pub fn invalidate_face_cache() {
+    *crate::lock_poison(&FACE_CACHE) = None;
+}
+
+fn with_face_sessions<T>(
+    state: &AppState,
+    f: impl FnOnce(&mut ort::session::Session, Option<&mut ort::session::Session>, &str) -> Result<T, String>,
+) -> Result<T, String> {
+    let det_path = face_det_model_path(state);
+    let rec_path = face_rec_model_path(state);
+    let fingerprint = (
+        crate::model_fingerprint(&det_path),
+        if rec_path.exists() {
+            Some(crate::model_fingerprint(&rec_path))
+        } else {
+            None
+        },
+    );
+    let mut guard = crate::lock_poison(&FACE_CACHE);
+    // 模型文件运行中被删时继续用已加载会话
+    let stale = guard
+        .as_ref()
+        .map(|(fp, _)| *fp != fingerprint && fingerprint.0 .1 > 0)
+        .unwrap_or(true);
+    if stale {
+        // 检测模型加载失败不缓存：修好文件后下次调用直接重试
+        let det = load_session(&det_path)?;
+        let (rec, rec_note) = if rec_path.exists() {
+            match load_session(&rec_path) {
+                Ok(s) => (Some(s), String::new()),
+                Err(e) => (None, format!("识别模型加载失败（{}），本次只检测不聚类。", e)),
+            }
+        } else {
+            (
+                None,
+                "人脸识别模型未下载（face-rec-sface.onnx），本次只检测人脸框、未按人物聚类；下载后重跑检测即可聚类。".to_string(),
+            )
+        };
+        *guard = Some((fingerprint, FaceSessions { det, rec, rec_note }));
+    }
+    let (_, sessions) = guard.as_mut().expect("sessions just loaded");
+    f(&mut sessions.det, sessions.rec.as_mut(), &sessions.rec_note)
+}
+
 fn run_session(
     session: &mut ort::session::Session,
     shape: (usize, usize, usize, usize),
@@ -288,6 +350,14 @@ fn pick_zero_shot_labels(scored: &[(String, f32)]) -> Vec<String> {
 /// 分类入口：Chinese-CLIP 可用时真 zero-shot（中文标签提示词匹配），
 /// 否则启发式 fallback 并如实说明。视频无图像塔输入，始终启发式。
 pub fn classify_assets(state: &AppState, ids: Option<Vec<i64>>) -> ClassifyResult {
+    classify_assets_ctx(state, ids, &crate::tasks::TaskContext::none())
+}
+
+pub fn classify_assets_ctx(
+    state: &AppState,
+    ids: Option<Vec<i64>>,
+    ctx: &crate::tasks::TaskContext,
+) -> ClassifyResult {
     let labels = load_ai_labels(state);
     let conn = match db::connect(state) {
         Ok(c) => c,
@@ -365,7 +435,15 @@ pub fn classify_assets(state: &AppState, ids: Option<Vec<i64>>) -> ClassifyResul
     let mut classified = 0i64;
     let mut zero_shot_count = 0i64;
     let mut heuristic_count = 0i64;
-    for asset in &assets {
+    let total = assets.len() as u64;
+    ctx.report(0, total, "AI 分类");
+    let mut cancelled = false;
+    for (done, asset) in assets.iter().enumerate() {
+        // 取消检查在处理前：已分类保留，未处理项 ai_tags 不动，可续跑
+        if ctx.checkpoint() {
+            cancelled = true;
+            break;
+        }
         let mut tags: Vec<String> = Vec::new();
         if asset.kind == "image" {
             if let Some(clf) = classifier.as_mut() {
@@ -398,6 +476,7 @@ pub fn classify_assets(state: &AppState, ids: Option<Vec<i64>>) -> ClassifyResul
             }
         }
         if tags.is_empty() {
+            ctx.report(done as u64 + 1, total, "AI 分类");
             continue;
         }
         let json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
@@ -410,6 +489,7 @@ pub fn classify_assets(state: &AppState, ids: Option<Vec<i64>>) -> ClassifyResul
         {
             classified += 1;
         }
+        ctx.report(done as u64 + 1, total, "AI 分类");
     }
     if zero_shot_count > 0 {
         crate::semantic::invalidate_embedding_cache();
@@ -452,7 +532,14 @@ pub fn classify_assets(state: &AppState, ids: Option<Vec<i64>>) -> ClassifyResul
         classified,
         used_clip,
         fallback,
-        message,
+        message: if cancelled {
+            format!(
+                "AI 分类已取消：已分类 {} 项，未处理项未标记，可再次运行续跑。",
+                classified
+            )
+        } else {
+            message
+        },
     }
 }
 
@@ -1076,6 +1163,14 @@ pub fn apply_detections(
 }
 
 pub fn detect_faces(state: &AppState, ids: Option<Vec<i64>>) -> DetectResult {
+    detect_faces_ctx(state, ids, &crate::tasks::TaskContext::none())
+}
+
+pub fn detect_faces_ctx(
+    state: &AppState,
+    ids: Option<Vec<i64>>,
+    ctx: &crate::tasks::TaskContext,
+) -> DetectResult {
     let det_path = face_det_model_path(state);
     if !det_path.exists() {
         return DetectResult {
@@ -1138,9 +1233,13 @@ pub fn detect_faces(state: &AppState, ids: Option<Vec<i64>>) -> DetectResult {
         }
     };
 
-    // 模型加载失败直接返回：不标 faces_checked、不动已有人脸，修好模型后可重跑
-    let mut det_session = match load_session(&det_path) {
-        Ok(s) => s,
+    // 模型加载失败直接返回：不标 faces_checked、不动已有人脸，修好模型后可重跑。
+    // 会话走全进程缓存（with_face_sessions），此处先验证可用并取识别说明。
+    let _ = &rec_path;
+    let (rec_available, rec_note) = match with_face_sessions(state, |_, rec, note| {
+        Ok((rec.is_some(), note.to_string()))
+    }) {
+        Ok(v) => v,
         Err(e) => {
             return DetectResult {
                 faces: 0,
@@ -1149,72 +1248,84 @@ pub fn detect_faces(state: &AppState, ids: Option<Vec<i64>>) -> DetectResult {
             }
         }
     };
-    let mut rec_note = String::new();
-    let mut rec_session = if rec_path.exists() {
-        match load_session(&rec_path) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                rec_note = format!("识别模型加载失败（{}），本次只检测不聚类。", e);
-                None
-            }
-        }
-    } else {
-        rec_note = "人脸识别模型未下载（face-rec-sface.onnx），本次只检测人脸框、未按人物聚类；下载后重跑检测即可聚类。".to_string();
-        None
-    };
 
     let mut clusters = ClusterState::load(&conn);
     let mut total_faces = 0i64;
     let mut errors: Vec<String> = Vec::new();
-    for asset in &assets {
+    let total = assets.len() as u64;
+    ctx.report(0, total, "人脸检测");
+    let mut cancelled = false;
+    for (done, asset) in assets.iter().enumerate() {
+        // 取消检查在处理前：已检测的保留，未处理项不标 faces_checked，可续跑
+        if ctx.checkpoint() {
+            cancelled = true;
+            break;
+        }
         // 解码/检测失败：旧人脸原样保留，不标 faces_checked，下轮可重试
         let img = match crate::orientation::decode_oriented(Path::new(&asset.path)) {
             Ok(i) => i.to_rgb8(),
             Err(e) => {
                 errors.push(format!("{}: {}", asset.filename, e));
-                continue;
-            }
-        };
-        let detected = match detect_in_image(&mut det_session, &img) {
-            Ok(d) => d,
-            Err(e) => {
-                errors.push(format!("{}: {}", asset.filename, e));
+                ctx.report(done as u64 + 1, total, "人脸检测");
                 continue;
             }
         };
         let (iw, ih) = (img.width() as f64, img.height() as f64);
-        let mut dets: Vec<NewFace> = Vec::with_capacity(detected.len());
-        for face in &detected {
-            let embedding = match rec_session.as_mut() {
-                Some(rec) => match sface_embedding(rec, &img, &face.landmarks) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        errors.push(format!("{}: 识别失败 {}", asset.filename, e));
-                        Vec::new()
-                    }
-                },
-                None => Vec::new(),
-            };
-            dets.push(NewFace {
-                bbox: serde_json::json!({
-                    "x": face.x as f64 / iw,
-                    "y": face.y as f64 / ih,
-                    "w": face.w as f64 / iw,
-                    "h": face.h as f64 / ih,
-                })
-                .to_string(),
-                confidence: face.score as f64,
-                embedding,
-            });
-        }
+        // 检测+识别在会话缓存锁内完成（单张粒度）；解码在锁外
+        let inference = with_face_sessions(state, |det_session, mut rec_session, _| {
+            let detected = detect_in_image(det_session, &img)?;
+            let mut dets: Vec<NewFace> = Vec::with_capacity(detected.len());
+            let mut rec_errors: Vec<String> = Vec::new();
+            for face in &detected {
+                let embedding = match rec_session.as_mut() {
+                    Some(rec) => match sface_embedding(rec, &img, &face.landmarks) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            rec_errors.push(format!("{}: 识别失败 {}", asset.filename, e));
+                            Vec::new()
+                        }
+                    },
+                    None => Vec::new(),
+                };
+                dets.push(NewFace {
+                    bbox: serde_json::json!({
+                        "x": face.x as f64 / iw,
+                        "y": face.y as f64 / ih,
+                        "w": face.w as f64 / iw,
+                        "h": face.h as f64 / ih,
+                    })
+                    .to_string(),
+                    confidence: face.score as f64,
+                    embedding,
+                });
+            }
+            Ok((dets, rec_errors))
+        });
+        let dets = match inference {
+            Ok((dets, rec_errors)) => {
+                errors.extend(rec_errors);
+                dets
+            }
+            Err(e) => {
+                errors.push(format!("{}: {}", asset.filename, e));
+                ctx.report(done as u64 + 1, total, "人脸检测");
+                continue;
+            }
+        };
         total_faces += apply_detections(&conn, asset.id, &dets, &mut clusters);
         // 只有检测真正成功才标记已检测（无脸也算）
         let _ = conn.execute(
             "UPDATE assets SET faces_checked = 1 WHERE id = ?1",
             rusqlite::params![asset.id],
         );
+        ctx.report(done as u64 + 1, total, "人脸检测");
     }
-    let mut message = if rec_session.is_some() {
+    let mut message = if cancelled {
+        format!(
+            "人脸检测已取消：已确认 {} 张人脸，未处理项未标记已检测，可再次运行续跑。",
+            total_faces
+        )
+    } else if rec_available {
         format!(
             "检测完成，共 {} 张人脸（SFace 质心聚类，余弦阈值 {}）。",
             total_faces, FACE_CLUSTER_THRESHOLD
@@ -1583,4 +1694,30 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn cancelled_classify_leaves_unprocessed_untagged() {
+        let state = test_state("classify-cancel");
+        let mut conn = db::connect(&state).unwrap();
+        let id = insert_asset(&mut conn, "/tmp/fake/landscape.jpg");
+        drop(conn);
+        let handle = state
+            .tasks
+            .begin(crate::tasks::kind::CLASSIFY, "AI 分类")
+            .unwrap();
+        state.tasks.cancel(crate::tasks::kind::CLASSIFY);
+        let result = classify_assets_ctx(&state, None, &handle.context());
+        assert_eq!(result.classified, 0);
+        assert!(result.message.contains("已取消"), "msg={}", result.message);
+        let conn = db::connect(&state).unwrap();
+        let tags: String = conn
+            .query_row("SELECT ai_tags FROM assets WHERE id=?1", [id], |r| r.get(0))
+            .unwrap();
+        assert!(tags == "[]" || tags.is_empty(), "未处理项不应被标记: {}", tags);
+        handle.finish("已取消");
+        // 取消后重跑可正常分类（启发式 fallback，无模型）
+        let result = classify_assets(&state, None);
+        assert_eq!(result.classified, 1, "msg={}", result.message);
+    }
+
 }

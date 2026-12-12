@@ -18,6 +18,47 @@ fn err<T>(msg: impl Into<String>) -> Result<T, String> {
     Err(msg.into())
 }
 
+/// 长任务/大查询统一走 spawn_blocking：Tauri 同步 command 在主线程
+/// 执行，扫描/索引/下载/批量文件操作会冻结窗口；async command
+/// 本身只做参数搬运，阻塞活全部进阻塞线程池。invoke 签名与
+/// 返回类型不变，前端零改动。
+async fn blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("后台任务执行失败: {}", e))?
+}
+
+/// 开始一类长任务（同类互斥，见 tasks 模块）。
+fn begin_task(
+    state: &AppState,
+    kind_name: &str,
+    label: &str,
+) -> Result<crate::tasks::TaskHandle, String> {
+    state.tasks.begin(kind_name, label).ok_or_else(|| {
+        format!(
+            "{}已在运行（可能是自动索引在跑），请等待完成或先取消后再试",
+            label
+        )
+    })
+}
+
+fn busy_result_ocr(message: String) -> crate::ocr::OcrIndexResult {
+    crate::ocr::OcrIndexResult { indexed: 0, with_text: 0, skipped: 0, errors: vec![], message }
+}
+fn busy_result_semantic(message: String) -> crate::semantic::SemanticIndexResult {
+    crate::semantic::SemanticIndexResult { indexed: 0, errors: vec![], message }
+}
+fn busy_result_classify(message: String) -> ai::ClassifyResult {
+    ai::ClassifyResult { classified: 0, used_clip: false, fallback: false, message }
+}
+fn busy_result_faces(message: String) -> ai::DetectResult {
+    ai::DetectResult { faces: 0, used_model: false, message }
+}
+
 /// 给 Asset 补上缩略图绝对路径（文件存在时才给）。
 fn with_thumbs(state: &AppState, mut asset: Asset) -> Asset {
     let small = crate::thumbs::small_path(&state.library_dir, asset.id);
@@ -91,7 +132,12 @@ fn sort_sql(sort: &Option<String>) -> &'static str {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStats, String> {
+pub async fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStats, String> {
+    let state = state.inner().clone();
+    blocking(move || get_library_stats_blocking(&state)).await
+}
+
+fn get_library_stats_blocking(state: &AppState) -> Result<LibraryStats, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let total: i64 = conn
         .query_row(
@@ -161,20 +207,30 @@ pub fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStats, Str
 }
 
 #[tauri::command]
-pub fn list_assets(
+pub async fn list_assets(
     state: State<'_, AppState>,
     filter: AssetFilter,
 ) -> Result<AssetListOut, String> {
+    let state = state.inner().clone();
+    blocking(move || list_assets_blocking(&state, filter)).await
+}
+
+fn list_assets_blocking(state: &AppState, filter: AssetFilter) -> Result<AssetListOut, String> {
     list_assets_impl(&state, filter, 1000)
 }
 
 /// 当前筛选条件下的全部素材 id（含未分页加载的），供「全选当前视图」。
 /// 人物/标签/收藏/智能文件夹/搜索等 filter 与 list_assets 完全一致。
 #[tauri::command]
-pub fn list_asset_ids(
+pub async fn list_asset_ids(
     state: State<'_, AppState>,
     filter: AssetFilter,
 ) -> Result<Vec<i64>, String> {
+    let state = state.inner().clone();
+    blocking(move || list_asset_ids_blocking(&state, filter)).await
+}
+
+fn list_asset_ids_blocking(state: &AppState, filter: AssetFilter) -> Result<Vec<i64>, String> {
     let mut filter = filter;
     filter.offset = Some(0);
     filter.limit = Some(100_000);
@@ -601,10 +657,15 @@ pub struct TimeBucket {
 /// 右侧时间滚动条跳转。月份取 COALESCE(taken_at, created_at)。
 /// 语义补充结果不计入（分组视图在有搜索词时前端会关闭）。
 #[tauri::command]
-pub fn list_time_buckets(
+pub async fn list_time_buckets(
     state: State<'_, AppState>,
     filter: AssetFilter,
 ) -> Result<Vec<TimeBucket>, String> {
+    let state = state.inner().clone();
+    blocking(move || list_time_buckets_blocking(&state, filter)).await
+}
+
+fn list_time_buckets_blocking(state: &AppState, filter: AssetFilter) -> Result<Vec<TimeBucket>, String> {
     list_time_buckets_impl(&state, filter)
 }
 
@@ -644,7 +705,12 @@ pub fn list_time_buckets_impl(
 }
 
 #[tauri::command]
-pub fn get_asset(state: State<'_, AppState>, id: i64) -> Result<Asset, String> {
+pub async fn get_asset(state: State<'_, AppState>, id: i64) -> Result<Asset, String> {
+    let state = state.inner().clone();
+    blocking(move || get_asset_blocking(&state, id)).await
+}
+
+fn get_asset_blocking(state: &AppState, id: i64) -> Result<Asset, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let asset = get_asset_or_err(&conn, id)?;
     Ok(with_thumbs(&state, asset))
@@ -664,33 +730,70 @@ pub struct ImportResult {
 }
 
 #[tauri::command]
-pub fn import_folders(
+pub async fn import_folders(
     state: State<'_, AppState>,
     paths: Vec<String>,
 ) -> Result<ImportResult, String> {
-    let outcome = scanner::scan_folders(&state, &paths);
-    // 导入/扫描完成后自动排队增量索引
-    crate::index_queue::enqueue(state.library_dir.clone());
-    Ok(ImportResult {
-        scanned: outcome.scanned,
-        added: outcome.added,
-        updated: outcome.updated,
-        skipped: outcome.skipped,
-        errors: outcome.errors,
+    let state = state.inner().clone();
+    let handle = begin_task(&state, crate::tasks::kind::SCAN, "扫描")?;
+    blocking(move || {
+        let ctx = handle.context();
+        let outcome = scanner::scan_folders_ctx(&state, &paths, &ctx);
+        handle.finish(if outcome.cancelled {
+            "扫描已取消"
+        } else {
+            "扫描完成"
+        });
+        // 导入/扫描完成后自动排队增量索引（取消时已入库的也需要索引；
+        // 未入库的不会被队列处理，因为队列只看库中待索引项）
+        crate::index_queue::enqueue(state.clone());
+        Ok(ImportResult {
+            scanned: outcome.scanned,
+            added: outcome.added,
+            updated: outcome.updated,
+            skipped: outcome.skipped,
+            errors: outcome.errors,
+        })
     })
+    .await
 }
 
 #[tauri::command]
-pub fn get_index_queue_status(
+pub async fn get_index_queue_status(
     state: State<'_, AppState>,
 ) -> Result<crate::index_queue::IndexQueueStatus, String> {
+    let state = state.inner().clone();
+    blocking(move || get_index_queue_status_blocking(&state)).await
+}
+
+fn get_index_queue_status_blocking(state: &AppState) -> Result<crate::index_queue::IndexQueueStatus, String> {
     Ok(crate::index_queue::status(&state))
 }
 
 #[tauri::command]
 pub fn enqueue_index_queue(state: State<'_, AppState>) -> Result<bool, String> {
-    crate::index_queue::enqueue(state.library_dir.clone());
+    crate::index_queue::enqueue(state.inner().clone());
     Ok(true)
+}
+
+/// 全部长任务进度快照（扫描/下载/分类/人脸/OCR/语义/批量等），
+/// 设置页与横幅轮询展示进度条与取消按钮。
+#[tauri::command]
+pub fn get_task_progress(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::tasks::TaskProgress>, String> {
+    Ok(state.tasks.snapshot())
+}
+
+/// 取消长任务：kind 取 TaskProgress.kind，或 "index_queue"
+/// 取消整个自动索引轮次。协作式取消：已处理保留、未处理不标记。
+/// 返回是否有运行中的任务被取消。
+#[tauri::command]
+pub fn cancel_task(state: State<'_, AppState>, kind: String) -> Result<bool, String> {
+    if kind == crate::tasks::kind::INDEX_QUEUE {
+        return Ok(crate::index_queue::cancel_queue(&state));
+    }
+    Ok(state.tasks.cancel(&kind))
 }
 
 #[tauri::command]
@@ -709,7 +812,12 @@ pub fn get_scan_progress(state: State<'_, AppState>) -> ScanProgress {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn list_tags(state: State<'_, AppState>) -> Result<Vec<Tag>, String> {
+pub async fn list_tags(state: State<'_, AppState>) -> Result<Vec<Tag>, String> {
+    let state = state.inner().clone();
+    blocking(move || list_tags_blocking(&state)).await
+}
+
+fn list_tags_blocking(state: &AppState) -> Result<Vec<Tag>, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare("SELECT id, name, color FROM tags ORDER BY name")
@@ -830,11 +938,16 @@ pub fn set_color(
 
 /// 隐藏/取消隐藏（只改库标记，不动真实文件；隐藏项不出现在普通视图与搜索）。
 #[tauri::command]
-pub fn set_hidden(
+pub async fn set_hidden(
     state: State<'_, AppState>,
     ids: Vec<i64>,
     hidden: bool,
 ) -> Result<i64, String> {
+    let state = state.inner().clone();
+    blocking(move || set_hidden_blocking(&state, ids, hidden)).await
+}
+
+fn set_hidden_blocking(state: &AppState, ids: Vec<i64>, hidden: bool) -> Result<i64, String> {
     set_hidden_impl(&state, &ids, hidden)
 }
 
@@ -872,11 +985,16 @@ pub fn set_caption_impl(state: &AppState, id: i64, caption: Option<String>) -> R
 /// 修改拍摄日期（批量；只改库记录。date_edited=1 后重扫不被 EXIF 覆盖。
 /// taken_at 传 None 清除并恢复跟随 EXIF。格式 YYYY-MM-DDTHH:MM:SS 或 YYYY-MM-DD。）
 #[tauri::command]
-pub fn set_taken_at(
+pub async fn set_taken_at(
     state: State<'_, AppState>,
     ids: Vec<i64>,
     taken_at: Option<String>,
 ) -> Result<i64, String> {
+    let state = state.inner().clone();
+    blocking(move || set_taken_at_blocking(&state, ids, taken_at)).await
+}
+
+fn set_taken_at_blocking(state: &AppState, ids: Vec<i64>, taken_at: Option<String>) -> Result<i64, String> {
     set_taken_at_impl(&state, &ids, taken_at)
 }
 
@@ -954,7 +1072,12 @@ pub fn remove_tag_from_asset(
 }
 
 #[tauri::command]
-pub fn list_asset_tags(state: State<'_, AppState>, id: i64) -> Result<Vec<db::Tag>, String> {
+pub async fn list_asset_tags(state: State<'_, AppState>, id: i64) -> Result<Vec<db::Tag>, String> {
+    let state = state.inner().clone();
+    blocking(move || list_asset_tags_blocking(&state, id)).await
+}
+
+fn list_asset_tags_blocking(state: &AppState, id: i64) -> Result<Vec<db::Tag>, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     db::tags_for_asset(&conn, id).map_err(|e| e.to_string())
 }
@@ -964,11 +1087,16 @@ pub fn list_asset_tags(state: State<'_, AppState>, id: i64) -> Result<Vec<db::Ta
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn batch_tag(
+pub async fn batch_tag(
     state: State<'_, AppState>,
     ids: Vec<i64>,
     tag_ids: Vec<i64>,
 ) -> Result<i64, String> {
+    let state = state.inner().clone();
+    blocking(move || batch_tag_blocking(&state, ids, tag_ids)).await
+}
+
+fn batch_tag_blocking(state: &AppState, ids: Vec<i64>, tag_ids: Vec<i64>) -> Result<i64, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let mut ok = 0i64;
     for id in ids {
@@ -1145,19 +1273,49 @@ pub struct BatchResult {
 }
 
 #[tauri::command]
-pub fn batch_move(
+pub async fn batch_move(
     state: State<'_, AppState>,
     ids: Vec<i64>,
     dest_dir: String,
 ) -> Result<BatchResult, String> {
+    let state = state.inner().clone();
+    let handle = begin_task(&state, crate::tasks::kind::BATCH, "批量移动")?;
+    blocking(move || {
+        let ctx = handle.context();
+        let result = batch_move_blocking(&state, ids, dest_dir, &ctx);
+        handle.finish(match &result {
+            Ok(_) => "完成",
+            Err(e) => e.as_str(),
+        });
+        result
+    })
+    .await
+}
+
+fn batch_move_blocking(
+    state: &AppState,
+    ids: Vec<i64>,
+    dest_dir: String,
+    ctx: &crate::tasks::TaskContext) -> Result<BatchResult, String> {
     let dest = PathBuf::from(&dest_dir);
     if !dest.is_dir() {
         return err(format!("目标文件夹不存在: {}", dest_dir));
     }
-    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
     let mut moved = 0i64;
     let mut errors = Vec::new();
-    for id in ids {
+    let total = ids.len() as u64;
+    ctx.report(0, total, "批量移动");
+    for (done, id) in ids.into_iter().enumerate() {
+        if ctx.checkpoint() {
+            errors.push(format!(
+                "已取消：已处理 {}/{}，剩余 {} 项未移动",
+                done,
+                total,
+                total - done as u64
+            ));
+            break;
+        }
         let asset = match db::get_asset_by_id(&conn, id) {
             Ok(Some(a)) => a,
             _ => {
@@ -1187,6 +1345,7 @@ pub fn batch_move(
             }
             Err(e) => errors.push(format!("{}: {}", asset.path, e)),
         }
+        ctx.report(done as u64 + 1, total, "批量移动");
     }
     Ok(BatchResult {
         moved,
@@ -1219,15 +1378,45 @@ fn validate_filename(name: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn batch_rename(
+pub async fn batch_rename(
     state: State<'_, AppState>,
     ids: Vec<i64>,
     pattern: String,
 ) -> Result<BatchResult, String> {
-    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let state = state.inner().clone();
+    let handle = begin_task(&state, crate::tasks::kind::BATCH, "批量重命名")?;
+    blocking(move || {
+        let ctx = handle.context();
+        let result = batch_rename_blocking(&state, ids, pattern, &ctx);
+        handle.finish(match &result {
+            Ok(_) => "完成",
+            Err(e) => e.as_str(),
+        });
+        result
+    })
+    .await
+}
+
+fn batch_rename_blocking(
+    state: &AppState,
+    ids: Vec<i64>,
+    pattern: String,
+    ctx: &crate::tasks::TaskContext) -> Result<BatchResult, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
     let mut renamed = 0i64;
     let mut errors = Vec::new();
+    let total = ids.len() as u64;
+    ctx.report(0, total, "批量重命名");
     for (i, id) in ids.iter().enumerate() {
+        if ctx.checkpoint() {
+            errors.push(format!(
+                "已取消：已处理 {}/{}，剩余 {} 项未重命名",
+                i,
+                total,
+                total - i as u64
+            ));
+            break;
+        }
         let asset = match db::get_asset_by_id(&conn, *id) {
             Ok(Some(a)) => a,
             _ => {
@@ -1290,6 +1479,7 @@ pub fn batch_rename(
             }
             Err(e) => errors.push(format!("{}: {}", asset.path, e)),
         }
+        ctx.report(i as u64 + 1, total, "批量重命名");
     }
     Ok(BatchResult {
         moved: 0,
@@ -1300,22 +1490,61 @@ pub fn batch_rename(
 }
 
 #[tauri::command]
-pub fn batch_delete(
+pub async fn batch_delete(
     state: State<'_, AppState>,
     ids: Vec<i64>,
 ) -> Result<BatchResult, String> {
+    let state = state.inner().clone();
+    let handle = begin_task(&state, crate::tasks::kind::BATCH, "批量删除")?;
+    blocking(move || {
+        let ctx = handle.context();
+        let result = batch_delete_blocking(&state, ids, &ctx);
+        handle.finish(match &result {
+            Ok(_) => "完成",
+            Err(e) => e.as_str(),
+        });
+        result
+    })
+    .await
+}
+
+fn batch_delete_blocking(
+    state: &AppState,
+    ids: Vec<i64>,
+    ctx: &crate::tasks::TaskContext) -> Result<BatchResult, String> {
     // 普通删除 = 软删除：只标记 deleted_at，不动原文件/缩略图/标签评分。
-    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-    let (deleted, errors) = soft_delete_assets(&conn, &ids, &now);
+    let (deleted, errors) = soft_delete_assets_ctx(&conn, &ids, &now, ctx);
     Ok(BatchResult { moved: 0, renamed: 0, deleted, errors })
 }
 
 /// 软删除（可测）：已删/不存在的跳过并记 error。
 pub fn soft_delete_assets(conn: &rusqlite::Connection, ids: &[i64], now: &str) -> (i64, Vec<String>) {
+    soft_delete_assets_ctx(conn, ids, now, &crate::tasks::TaskContext::none())
+}
+
+pub fn soft_delete_assets_ctx(
+    conn: &rusqlite::Connection,
+    ids: &[i64],
+    now: &str,
+    ctx: &crate::tasks::TaskContext,
+) -> (i64, Vec<String>) {
     let mut deleted = 0i64;
     let mut errors = Vec::new();
-    for id in ids {
+    let total = ids.len() as u64;
+    ctx.report(0, total, "批量删除");
+    for (done, id) in ids.iter().enumerate() {
+        if ctx.checkpoint() {
+            errors.push(format!(
+                "已取消：已处理 {}/{}，剩余 {} 项未删除",
+                done,
+                total,
+                total - done as u64
+            ));
+            break;
+        }
+        ctx.report(done as u64 + 1, total, "批量删除");
         match conn.execute(
             "UPDATE assets SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
             params![now, id],
@@ -1334,9 +1563,29 @@ pub fn soft_delete_assets(conn: &rusqlite::Connection, ids: &[i64], now: &str) -
 
 /// 恢复（可测）：清空 deleted_at，标签/评分/收藏原样保留。
 pub fn restore_assets(conn: &rusqlite::Connection, ids: &[i64]) -> (i64, Vec<String>) {
+    restore_assets_ctx(conn, ids, &crate::tasks::TaskContext::none())
+}
+
+pub fn restore_assets_ctx(
+    conn: &rusqlite::Connection,
+    ids: &[i64],
+    ctx: &crate::tasks::TaskContext,
+) -> (i64, Vec<String>) {
     let mut restored = 0i64;
     let mut errors = Vec::new();
-    for id in ids {
+    let total = ids.len() as u64;
+    ctx.report(0, total, "恢复删除");
+    for (done, id) in ids.iter().enumerate() {
+        if ctx.checkpoint() {
+            errors.push(format!(
+                "已取消：已处理 {}/{}，剩余 {} 项未恢复",
+                done,
+                total,
+                total - done as u64
+            ));
+            break;
+        }
+        ctx.report(done as u64 + 1, total, "恢复删除");
         match conn.execute(
             "UPDATE assets SET deleted_at = NULL WHERE id = ?1 AND deleted_at IS NOT NULL",
             params![id],
@@ -1357,9 +1606,38 @@ pub fn permanent_delete_assets(
     ids: &[i64],
     deleter: &dyn Fn(&Path) -> Result<(), String>,
 ) -> (i64, Vec<String>) {
+    permanent_delete_assets_ctx(
+        conn,
+        library_dir,
+        ids,
+        deleter,
+        &crate::tasks::TaskContext::none(),
+    )
+}
+
+pub fn permanent_delete_assets_ctx(
+    conn: &rusqlite::Connection,
+    library_dir: &Path,
+    ids: &[i64],
+    deleter: &dyn Fn(&Path) -> Result<(), String>,
+    ctx: &crate::tasks::TaskContext,
+) -> (i64, Vec<String>) {
     let mut deleted = 0i64;
     let mut errors = Vec::new();
-    for id in ids {
+    let total = ids.len() as u64;
+    ctx.report(0, total, "彻底删除");
+    for (done, id) in ids.iter().enumerate() {
+        // 取消只在项与项之间：单项的回收站删除+删记录不被中途打断
+        if ctx.checkpoint() {
+            errors.push(format!(
+                "已取消：已处理 {}/{}，剩余 {} 项保留在最近删除中",
+                done,
+                total,
+                total - done as u64
+            ));
+            break;
+        }
+        ctx.report(done as u64 + 1, total, "彻底删除");
         let asset = match db::get_asset_by_id(conn, *id) {
             Ok(Some(a)) => a,
             _ => { errors.push(format!("资产 {} 不存在", id)); continue; }
@@ -1433,29 +1711,76 @@ pub fn purge_expired_on_startup(state: &AppState) -> (i64, Vec<String>) {
 pub struct RestoreResult { pub restored: i64, pub errors: Vec<String> }
 
 #[tauri::command]
-pub fn restore_deleted(state: State<'_, AppState>, ids: Vec<i64>) -> Result<RestoreResult, String> {
-    let conn = db::connect(&state).map_err(|e| e.to_string())?;
-    let (restored, errors) = restore_assets(&conn, &ids);
+pub async fn restore_deleted(state: State<'_, AppState>, ids: Vec<i64>) -> Result<RestoreResult, String> {
+    let state = state.inner().clone();
+    let handle = begin_task(&state, crate::tasks::kind::BATCH, "恢复删除")?;
+    blocking(move || {
+        let ctx = handle.context();
+        let result = restore_deleted_blocking(&state, ids, &ctx);
+        handle.finish(match &result {
+            Ok(_) => "完成",
+            Err(e) => e.as_str(),
+        });
+        result
+    })
+    .await
+}
+
+fn restore_deleted_blocking(state: &AppState, ids: Vec<i64>, ctx: &crate::tasks::TaskContext) -> Result<RestoreResult, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    let (restored, errors) = restore_assets_ctx(&conn, &ids, ctx);
     Ok(RestoreResult { restored, errors })
 }
 
 #[tauri::command]
-pub fn permanent_delete(state: State<'_, AppState>, ids: Vec<i64>) -> Result<BatchResult, String> {
-    let conn = db::connect(&state).map_err(|e| e.to_string())?;
-    let (deleted, errors) = permanent_delete_assets(&conn, &state.library_dir, &ids, &trash_deleter);
+pub async fn permanent_delete(state: State<'_, AppState>, ids: Vec<i64>) -> Result<BatchResult, String> {
+    let state = state.inner().clone();
+    let handle = begin_task(&state, crate::tasks::kind::BATCH, "彻底删除")?;
+    blocking(move || {
+        let ctx = handle.context();
+        let result = permanent_delete_blocking(&state, ids, &ctx);
+        handle.finish(match &result {
+            Ok(_) => "完成",
+            Err(e) => e.as_str(),
+        });
+        result
+    })
+    .await
+}
+
+fn permanent_delete_blocking(state: &AppState, ids: Vec<i64>, ctx: &crate::tasks::TaskContext) -> Result<BatchResult, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    let (deleted, errors) =
+        permanent_delete_assets_ctx(&conn, &state.library_dir, &ids, &trash_deleter, ctx);
     Ok(BatchResult { moved: 0, renamed: 0, deleted, errors })
 }
 
 #[tauri::command]
-pub fn empty_recently_deleted(state: State<'_, AppState>) -> Result<BatchResult, String> {
-    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+pub async fn empty_recently_deleted(state: State<'_, AppState>) -> Result<BatchResult, String> {
+    let state = state.inner().clone();
+    let handle = begin_task(&state, crate::tasks::kind::BATCH, "清空最近删除")?;
+    blocking(move || {
+        let ctx = handle.context();
+        let result = empty_recently_deleted_blocking(&state, &ctx);
+        handle.finish(match &result {
+            Ok(_) => "完成",
+            Err(e) => e.as_str(),
+        });
+        result
+    })
+    .await
+}
+
+fn empty_recently_deleted_blocking(state: &AppState, ctx: &crate::tasks::TaskContext) -> Result<BatchResult, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
     let ids: Vec<i64> = {
         let mut stmt = conn.prepare("SELECT id FROM assets WHERE deleted_at IS NOT NULL")
             .map_err(|e| e.to_string())?;
         let rows = stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
         rows.filter_map(|r| r.ok()).collect()
     };
-    let (deleted, errors) = permanent_delete_assets(&conn, &state.library_dir, &ids, &trash_deleter);
+    let (deleted, errors) =
+        permanent_delete_assets_ctx(&conn, &state.library_dir, &ids, &trash_deleter, ctx);
     Ok(BatchResult { moved: 0, renamed: 0, deleted, errors })
 }
 
@@ -1574,8 +1899,29 @@ pub fn near_duplicate_groups(
 }
 
 #[tauri::command]
-pub fn find_duplicates(state: State<'_, AppState>) -> Result<Vec<DuplicateGroup>, String> {
-    let mut conn = db::connect(&state).map_err(|e| e.to_string())?;
+pub async fn find_duplicates(
+    state: State<'_, AppState>,
+) -> Result<Vec<DuplicateGroup>, String> {
+    let state = state.inner().clone();
+    let handle = begin_task(&state, crate::tasks::kind::DUPLICATES, "查找重复")?;
+    blocking(move || {
+        let ctx = handle.context();
+        let result = find_duplicates_blocking(&state, &ctx);
+        handle.finish(match &result {
+            Ok(_) => "完成",
+            Err(e) => e.as_str(),
+        });
+        result
+    })
+    .await
+}
+
+fn find_duplicates_blocking(
+    state: &AppState,
+    ctx: &crate::tasks::TaskContext,
+) -> Result<Vec<DuplicateGroup>, String> {
+    ctx.report(0, 0, "查找重复");
+    let mut conn = db::connect(state).map_err(|e| e.to_string())?;
     let mut groups: Vec<DuplicateGroup> = Vec::new();
 
     // 1) SHA256 精确重复
@@ -1647,6 +1993,10 @@ pub fn find_duplicates(state: State<'_, AppState>) -> Result<Vec<DuplicateGroup>
         groups.extend(near_duplicate_groups(&items, &exact_pairs));
     }
 
+    // 取消时不写回：duplicates 表保持上次结果，不留半成品统计
+    if ctx.checkpoint() {
+        return err("查找重复已取消");
+    }
     // 写回 duplicates 表（供统计用）
     {
         let _ = conn.execute("DELETE FROM duplicates", []);
@@ -1682,7 +2032,12 @@ pub fn ai_tag_counts(conn: &rusqlite::Connection) -> Result<Vec<AiTagCount>, Str
 }
 
 #[tauri::command]
-pub fn list_ai_tags(state: State<'_, AppState>) -> Result<Vec<AiTagCount>, String> {
+pub async fn list_ai_tags(state: State<'_, AppState>) -> Result<Vec<AiTagCount>, String> {
+    let state = state.inner().clone();
+    blocking(move || list_ai_tags_blocking(&state)).await
+}
+
+fn list_ai_tags_blocking(state: &AppState) -> Result<Vec<AiTagCount>, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     ai_tag_counts(&conn)
 }
@@ -1693,7 +2048,12 @@ pub fn list_ai_tags(state: State<'_, AppState>) -> Result<Vec<AiTagCount>, Strin
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn list_albums(state: State<'_, AppState>) -> Result<Vec<Album>, String> {
+pub async fn list_albums(state: State<'_, AppState>) -> Result<Vec<Album>, String> {
+    let state = state.inner().clone();
+    blocking(move || list_albums_blocking(&state)).await
+}
+
+fn list_albums_blocking(state: &AppState) -> Result<Vec<Album>, String> {
     list_albums_impl(&state)
 }
 
@@ -1789,11 +2149,16 @@ pub fn delete_album_impl(state: &AppState, id: i64) -> Result<bool, String> {
 
 /// 加入相簿（已在相簿内的自动跳过）。返回实际新增数。不移动真实文件。
 #[tauri::command]
-pub fn add_to_album(
+pub async fn add_to_album(
     state: State<'_, AppState>,
     album_id: i64,
     asset_ids: Vec<i64>,
 ) -> Result<i64, String> {
+    let state = state.inner().clone();
+    blocking(move || add_to_album_blocking(&state, album_id, asset_ids)).await
+}
+
+fn add_to_album_blocking(state: &AppState, album_id: i64, asset_ids: Vec<i64>) -> Result<i64, String> {
     add_to_album_impl(&state, album_id, asset_ids)
 }
 
@@ -1824,11 +2189,16 @@ pub fn add_to_album_impl(
 
 /// 从相簿移除（只解除关联，不删照片）。返回实际移除数。
 #[tauri::command]
-pub fn remove_from_album(
+pub async fn remove_from_album(
     state: State<'_, AppState>,
     album_id: i64,
     asset_ids: Vec<i64>,
 ) -> Result<i64, String> {
+    let state = state.inner().clone();
+    blocking(move || remove_from_album_blocking(&state, album_id, asset_ids)).await
+}
+
+fn remove_from_album_blocking(state: &AppState, album_id: i64, asset_ids: Vec<i64>) -> Result<i64, String> {
     remove_from_album_impl(&state, album_id, asset_ids)
 }
 
@@ -1855,7 +2225,12 @@ pub fn remove_from_album_impl(
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn list_smart_folders(state: State<'_, AppState>) -> Result<Vec<SmartFolder>, String> {
+pub async fn list_smart_folders(state: State<'_, AppState>) -> Result<Vec<SmartFolder>, String> {
+    let state = state.inner().clone();
+    blocking(move || list_smart_folders_blocking(&state)).await
+}
+
+fn list_smart_folders_blocking(state: &AppState) -> Result<Vec<SmartFolder>, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare("SELECT id, name, rules FROM smart_folders ORDER BY name")
@@ -1913,7 +2288,12 @@ pub fn delete_smart_folder(state: State<'_, AppState>, id: i64) -> Result<bool, 
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn get_ai_status(state: State<'_, AppState>) -> Result<db::AiStatus, String> {
+pub async fn get_ai_status(state: State<'_, AppState>) -> Result<db::AiStatus, String> {
+    let state = state.inner().clone();
+    blocking(move || get_ai_status_blocking(&state)).await
+}
+
+fn get_ai_status_blocking(state: &AppState) -> Result<db::AiStatus, String> {
     Ok(ai::ai_status(&state))
 }
 
@@ -2045,7 +2425,21 @@ fn write_download_meta(meta: &std::path::Path, src: &str, total: Option<u64>) {
 /// 大小校验后原子改名。失败保留 .download 临时文件，下次点击从断点继续；
 /// 但 416/206 错位/跨源大小不一致时临时文件不可信，删掉从头下，
 /// 绝不把错误页或拼接残文件 finalize 成"成功"。
+#[cfg(test)]
 fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, String> {
+    download_one_ctx(state, url, filename, &crate::tasks::TaskContext::none())
+}
+
+/// 可取消/报进度的下载：取消时保留 .download 临时文件与 meta 断点，
+/// 不 finalize、不删除，再次点击从断点继续（与中断语义一致）。
+/// 重试/续传/大小校验逻辑与原 download_one 完全一致，仅把
+/// io::copy 换成逐块拷贝以便检查取消与上报字节进度。
+fn download_one_ctx(
+    state: &AppState,
+    url: &str,
+    filename: &str,
+    ctx: &crate::tasks::TaskContext,
+) -> Result<u64, String> {
     let dir = state.models_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 models 目录失败: {}", e))?;
     let target = dir.join(filename);
@@ -2083,9 +2477,21 @@ fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, Stri
     let mut skip_backoff = false;
     // 初次 + 重试，源之间轮换（镜像/官方交替）；RestartFresh 不算失败、不退避
     for attempt in 0..8u32 {
+        if ctx.checkpoint() {
+            let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+            return Err(format!(
+                "下载已取消：已下载 {} 字节保留断点，再次点击下载会从断点继续",
+                size
+            ));
+        }
         if attempt > 0 && !skip_backoff {
             let backoff = std::cmp::min(2u64 << (attempt - 1).min(4), 30);
-            std::thread::sleep(std::time::Duration::from_secs(backoff));
+            // 退避分片睡眠，取消不必等满退避时长
+            let mut slept = 0u64;
+            while slept < backoff * 1000 && !ctx.is_cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                slept += 200;
+            }
         }
         skip_backoff = false;
         let src = &sources[(attempt as usize) % sources.len()];
@@ -2186,7 +2592,32 @@ fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, Stri
                     Err(e) => return Err(format!("写入临时文件失败: {}", e)),
                 };
                 let mut reader = resp.body_mut().as_reader();
-                match std::io::copy(&mut reader, &mut file) {
+                // 逐块拷贝（等价 io::copy）：每块检查取消、上报字节进度。
+                // 取消返回特殊标记错误，上层直接终止不重试、保留断点。
+                let copy_result = (|| -> std::io::Result<()> {
+                    use std::io::{Read, Write};
+                    let base = if append { existing } else { 0 };
+                    let mut written = 0u64;
+                    let mut buf = [0u8; 64 * 1024];
+                    ctx.report(base, expected_total.unwrap_or(0), filename);
+                    loop {
+                        if ctx.is_cancelled() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "picnest-download-cancelled",
+                            ));
+                        }
+                        let n = reader.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        file.write_all(&buf[..n])?;
+                        written += n as u64;
+                        ctx.report(base + written, expected_total.unwrap_or(0), filename);
+                    }
+                    file.flush()
+                })();
+                match copy_result {
                     Ok(_) => {
                         drop(file);
                         let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
@@ -2215,6 +2646,12 @@ fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, Stri
                     Err(e) => {
                         drop(file);
                         let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                        if ctx.is_cancelled() {
+                            return Err(format!(
+                                "下载已取消：已下载 {} 字节保留断点，再次点击下载会从断点继续",
+                                size
+                            ));
+                        }
                         last_err = format!("{} 下载中断: {}（已下载 {} 字节）", src, e, size);
                         continue;
                     }
@@ -2232,9 +2669,57 @@ fn download_one(state: &AppState, url: &str, filename: &str) -> Result<u64, Stri
 }
 
 #[tauri::command]
-pub fn download_model(state: State<'_, AppState>, kind: String) -> Result<DownloadResult, String> {
+pub async fn download_model(
+    state: State<'_, AppState>,
+    kind: String,
+) -> Result<DownloadResult, String> {
+    let state = state.inner().clone();
+    // 替换使用中的模型文件在 Windows 上会因文件占用失败：
+    // 同模型任务（手动或自动索引）在跑时先拒绝下载。
+    let related: &[&str] = match kind.as_str() {
+        "clip" | "cnclip" => &[crate::tasks::kind::CLASSIFY, crate::tasks::kind::SEMANTIC],
+        "face" => &[crate::tasks::kind::FACES],
+        "ocr" => &[crate::tasks::kind::OCR],
+        _ => &[],
+    };
+    if related.iter().any(|k| state.tasks.is_running(k)) {
+        return Ok(DownloadResult {
+            ok: false,
+            message: "相关索引/分类任务正在使用该模型，请等待完成或先取消后再下载（避免替换使用中的模型文件）".into(),
+        });
+    }
+    let handle = match begin_task(&state, crate::tasks::kind::DOWNLOAD, "下载模型") {
+        Ok(h) => h,
+        Err(e) => return Ok(DownloadResult { ok: false, message: e }),
+    };
+    blocking(move || {
+        let ctx = handle.context();
+        let result = download_model_blocking(&state, &kind, &ctx);
+        if let Ok(r) = &result {
+            handle.finish(&r.message);
+            if r.ok {
+                // 模型刚就绪：失效旧引擎会话缓存，并自动补跑待索引项
+                match kind.as_str() {
+                    "clip" | "cnclip" => crate::semantic::invalidate_engine_cache(),
+                    "face" => ai::invalidate_face_cache(),
+                    "ocr" => crate::ocr::invalidate_engine_cache(),
+                    _ => {}
+                }
+                crate::index_queue::enqueue(state.clone());
+            }
+        }
+        result
+    })
+    .await
+}
+
+fn download_model_blocking(
+    state: &AppState,
+    kind: &str,
+    ctx: &crate::tasks::TaskContext,
+) -> Result<DownloadResult, String> {
     // kind -> [(url, filename)]；ocr 需检测+识别+字典三件套
-    let files: Vec<(&str, &str)> = match kind.as_str() {
+    let files: Vec<(&str, &str)> = match kind {
         // 分类复用 Chinese-CLIP 双塔（英文 CLIP 单塔无法 zero-shot，已退役）
         "clip" | "cnclip" => vec![
             (crate::semantic::CNCLIP_MODEL_URL, crate::semantic::CNCLIP_MODEL_FILE),
@@ -2259,7 +2744,7 @@ pub fn download_model(state: State<'_, AppState>, kind: String) -> Result<Downlo
     let mut total = 0u64;
     let mut names = Vec::new();
     for (url, filename) in files {
-        match download_one(&state, url, filename) {
+        match download_one_ctx(state, url, filename, ctx) {
             Ok(size) => {
                 total += size;
                 names.push(filename.to_string());
@@ -2288,20 +2773,53 @@ pub fn download_model(state: State<'_, AppState>, kind: String) -> Result<Downlo
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn get_ocr_status(state: State<'_, AppState>) -> Result<crate::ocr::OcrStatus, String> {
+pub async fn get_ocr_status(state: State<'_, AppState>) -> Result<crate::ocr::OcrStatus, String> {
+    let state = state.inner().clone();
+    blocking(move || get_ocr_status_blocking(&state)).await
+}
+
+fn get_ocr_status_blocking(state: &AppState) -> Result<crate::ocr::OcrStatus, String> {
     Ok(crate::ocr::ocr_status(&state))
 }
 
 #[tauri::command]
-pub fn run_ocr_index(
+pub async fn run_ocr_index(
     state: State<'_, AppState>,
     ids: Option<Vec<i64>>,
 ) -> Result<crate::ocr::OcrIndexResult, String> {
-    Ok(crate::ocr::run_ocr_index(&state, ids))
+    let state = state.inner().clone();
+    if state.tasks.is_running(crate::tasks::kind::DOWNLOAD) {
+        return Ok(busy_result_ocr(format!(
+            "模型下载正在进行，请等待下载完成或先取消后再运行OCR 索引"
+        )));
+    }
+    let handle = match begin_task(&state, crate::tasks::kind::OCR, "OCR 索引") {
+        Ok(h) => h,
+        Err(e) => {
+            return Ok(crate::ocr::OcrIndexResult {
+                indexed: 0,
+                with_text: 0,
+                skipped: 0,
+                errors: vec![],
+                message: e,
+            })
+        }
+    };
+    blocking(move || {
+        let result = crate::ocr::run_ocr_index_ctx(&state, ids, &handle.context());
+        handle.finish(&result.message);
+        Ok(result)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn clear_ocr_index(state: State<'_, AppState>) -> Result<i64, String> {
+pub async fn clear_ocr_index(state: State<'_, AppState>) -> Result<i64, String> {
+    let state = state.inner().clone();
+    blocking(move || clear_ocr_index_blocking(&state)).await
+}
+
+fn clear_ocr_index_blocking(state: &AppState) -> Result<i64, String> {
     crate::ocr::clear_ocr_index(&state)
 }
 
@@ -2310,39 +2828,114 @@ pub fn clear_ocr_index(state: State<'_, AppState>) -> Result<i64, String> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn get_semantic_status(
+pub async fn get_semantic_status(
     state: State<'_, AppState>,
 ) -> Result<crate::semantic::SemanticStatus, String> {
+    let state = state.inner().clone();
+    blocking(move || get_semantic_status_blocking(&state)).await
+}
+
+fn get_semantic_status_blocking(state: &AppState) -> Result<crate::semantic::SemanticStatus, String> {
     Ok(crate::semantic::semantic_status(&state))
 }
 
 #[tauri::command]
-pub fn run_semantic_index(
+pub async fn run_semantic_index(
     state: State<'_, AppState>,
     ids: Option<Vec<i64>>,
 ) -> Result<crate::semantic::SemanticIndexResult, String> {
-    Ok(crate::semantic::run_semantic_index(&state, ids))
+    let state = state.inner().clone();
+    if state.tasks.is_running(crate::tasks::kind::DOWNLOAD) {
+        return Ok(busy_result_semantic(format!(
+            "模型下载正在进行，请等待下载完成或先取消后再运行语义索引"
+        )));
+    }
+    let handle = match begin_task(&state, crate::tasks::kind::SEMANTIC, "语义索引") {
+        Ok(h) => h,
+        Err(e) => {
+            return Ok(crate::semantic::SemanticIndexResult {
+                indexed: 0,
+                errors: vec![],
+                message: e,
+            })
+        }
+    };
+    blocking(move || {
+        let result =
+            crate::semantic::run_semantic_index_ctx(&state, ids, &handle.context());
+        handle.finish(&result.message);
+        Ok(result)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn clear_semantic_index(state: State<'_, AppState>) -> Result<i64, String> {
+pub async fn clear_semantic_index(state: State<'_, AppState>) -> Result<i64, String> {
+    let state = state.inner().clone();
+    blocking(move || clear_semantic_index_blocking(&state)).await
+}
+
+fn clear_semantic_index_blocking(state: &AppState) -> Result<i64, String> {
     crate::semantic::clear_semantic_index(&state)
 }
 
 #[tauri::command]
-pub fn classify_assets(
+pub async fn classify_assets(
     state: State<'_, AppState>,
     ids: Option<Vec<i64>>,
 ) -> Result<ai::ClassifyResult, String> {
-    Ok(ai::classify_assets(&state, ids))
+    let state = state.inner().clone();
+    if state.tasks.is_running(crate::tasks::kind::DOWNLOAD) {
+        return Ok(busy_result_classify(format!(
+            "模型下载正在进行，请等待下载完成或先取消后再运行AI 分类"
+        )));
+    }
+    let handle = match begin_task(&state, crate::tasks::kind::CLASSIFY, "AI 分类") {
+        Ok(h) => h,
+        Err(e) => {
+            return Ok(ai::ClassifyResult {
+                classified: 0,
+                used_clip: false,
+                fallback: false,
+                message: e,
+            })
+        }
+    };
+    blocking(move || {
+        let result = ai::classify_assets_ctx(&state, ids, &handle.context());
+        handle.finish(&result.message);
+        Ok(result)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn detect_faces(
+pub async fn detect_faces(
     state: State<'_, AppState>,
     ids: Option<Vec<i64>>,
 ) -> Result<ai::DetectResult, String> {
-    Ok(ai::detect_faces(&state, ids))
+    let state = state.inner().clone();
+    if state.tasks.is_running(crate::tasks::kind::DOWNLOAD) {
+        return Ok(busy_result_faces(format!(
+            "模型下载正在进行，请等待下载完成或先取消后再运行人脸检测"
+        )));
+    }
+    let handle = match begin_task(&state, crate::tasks::kind::FACES, "人脸检测") {
+        Ok(h) => h,
+        Err(e) => {
+            return Ok(ai::DetectResult {
+                faces: 0,
+                used_model: false,
+                message: e,
+            })
+        }
+    };
+    blocking(move || {
+        let result = ai::detect_faces_ctx(&state, ids, &handle.context());
+        handle.finish(&result.message);
+        Ok(result)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2361,7 +2954,12 @@ pub fn save_ai_labels(state: State<'_, AppState>, labels: Vec<String>) -> Result
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn list_persons(state: State<'_, AppState>) -> Result<Vec<Person>, String> {
+pub async fn list_persons(state: State<'_, AppState>) -> Result<Vec<Person>, String> {
+    let state = state.inner().clone();
+    blocking(move || list_persons_blocking(&state)).await
+}
+
+fn list_persons_blocking(state: &AppState) -> Result<Vec<Person>, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare(
@@ -2402,11 +3000,16 @@ pub fn rename_person(state: State<'_, AppState>, id: i64, name: String) -> Resul
 }
 
 #[tauri::command]
-pub fn merge_persons(
+pub async fn merge_persons(
     state: State<'_, AppState>,
     source_id: i64,
     target_id: i64,
 ) -> Result<bool, String> {
+    let state = state.inner().clone();
+    blocking(move || merge_persons_blocking(&state, source_id, target_id)).await
+}
+
+fn merge_persons_blocking(state: &AppState, source_id: i64, target_id: i64) -> Result<bool, String> {
     if source_id == target_id {
         return Ok(false);
     }
@@ -2432,11 +3035,16 @@ pub fn merge_persons(
 }
 
 #[tauri::command]
-pub fn split_person(
+pub async fn split_person(
     state: State<'_, AppState>,
     person_id: i64,
     face_ids: Vec<i64>,
 ) -> Result<i64, String> {
+    let state = state.inner().clone();
+    blocking(move || split_person_blocking(&state, person_id, face_ids)).await
+}
+
+fn split_person_blocking(state: &AppState, person_id: i64, face_ids: Vec<i64>) -> Result<i64, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let person_exists: i64 = conn
         .query_row(
@@ -2468,10 +3076,15 @@ pub fn split_person(
 }
 
 #[tauri::command]
-pub fn search_person_assets(
+pub async fn search_person_assets(
     state: State<'_, AppState>,
     person_id: i64,
 ) -> Result<Vec<Asset>, String> {
+    let state = state.inner().clone();
+    blocking(move || search_person_assets_blocking(&state, person_id)).await
+}
+
+fn search_person_assets_blocking(state: &AppState, person_id: i64) -> Result<Vec<Asset>, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare(&format!(
@@ -2491,7 +3104,12 @@ pub fn search_person_assets(
 }
 
 #[tauri::command]
-pub fn list_faces(state: State<'_, AppState>) -> Result<Vec<Face>, String> {
+pub async fn list_faces(state: State<'_, AppState>) -> Result<Vec<Face>, String> {
+    let state = state.inner().clone();
+    blocking(move || list_faces_blocking(&state)).await
+}
+
+fn list_faces_blocking(state: &AppState) -> Result<Vec<Face>, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare("SELECT f.id, f.asset_id, f.person_id, f.bbox, f.confidence, f.ignored, f.removed_person_id FROM faces f JOIN assets a ON a.id = f.asset_id WHERE a.deleted_at IS NULL AND a.hidden = 0 AND f.ignored = 0 ORDER BY f.id LIMIT 5000")
@@ -2540,11 +3158,16 @@ pub fn remove_faces_from_person(
 pub struct RemoveFacesResult { pub removed: i64, pub errors: Vec<String> }
 
 #[tauri::command]
-pub fn remove_from_person(
+pub async fn remove_from_person(
     state: State<'_, AppState>,
     person_id: i64,
     asset_ids: Vec<i64>,
 ) -> Result<RemoveFacesResult, String> {
+    let state = state.inner().clone();
+    blocking(move || remove_from_person_blocking(&state, person_id, asset_ids)).await
+}
+
+fn remove_from_person_blocking(state: &AppState, person_id: i64, asset_ids: Vec<i64>) -> Result<RemoveFacesResult, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let (removed, errors) = remove_faces_from_person(&conn, person_id, &asset_ids);
     Ok(RemoveFacesResult { removed, errors })
@@ -2560,10 +3183,15 @@ pub struct AssetPerson {
 }
 
 #[tauri::command]
-pub fn list_asset_persons(
+pub async fn list_asset_persons(
     state: State<'_, AppState>,
     asset_id: i64,
 ) -> Result<Vec<AssetPerson>, String> {
+    let state = state.inner().clone();
+    blocking(move || list_asset_persons_blocking(&state, asset_id)).await
+}
+
+fn list_asset_persons_blocking(state: &AppState, asset_id: i64) -> Result<Vec<AssetPerson>, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let mut stmt = conn.prepare(
         "SELECT f.id, f.person_id, p.name, f.bbox, f.confidence FROM faces f \
@@ -2606,11 +3234,45 @@ pub struct WriteXmpResult {
 }
 
 #[tauri::command]
-pub fn write_xmp(state: State<'_, AppState>, ids: Vec<i64>) -> Result<WriteXmpResult, String> {
-    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+pub async fn write_xmp(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+) -> Result<WriteXmpResult, String> {
+    let state = state.inner().clone();
+    let handle = begin_task(&state, crate::tasks::kind::XMP, "写入 XMP")?;
+    blocking(move || {
+        let ctx = handle.context();
+        let result = write_xmp_blocking(&state, ids, &ctx);
+        handle.finish(match &result {
+            Ok(_) => "完成",
+            Err(e) => e.as_str(),
+        });
+        result
+    })
+    .await
+}
+
+fn write_xmp_blocking(
+    state: &AppState,
+    ids: Vec<i64>,
+    ctx: &crate::tasks::TaskContext,
+) -> Result<WriteXmpResult, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
     let mut written = 0i64;
     let mut errors = Vec::new();
-    for id in ids {
+    let total = ids.len() as u64;
+    ctx.report(0, total, "写入 XMP");
+    for (done, id) in ids.into_iter().enumerate() {
+        if ctx.checkpoint() {
+            errors.push(format!(
+                "已取消：已处理 {}/{}，剩余 {} 项未写入 XMP",
+                done,
+                total,
+                total - done as u64
+            ));
+            break;
+        }
+        ctx.report(done as u64 + 1, total, "写入 XMP");
         let asset = match db::get_asset_by_id(&conn, id) {
             Ok(Some(a)) => a,
             _ => {
@@ -2639,23 +3301,56 @@ pub struct OkMessage {
 }
 
 #[tauri::command]
-pub fn export_library(state: State<'_, AppState>, path: String) -> Result<OkMessage, String> {
-    match crate::backup::export_library(&state, &path) {
-        Ok(msg) => Ok(OkMessage { ok: true, message: msg }),
-        Err(e) => Ok(OkMessage { ok: false, message: e }),
-    }
+pub async fn export_library(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<OkMessage, String> {
+    let state = state.inner().clone();
+    let handle = match begin_task(&state, crate::tasks::kind::EXPORT, "导出库") {
+        Ok(h) => h,
+        Err(e) => return Ok(OkMessage { ok: false, message: e }),
+    };
+    blocking(move || {
+        handle.set_phase("导出库");
+        let result = match crate::backup::export_library_ctx(&state, &path, &handle.context()) {
+            Ok(msg) => OkMessage { ok: true, message: msg },
+            Err(e) => OkMessage { ok: false, message: e },
+        };
+        handle.finish(&result.message);
+        Ok(result)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn backup_library(state: State<'_, AppState>, path: String) -> Result<OkMessage, String> {
-    match crate::backup::backup_library(&state, &path) {
-        Ok(msg) => Ok(OkMessage { ok: true, message: msg }),
-        Err(e) => Ok(OkMessage { ok: false, message: e }),
-    }
+pub async fn backup_library(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<OkMessage, String> {
+    let state = state.inner().clone();
+    let handle = match begin_task(&state, crate::tasks::kind::EXPORT, "备份库") {
+        Ok(h) => h,
+        Err(e) => return Ok(OkMessage { ok: false, message: e }),
+    };
+    blocking(move || {
+        handle.set_phase("备份库");
+        let result = match crate::backup::backup_library_ctx(&state, &path, &handle.context()) {
+            Ok(msg) => OkMessage { ok: true, message: msg },
+            Err(e) => OkMessage { ok: false, message: e },
+        };
+        handle.finish(&result.message);
+        Ok(result)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn open_in_folder(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+pub async fn open_in_folder(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let state = state.inner().clone();
+    blocking(move || open_in_folder_blocking(&state, id)).await
+}
+
+fn open_in_folder_blocking(state: &AppState, id: i64) -> Result<bool, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let asset = get_asset_or_err(&conn, id)?;
     let path = PathBuf::from(&asset.path);
@@ -2680,7 +3375,12 @@ pub fn open_in_folder(state: State<'_, AppState>, id: i64) -> Result<bool, Strin
 
 /// 用系统默认程序打开原文件（查看器里视频/图片格式无法内嵌解码时的兜底）。
 #[tauri::command]
-pub fn open_file(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+pub async fn open_file(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let state = state.inner().clone();
+    blocking(move || open_file_blocking(&state, id)).await
+}
+
+fn open_file_blocking(state: &AppState, id: i64) -> Result<bool, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let asset = get_asset_or_err(&conn, id)?;
     let path = PathBuf::from(&asset.path);
@@ -2701,7 +3401,12 @@ pub fn open_file(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
 }
 
 #[tauri::command]
-pub fn get_folders(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+pub async fn get_folders(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let state = state.inner().clone();
+    blocking(move || get_folders_blocking(&state)).await
+}
+
+fn get_folders_blocking(state: &AppState) -> Result<Vec<String>, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare("SELECT path FROM folders ORDER BY path")
@@ -3658,4 +4363,88 @@ mod backend_core_tests {
         assert_eq!(std::fs::read(&to).unwrap(), content);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn permanent_delete_cancel_between_items_keeps_rest() {
+        // 中途取消（deleter 在第一项时触发取消）：第一项删完，
+        // 第二项保留在最近删除中，文件与记录都不动。
+        let (mut conn, lib, ids, paths) = super::recently_deleted_tests::setup("perm-cancel");
+        soft_delete_assets(&conn, &ids, "2026-12-10T00:00:00");
+        let state = AppState::new(lib.clone());
+        let handle = state.tasks.begin(crate::tasks::kind::BATCH, "彻底删除").unwrap();
+        let ctx = handle.context();
+        let token = ctx.token();
+        let deleter = move |p: &Path| {
+            token.cancel();
+            std::fs::remove_file(p).map_err(|e| e.to_string())
+        };
+        let (deleted, errors) =
+            permanent_delete_assets_ctx(&conn, &lib, &ids[..2], &deleter, &ctx);
+        assert_eq!(deleted, 1);
+        assert!(errors.iter().any(|e| e.contains("已取消")), "errors={:?}", errors);
+        assert!(!paths[0].exists(), "第一项文件应已删除");
+        assert!(paths[1].exists(), "取消后第二项文件应保留");
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM assets WHERE id=?1", [ids[1]], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1, "第二项记录应保留");
+        handle.finish("已取消");
+        let _ = &mut conn;
+    }
+
+    #[test]
+    fn download_cancel_keeps_partial_for_resume() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("picnest-dl-cancel-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(dir.clone());
+        std::fs::create_dir_all(state.models_dir()).unwrap();
+
+        // 服务端分片慢发：每 100ms 发 10KB，共 200KB
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 204800\r\nConnection: close\r\n\r\n",
+                );
+                for _ in 0..20 {
+                    if stream.write_all(&vec![b'y'; 10 * 1024]).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        });
+        let handle = state.tasks.begin(crate::tasks::kind::DOWNLOAD, "下载模型").unwrap();
+        let ctx = handle.context();
+        let cancel_state = state.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            cancel_state.tasks.cancel(crate::tasks::kind::DOWNLOAD);
+        });
+        let url = format!("http://127.0.0.1:{}/m.onnx", port);
+        let result = download_one_ctx(&state, &url, "m.onnx", &ctx);
+        let err = result.expect_err("取消后下载应返回错误");
+        assert!(err.contains("已取消"), "err={}", err);
+        assert!(err.contains("保留断点"), "err={}", err);
+        // 断点保留、目标文件不 finalize
+        let partial = state.models_dir().join("m.onnx.download");
+        assert!(partial.exists(), "取消应保留 .download 断点");
+        let size = std::fs::metadata(&partial).unwrap().len();
+        assert!(size > 0 && size < 204800, "partial size={}", size);
+        assert!(!state.models_dir().join("m.onnx").exists());
+        // 进度已上报字节数
+        let snap = state.tasks.snapshot();
+        let dl = snap.iter().find(|t| t.kind == "download").unwrap();
+        assert!(dl.done > 0 && dl.total == 204800, "progress={:?}", dl);
+        handle.finish("已取消");
+        canceller.join().unwrap();
+        server.join().unwrap();
+    }
+
 }

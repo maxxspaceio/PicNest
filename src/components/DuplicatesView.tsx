@@ -29,7 +29,7 @@ export default function DuplicatesView({ onError }: { onError: (msg: string) => 
       for (const g of gs) initial[g.group_id] = g.asset_ids[0];
       setKeepMap(initial);
     } catch (e) {
-      onError(`查找重复失败：${String(e)}`);
+      if (!String(e).includes("已取消")) onError(`查找重复失败：${String(e)}`);
     } finally {
       setLoading(false);
     }
@@ -59,8 +59,12 @@ export default function DuplicatesView({ onError }: { onError: (msg: string) => 
 
   if (loading) {
     return (
-      <div className="flex h-full items-center justify-center">
+      <div className="flex h-full flex-col items-center justify-center gap-3">
         <Spinner label="正在查找重复（SHA256 精确 + pHash 近似）…" />
+        <Button variant="outline" size="sm" onClick={async () => {
+          try { await api.cancelTask("duplicates"); }
+          catch (e) { onError(`取消查找重复失败：${String(e)}`); }
+        }}>取消</Button>
       </div>
     );
   }

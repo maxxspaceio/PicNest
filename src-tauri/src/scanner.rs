@@ -24,6 +24,8 @@ pub struct ScanOutcome {
     pub updated: u64,
     pub skipped: u64,
     pub errors: Vec<String>,
+    /// 用户取消：已入库的保留，未扫描的不处理；调用方不得据此标 missing。
+    pub cancelled: bool,
 }
 
 pub fn ext_of(path: &Path) -> String {
@@ -255,6 +257,14 @@ pub fn scan_single_file(state: &AppState, path: &Path) -> Result<i64, String> {
 
 /// 全量/增量扫描一组文件夹。同步执行；进度写进 state.progress。
 pub fn scan_folders(state: &AppState, paths: &[String]) -> ScanOutcome {
+    scan_folders_ctx(state, paths, &crate::tasks::TaskContext::none())
+}
+
+pub fn scan_folders_ctx(
+    state: &AppState,
+    paths: &[String],
+    ctx: &crate::tasks::TaskContext,
+) -> ScanOutcome {
     let mut outcome = ScanOutcome::default();
     {
         let mut p = state.progress.lock().unwrap();
@@ -276,13 +286,25 @@ pub fn scan_folders(state: &AppState, paths: &[String]) -> ScanOutcome {
         }
     };
 
-    // 注册导入文件夹
+    // 注册导入文件夹（记录本次新注册的：取消时注销，避免用户取消了
+    // 导入、watcher 却把该文件夹当已导入继续自动收录）
+    let mut newly_registered: Vec<String> = Vec::new();
     for root in paths {
-        let _ = conn.execute(
+        if let Ok(1) = conn.execute(
             "INSERT OR IGNORE INTO folders (path) VALUES (?1)",
             rusqlite::params![root],
-        );
+        ) {
+            newly_registered.push(root.clone());
+        }
     }
+    let unregister_new = |conn: &rusqlite::Connection, newly: &[String]| {
+        for root in newly {
+            let _ = conn.execute(
+                "DELETE FROM folders WHERE path = ?1",
+                rusqlite::params![root],
+            );
+        }
+    };
 
     // 先收集候选文件（便于报 total）
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -293,6 +315,10 @@ pub fn scan_folders(state: &AppState, paths: &[String]) -> ScanOutcome {
             continue;
         }
         for entry in WalkDir::new(root_path).follow_links(false) {
+            if ctx.checkpoint() {
+                outcome.cancelled = true;
+                break;
+            }
             let entry = match entry {
                 Ok(e) => e,
                 Err(err) => {
@@ -305,11 +331,23 @@ pub fn scan_folders(state: &AppState, paths: &[String]) -> ScanOutcome {
             }
         }
     }
+    if outcome.cancelled {
+        unregister_new(&conn, &newly_registered);
+        outcome
+            .errors
+            .push("扫描已取消：未导入任何新文件，本次新注册的文件夹已注销。".into());
+        let mut p = state.progress.lock().unwrap();
+        p.phase = "已取消".into();
+        p.running = false;
+        ctx.report(0, candidates.len() as u64, "已取消");
+        return outcome;
+    }
     {
         let mut p = state.progress.lock().unwrap();
         p.total = candidates.len() as u64;
         p.phase = "导入".into();
     }
+    ctx.report(0, candidates.len() as u64, "导入");
 
     let mut batch: Vec<NewAsset> = Vec::new();
     let mut thumb_jobs: Vec<(i64, PathBuf, String)> = Vec::new();
@@ -342,6 +380,10 @@ pub fn scan_folders(state: &AppState, paths: &[String]) -> ScanOutcome {
     };
 
     for path in &candidates {
+        if ctx.checkpoint() {
+            outcome.cancelled = true;
+            break;
+        }
         outcome.scanned += 1;
         let path_str = path.to_string_lossy().to_string();
         // 增量跳过：已存在且 mtime/size 未变 -> 跳过哈希与重算
@@ -450,18 +492,37 @@ pub fn scan_folders(state: &AppState, paths: &[String]) -> ScanOutcome {
             p.added = outcome.added;
             p.updated = outcome.updated;
             p.skipped = outcome.skipped;
+            ctx.report(outcome.scanned, candidates.len() as u64, "导入");
         }
     }
     flush(&mut conn, &mut batch, &mut outcome, &mut thumb_jobs);
 
-    // 缩略图：rayon 线程池并行生成
-    if !thumb_jobs.is_empty() {
+    if outcome.cancelled {
+        unregister_new(&conn, &newly_registered);
+        outcome.errors.push(format!(
+            "扫描已取消：已扫描 {}/{}，已入库的保留，未扫描的不处理，本次新注册的文件夹已注销；缩略图下轮扫描补齐。",
+            outcome.scanned,
+            candidates.len()
+        ));
+    }
+    // 缩略图：rayon 线程池并行生成（取消后跳过，下轮扫描补）
+    if !thumb_jobs.is_empty() && !outcome.cancelled {
         {
             let mut p = state.progress.lock().unwrap();
             p.phase = "缩略图".into();
         }
-        let (ok_ids, errors) = crate::thumbs::generate_batch(&state.library_dir, &thumb_jobs);
+        ctx.set_phase("缩略图");
+        let (ok_ids, errors, skipped_cancelled) =
+            crate::thumbs::generate_batch_ctx(&state.library_dir, &thumb_jobs, ctx);
         outcome.errors.extend(errors);
+        if skipped_cancelled > 0 {
+            outcome.cancelled = true;
+            unregister_new(&conn, &newly_registered);
+            outcome.errors.push(format!(
+                "扫描已取消：{} 张缩略图未生成，下轮扫描补齐；已入库的保留。",
+                skipped_cancelled
+            ));
+        }
         // 缩略图已按显示方向生成：置 orientation_checked，避免下轮重查 EXIF
         for id in ok_ids {
             let _ = conn.execute(
@@ -477,15 +538,28 @@ pub fn scan_folders(state: &AppState, paths: &[String]) -> ScanOutcome {
     {
         let mut p = state.progress.lock().unwrap();
         *p = ScanProgress {
-            phase: "完成".into(),
+            phase: if outcome.cancelled {
+                "已取消".into()
+            } else {
+                "完成".into()
+            },
             done: outcome.scanned,
-            total: outcome.scanned,
+            total: if outcome.cancelled {
+                candidates.len() as u64
+            } else {
+                outcome.scanned
+            },
             added: outcome.added,
             updated: outcome.updated,
             skipped: outcome.skipped,
             running: false,
         };
     }
+    ctx.report(
+        outcome.scanned,
+        candidates.len() as u64,
+        if outcome.cancelled { "已取消" } else { "完成" },
+    );
     outcome
 }
 
@@ -498,6 +572,7 @@ pub struct ReconcileOutcome {
     pub skipped: u64,
     pub marked_missing: u64,
     pub errors: Vec<String>,
+    pub cancelled: bool,
 }
 
 /// 把某文件夹下已不存在的资产标记 missing（最近删除中的不碰）。
@@ -538,6 +613,14 @@ pub fn mark_missing_under(conn: &rusqlite::Connection, folder: &str) -> u64 {
 /// 恢复的文件清 missing（scan_folders 增量逻辑内）。文件夹不存在
 /// （离线盘）整组跳过且不标 missing，只记一条 error。
 pub fn reconcile_folders(state: &AppState, folders: &[String]) -> ReconcileOutcome {
+    reconcile_folders_ctx(state, folders, &crate::tasks::TaskContext::none())
+}
+
+pub fn reconcile_folders_ctx(
+    state: &AppState,
+    folders: &[String],
+    ctx: &crate::tasks::TaskContext,
+) -> ReconcileOutcome {
     let mut outcome = ReconcileOutcome::default();
     let mut reachable: Vec<String> = Vec::new();
     for folder in folders {
@@ -550,15 +633,19 @@ pub fn reconcile_folders(state: &AppState, folders: &[String]) -> ReconcileOutco
         }
     }
     if !reachable.is_empty() {
-        let scan = scan_folders(state, &reachable);
+        let scan = scan_folders_ctx(state, &reachable, ctx);
         outcome.scanned = scan.scanned;
         outcome.added = scan.added;
         outcome.updated = scan.updated;
         outcome.skipped = scan.skipped;
+        outcome.cancelled = scan.cancelled;
         outcome.errors.extend(scan.errors);
-        if let Ok(conn) = db::connect(state) {
-            for folder in &reachable {
-                outcome.marked_missing += mark_missing_under(&conn, folder);
+        // 扫描被取消时绝不标 missing：未扫到的文件不等于已删除
+        if !outcome.cancelled {
+            if let Ok(conn) = db::connect(state) {
+                for folder in &reachable {
+                    outcome.marked_missing += mark_missing_under(&conn, folder);
+                }
             }
         }
     }
@@ -567,6 +654,13 @@ pub fn reconcile_folders(state: &AppState, folders: &[String]) -> ReconcileOutco
 
 /// 对库中全部已导入文件夹对账（启动时调用，收敛关机期间的变化）。
 pub fn reconcile_library(state: &AppState) -> ReconcileOutcome {
+    reconcile_library_ctx(state, &crate::tasks::TaskContext::none())
+}
+
+pub fn reconcile_library_ctx(
+    state: &AppState,
+    ctx: &crate::tasks::TaskContext,
+) -> ReconcileOutcome {
     let folders: Vec<String> = match db::connect(state) {
         Ok(conn) => {
             let mut stmt = match conn.prepare("SELECT path FROM folders") {
@@ -586,7 +680,7 @@ pub fn reconcile_library(state: &AppState) -> ReconcileOutcome {
             }
         }
     };
-    reconcile_folders(state, &folders)
+    reconcile_folders_ctx(state, &folders, ctx)
 }
 
 #[cfg(test)]
@@ -851,4 +945,72 @@ mod tests {
         assert!(sw <= 256 && sh <= 256 && lw <= 1024 && lh <= 1024);
         let _ = std::fs::remove_dir_all(&lib);
     }
+
+    #[test]
+    fn cancelled_scan_imports_nothing_and_unregisters_folder() {
+        let base = std::env::temp_dir()
+            .join(format!("picnest-scan-cancel-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        make_png(&src.join("a.png"), 200, 30, 30);
+        db::init_db(&lib.join("library.db")).unwrap();
+        let state = AppState::new(lib.clone());
+
+        // 预取消：遍历阶段即停，不入库、不注册文件夹（watcher 不会接管）
+        let handle = state.tasks.begin(crate::tasks::kind::SCAN, "扫描").unwrap();
+        state.tasks.cancel(crate::tasks::kind::SCAN);
+        let outcome = scan_folders_ctx(
+            &state,
+            &[src.to_string_lossy().to_string()],
+            &handle.context(),
+        );
+        assert!(outcome.cancelled, "outcome={:?}", outcome);
+        assert_eq!(outcome.added, 0);
+        let conn = db::connect(&state).unwrap();
+        let assets: i64 = conn
+            .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))
+            .unwrap();
+        let folders: i64 = conn
+            .query_row("SELECT COUNT(*) FROM folders", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((assets, folders), (0, 0));
+        handle.finish("已取消");
+
+        // 取消后正常扫描仍可导入（令牌不跨轮污染）
+        let outcome = scan_folders(&state, &[src.to_string_lossy().to_string()]);
+        assert!(!outcome.cancelled && outcome.added == 1, "outcome={:?}", outcome);
+    }
+
+    #[test]
+    fn cancelled_reconcile_does_not_mark_missing() {
+        let base = std::env::temp_dir()
+            .join(format!("picnest-reconcile-cancel-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        make_png(&src.join("a.png"), 30, 200, 30);
+        db::init_db(&lib.join("library.db")).unwrap();
+        let state = AppState::new(lib.clone());
+        let folders = vec![src.to_string_lossy().to_string()];
+        assert_eq!(scan_folders(&state, &folders).added, 1);
+        // 文件被删后取消对账：未扫完不等于已删除，绝不能标 missing
+        std::fs::remove_file(src.join("a.png")).unwrap();
+        let handle = state.tasks.begin(crate::tasks::kind::SCAN, "扫描").unwrap();
+        state.tasks.cancel(crate::tasks::kind::SCAN);
+        let outcome = reconcile_folders_ctx(&state, &folders, &handle.context());
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.marked_missing, 0);
+        let conn = db::connect(&state).unwrap();
+        let missing: i64 = conn
+            .query_row("SELECT missing FROM assets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(missing, 0);
+        handle.finish("已取消");
+    }
+
 }

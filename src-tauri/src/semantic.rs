@@ -244,6 +244,40 @@ image_out_idx,
 })
 }
 
+/// 引擎会话缓存：Chinese-CLIP 约 190MB，旧实现每次索引/分类/搜索
+/// 都重载 Session，自动队列分块（20 张/块）时更是每块重载。
+/// 现在全进程只保留一份，模型文件指纹（路径+大小+mtime）变化
+/// 或下载完成后显式失效才重载。Mutex 同时串行化推理
+/// （Session::run 需要 &mut），调用方按单张图粒度取锁，
+/// 长索引不会把语义搜索长时间挡在锁外。
+static ENGINE_CACHE: Mutex<Option<(crate::ModelFingerprint, ClipEngine)>> = Mutex::new(None);
+
+pub fn invalidate_engine_cache() {
+    *crate::lock_poison(&ENGINE_CACHE) = None;
+    *crate::lock_poison(&TEXT_EMB_CACHE) = None;
+}
+
+fn with_engine<T>(
+    state: &AppState,
+    f: impl FnOnce(&mut ClipEngine) -> Result<T, String>,
+) -> Result<T, String> {
+    let (model_path, _) = cnclip_paths(state);
+    let fingerprint = crate::model_fingerprint(&model_path);
+    let mut guard = crate::lock_poison(&ENGINE_CACHE);
+    // 模型文件运行中被删时继续用已加载会话，不把剩余项误标失败
+    let stale = guard
+        .as_ref()
+        .map(|(fp, _)| *fp != fingerprint && fingerprint.1 > 0)
+        .unwrap_or(true);
+    if stale {
+        // 模型被替换：旧文本向量缓存一并失效，避免新旧模型向量混用
+        *crate::lock_poison(&TEXT_EMB_CACHE) = None;
+        *guard = Some((fingerprint, load_engine(state)?));
+    }
+    let (_, engine) = guard.as_mut().expect("engine just loaded");
+    f(engine)
+}
+
 fn l2_normalize(v: &mut [f32]) {
 let n: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
 if n > 0.0 {
@@ -351,23 +385,25 @@ format!("一张{}的照片", label)
 /// 真 zero-shot 分类器：复用 Chinese-CLIP 双塔，标签文本向量构造时编码一次并缓存。
 /// 英文 CLIP 导出只有图像塔、做不了文本匹配，故分类统一走 CN-CLIP（中文标签原生）。
 pub struct ZeroShotClassifier {
-engine: ClipEngine,
+state: AppState,
 labels: Vec<String>,
 text_embs: Vec<Vec<f32>>,
 }
 
 impl ZeroShotClassifier {
 pub fn new(state: &AppState, labels: &[String]) -> Result<Self, String> {
-let mut engine = load_engine(state)?;
-let mut text_embs = Vec::with_capacity(labels.len());
+let text_embs = with_engine(state, |engine| {
+let mut embs = Vec::with_capacity(labels.len());
 for label in labels {
-text_embs.push(encode_text_cached(&mut engine, &label_prompt(label))?);
+embs.push(encode_text_cached(engine, &label_prompt(label))?);
 }
-Ok(Self { engine, labels: labels.to_vec(), text_embs })
+Ok(embs)
+})?;
+Ok(Self { state: state.clone(), labels: labels.to_vec(), text_embs })
 }
 
 pub fn encode_image(&mut self, path: &Path) -> Result<Vec<f32>, String> {
-self.engine.encode_image(path)
+with_engine(&self.state, |engine| engine.encode_image(path))
 }
 
 /// 对已归一化的图像向量打分，返回按余弦相似度降序的 (标签, 分数)。
@@ -399,16 +435,22 @@ blob.chunks_exact(4)
 
 /// 增量语义索引：只处理 clip_embedding IS NULL 的图片。
 pub fn run_semantic_index(state: &AppState, ids: Option<Vec<i64>>) -> SemanticIndexResult {
-let mut engine = match load_engine(state) {
-Ok(e) => e,
-Err(msg) => {
+run_semantic_index_ctx(state, ids, &crate::tasks::TaskContext::none())
+}
+
+pub fn run_semantic_index_ctx(
+state: &AppState,
+ids: Option<Vec<i64>>,
+ctx: &crate::tasks::TaskContext,
+) -> SemanticIndexResult {
+// 先验证模型可用（触发缓存加载），不可用时整轮不标记任何项
+if let Err(msg) = with_engine(state, |_| Ok(())) {
 return SemanticIndexResult {
 indexed: 0,
 errors: vec![],
 message: msg,
-}
-}
 };
+}
 let conn = match db::connect(state) {
 Ok(c) => c,
 Err(e) => {
@@ -439,7 +481,8 @@ out = rows.flatten().collect();
 out
 };
 let total = targets.len() as u64;
-{
+ctx.report(0, total, "语义索引");
+if !ctx.is_chunk() {
 let mut p = state.progress.lock().unwrap();
 *p = crate::ScanProgress {
 phase: "语义索引".into(),
@@ -450,8 +493,13 @@ running: true,
 }
 let mut indexed = 0i64;
 let mut errors: Vec<String> = Vec::new();
+let mut cancelled = false;
 for (done, (id, path)) in targets.iter().enumerate() {
-match engine.encode_image(Path::new(path)) {
+if ctx.checkpoint() {
+cancelled = true;
+break;
+}
+match with_engine(state, |engine| engine.encode_image(Path::new(path))) {
 Ok(emb) => {
 if conn
 .execute(
@@ -469,23 +517,28 @@ errors.push(format!("{}: {}", path, e));
 }
 }
 }
-if done % 10 == 0 || done as u64 + 1 == total {
+ctx.report(done as u64 + 1, total, "语义索引");
+if !ctx.is_chunk() && (done % 10 == 0 || done as u64 + 1 == total) {
 let mut p = state.progress.lock().unwrap();
 p.done = done as u64 + 1;
 p.added = indexed as u64;
 }
 }
-{
+if !ctx.is_chunk() {
 let mut p = state.progress.lock().unwrap();
-p.phase = "完成".into();
-p.done = total;
+p.phase = if cancelled { "已取消".into() } else { "完成".into() };
+p.done = if cancelled { indexed as u64 } else { total };
 p.running = false;
 }
 invalidate_embedding_cache();
 SemanticIndexResult {
 indexed,
 errors,
-message: format!("语义索引完成：处理 {} 张图片。", indexed),
+message: if cancelled {
+format!("语义索引已取消：已处理 {} 张，未处理项未标记，可再次运行续跑。", indexed)
+} else {
+format!("语义索引完成：处理 {} 张图片。", indexed)
+},
 }
 }
 
@@ -573,11 +626,7 @@ let embeddings = load_embeddings(state);
 if embeddings.is_empty() {
 return Vec::new();
 }
-let mut engine = match load_engine(state) {
-Ok(e) => e,
-Err(e) => { eprintln!("[semantic] load_engine: {}", e); return Vec::new(); }
-};
-let text_emb = match encode_text_cached(&mut engine, query) {
+let text_emb = match with_engine(state, |engine| encode_text_cached(engine, query)) {
 Ok(v) => v,
 Err(e) => { eprintln!("[semantic] encode_text: {}", e); return Vec::new(); }
 };

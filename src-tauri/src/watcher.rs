@@ -14,7 +14,7 @@ use crate::db;
 use crate::scanner;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -22,11 +22,39 @@ use std::time::{Duration, Instant};
 const FOLDER_REFRESH_SECS: u64 = 60;
 
 /// 启动后台监听线程（fire-and-forget）。内部吞掉全部错误，绝不 panic。
-pub fn start_watcher(library_dir: PathBuf, db_path: PathBuf) {
+/// 传 AppState 克隆：与 UI/队列共享进度与任务注册表。
+pub fn start_watcher(state: crate::AppState) {
     std::thread::Builder::new()
         .name("picnest-watcher".into())
-        .spawn(move || watcher_loop(library_dir, db_path))
+        .spawn(move || watcher_loop(state))
         .ok();
+}
+
+/// 对账扫描与手动导入互斥（同为 scan 任务）：导入在跑时等待其结束
+/// 再对账（事件在 channel 里排队不丢失），避免两路扫描并发入库/
+/// 生成同一缩略图。等待期间用户取消导入后对账照常进行；
+/// 对账本身也可被取消按钮取消（scan kind），取消后不标 missing。
+fn reconcile_with_task(
+    state: &crate::AppState,
+    folders: Option<&[String]>,
+) -> scanner::ReconcileOutcome {
+    let handle = loop {
+        if let Some(h) = state.tasks.begin(crate::tasks::kind::SCAN, "扫描") {
+            break h;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    let ctx = handle.context();
+    let outcome = match folders {
+        Some(f) => scanner::reconcile_folders_ctx(state, f, &ctx),
+        None => scanner::reconcile_library_ctx(state, &ctx),
+    };
+    handle.finish(if outcome.cancelled {
+        "对账扫描已取消"
+    } else {
+        "对账扫描完成"
+    });
+    outcome
 }
 
 fn load_folders(db_path: &Path) -> Vec<String> {
@@ -64,7 +92,8 @@ pub fn folder_diff(
     (to_watch, to_unwatch)
 }
 
-fn watcher_loop(library_dir: PathBuf, db_path: PathBuf) {
+fn watcher_loop(state: crate::AppState) {
+    let db_path = state.db_path.clone();
     loop {
         let (tx, rx) = channel();
         let mut watcher = match RecommendedWatcher::new(
@@ -96,18 +125,18 @@ fn watcher_loop(library_dir: PathBuf, db_path: PathBuf) {
                 }
             }
         }
-        reconcile_and_log(&library_dir);
+        reconcile_and_log(&state);
         let mut next_refresh = Instant::now() + Duration::from_secs(FOLDER_REFRESH_SECS);
         loop {
             match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(event)) => handle_event(&library_dir, &db_path, &event),
+                Ok(Ok(event)) => handle_event(&state, &db_path, &event),
                 Ok(Err(e)) => eprintln!("[picnest watcher] 事件错误: {}", e),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             if Instant::now() >= next_refresh {
                 next_refresh = Instant::now() + Duration::from_secs(FOLDER_REFRESH_SECS);
-                refresh_folders(&mut watcher, &mut watched, &library_dir, &db_path);
+                refresh_folders(&mut watcher, &mut watched, &state, &db_path);
             }
         }
         // channel 断开（监听器内部故障）：外层重建，重建后先对账补间隙
@@ -120,7 +149,7 @@ fn watcher_loop(library_dir: PathBuf, db_path: PathBuf) {
 fn refresh_folders(
     watcher: &mut RecommendedWatcher,
     watched: &mut HashSet<String>,
-    library_dir: &Path,
+    state: &crate::AppState,
     db_path: &Path,
 ) {
     let current = load_folders(db_path);
@@ -138,21 +167,19 @@ fn refresh_folders(
         watched.insert(f);
     }
     if !added.is_empty() {
-        let state = crate::AppState::new(library_dir.to_path_buf());
-        let outcome = scanner::reconcile_folders(&state, &added);
+        let outcome = reconcile_with_task(state, Some(&added));
         if outcome.added > 0 || outcome.updated > 0 || outcome.marked_missing > 0 {
             eprintln!(
                 "[picnest watcher] 新文件夹补扫: 新增 {} 修改 {} 标记缺失 {}",
                 outcome.added, outcome.updated, outcome.marked_missing
             );
-            crate::index_queue::enqueue(library_dir.to_path_buf());
+            crate::index_queue::enqueue(state.clone());
         }
     }
 }
 
-fn reconcile_and_log(library_dir: &Path) {
-    let state = crate::AppState::new(library_dir.to_path_buf());
-    let outcome = scanner::reconcile_library(&state);
+fn reconcile_and_log(state: &crate::AppState) {
+    let outcome = reconcile_with_task(state, None);
     if outcome.added > 0 || outcome.updated > 0 || outcome.marked_missing > 0 {
         eprintln!(
             "[picnest watcher] 启动对账: 新增 {} 修改 {} 标记缺失 {} 错误 {}",
@@ -161,14 +188,14 @@ fn reconcile_and_log(library_dir: &Path) {
             outcome.marked_missing,
             outcome.errors.len()
         );
-        crate::index_queue::enqueue(library_dir.to_path_buf());
+        crate::index_queue::enqueue(state.clone());
     }
     for e in &outcome.errors {
         eprintln!("[picnest watcher] 对账: {}", e);
     }
 }
 
-fn handle_event(library_dir: &Path, db_path: &Path, event: &Event) {
+fn handle_event(state: &crate::AppState, db_path: &Path, event: &Event) {
     for path in &event.paths {
         if !scanner::is_supported(path) {
             continue;
@@ -176,11 +203,9 @@ fn handle_event(library_dir: &Path, db_path: &Path, event: &Event) {
         match event.kind {
             EventKind::Create(_) | EventKind::Modify(_) => {
                 if path.exists() {
-                    // AppState::new 由 library_dir 推出 db_path（= library_dir/library.db），
-                    // 与 watcher 传入的 db_path 一致。
-                    let state = crate::AppState::new(library_dir.to_path_buf());
-                    match scanner::scan_single_file(&state, path) {
-                        Ok(_) => crate::index_queue::enqueue(library_dir.to_path_buf()),
+                    match scanner::scan_single_file(state, path) {
+                        // watcher 新文件触发自动索引（队列内部合并重复入队）
+                        Ok(_) => crate::index_queue::enqueue(state.clone()),
                         Err(e) => eprintln!("[picnest watcher] 重扫 {} 失败: {}", path.display(), e),
                     }
                 }

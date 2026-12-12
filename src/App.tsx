@@ -930,6 +930,18 @@ export default function App() {
               <div className="h-full rounded-full bg-[#007AFF] transition-all duration-200" style={{ width: `${Math.min(100, (scan.done / scan.total) * 100)}%` }} />
             </div>
           )}
+          {(scan.phase === "扫描" || scan.phase === "导入" || scan.phase === "缩略图") && (
+            <button
+              type="button"
+              className="shrink-0 rounded-full px-2.5 py-1 text-[13px] text-[#007AFF] transition hover:bg-black/[0.05]"
+              onClick={async () => {
+                try { await api.cancelTask("scan"); }
+                catch (e) { setError(`取消扫描失败：${String(e)}`); }
+              }}
+            >
+              取消
+            </button>
+          )}
         </div>
       )}
 
@@ -953,6 +965,16 @@ export default function App() {
             }}
           >
             {indexQueue.state === "paused" ? "恢复" : "暂停"}
+          </button>
+          <button
+            type="button"
+            className="shrink-0 rounded-full px-2.5 py-1 text-[13px] text-[#007AFF] transition hover:bg-black/[0.05]"
+            onClick={async () => {
+              try { await api.cancelTask("index_queue"); }
+              catch (e) { setError(`取消自动索引失败：${String(e)}`); }
+            }}
+          >
+            取消本轮
           </button>
         </div>
       )}

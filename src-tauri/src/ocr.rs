@@ -302,6 +302,40 @@ fn load_engine(state: &AppState) -> Result<OcrEngine, String> {
     Ok(OcrEngine { det, rec, keys })
 }
 
+/// 引擎会话缓存：检测+识别两个 Session 全进程只保留一份，
+/// 模型文件指纹变化或下载完成后显式失效才重载。
+/// 旧实现每次索引（自动队列每块 20 张）都重载两个模型。
+/// 按单张图粒度取锁，长索引不长时间挡住其它任务。
+static ENGINE_CACHE: std::sync::Mutex<
+    Option<((crate::ModelFingerprint, crate::ModelFingerprint), OcrEngine)>,
+> = std::sync::Mutex::new(None);
+
+pub fn invalidate_engine_cache() {
+    *crate::lock_poison(&ENGINE_CACHE) = None;
+}
+
+fn with_engine<T>(
+    state: &AppState,
+    f: impl FnOnce(&mut OcrEngine) -> Result<T, String>,
+) -> Result<T, String> {
+    let (det_path, rec_path, _) = ocr_model_paths(state);
+    let fingerprint = (
+        crate::model_fingerprint(&det_path),
+        crate::model_fingerprint(&rec_path),
+    );
+    let mut guard = crate::lock_poison(&ENGINE_CACHE);
+    // 模型文件运行中被删时继续用已加载会话，不把剩余项误标失败
+    let stale = guard
+        .as_ref()
+        .map(|(fp, _)| *fp != fingerprint && fingerprint.0 .1 > 0 && fingerprint.1 .1 > 0)
+        .unwrap_or(true);
+    if stale {
+        *guard = Some((fingerprint, load_engine(state)?));
+    }
+    let (_, engine) = guard.as_mut().expect("engine just loaded");
+    f(engine)
+}
+
 fn run_session(
     session: &mut ort::session::Session,
     data: Vec<f32>,
@@ -414,18 +448,24 @@ fn ocr_image(engine: &mut OcrEngine, path: &Path) -> Result<String, String> {
 /// 增量 OCR 索引：只处理 ocr_text IS NULL 的图片（已识别跳过，可断点续跑）。
 /// ids 给定时只处理这些素材。进度写入 state.progress（phase="OCR 索引"）。
 pub fn run_ocr_index(state: &AppState, ids: Option<Vec<i64>>) -> OcrIndexResult {
-    let mut engine = match load_engine(state) {
-        Ok(e) => e,
-        Err(msg) => {
-            return OcrIndexResult {
-                indexed: 0,
-                with_text: 0,
-                skipped: 0,
-                errors: vec![],
-                message: msg,
-            }
-        }
-    };
+    run_ocr_index_ctx(state, ids, &crate::tasks::TaskContext::none())
+}
+
+pub fn run_ocr_index_ctx(
+    state: &AppState,
+    ids: Option<Vec<i64>>,
+    ctx: &crate::tasks::TaskContext,
+) -> OcrIndexResult {
+    // 先验证模型可用（触发缓存加载），不可用时整轮不标记任何项
+    if let Err(msg) = with_engine(state, |_| Ok(())) {
+        return OcrIndexResult {
+            indexed: 0,
+            with_text: 0,
+            skipped: 0,
+            errors: vec![],
+            message: msg,
+        };
+    }
     let conn = match db::connect(state) {
         Ok(c) => c,
         Err(e) => {
@@ -458,7 +498,8 @@ pub fn run_ocr_index(state: &AppState, ids: Option<Vec<i64>>) -> OcrIndexResult 
         out
     };
     let total = targets.len() as u64;
-    {
+    ctx.report(0, total, "OCR 索引");
+    if !ctx.is_chunk() {
         let mut p = state.progress.lock().unwrap();
         *p = crate::ScanProgress {
             phase: "OCR 索引".into(),
@@ -469,8 +510,15 @@ pub fn run_ocr_index(state: &AppState, ids: Option<Vec<i64>>) -> OcrIndexResult 
     }
     let (mut indexed, mut with_text) = (0i64, 0i64);
     let mut errors: Vec<String> = Vec::new();
+    let mut cancelled = false;
     for (done, (id, path)) in targets.iter().enumerate() {
-        match ocr_image(&mut engine, Path::new(path)) {
+        // 取消检查在处理前：未处理项 ocr_text 保持 NULL，可续跑；
+        // 已处理项（含识别失败标空串的）保留，不回滚。
+        if ctx.checkpoint() {
+            cancelled = true;
+            break;
+        }
+        match with_engine(state, |engine| ocr_image(engine, Path::new(path))) {
             Ok(text) => {
                 if !text.trim().is_empty() {
                     with_text += 1;
@@ -498,16 +546,17 @@ pub fn run_ocr_index(state: &AppState, ids: Option<Vec<i64>>) -> OcrIndexResult 
                 indexed += 1;
             }
         }
-        if done % 10 == 0 || done as u64 + 1 == total {
+        ctx.report(done as u64 + 1, total, "OCR 索引");
+        if !ctx.is_chunk() && (done % 10 == 0 || done as u64 + 1 == total) {
             let mut p = state.progress.lock().unwrap();
             p.done = done as u64 + 1;
             p.added = indexed as u64;
         }
     }
-    {
+    if !ctx.is_chunk() {
         let mut p = state.progress.lock().unwrap();
-        p.phase = "完成".into();
-        p.done = total;
+        p.phase = if cancelled { "已取消".into() } else { "完成".into() };
+        p.done = if cancelled { indexed as u64 } else { total };
         p.running = false;
     }
     OcrIndexResult {
@@ -515,10 +564,17 @@ pub fn run_ocr_index(state: &AppState, ids: Option<Vec<i64>>) -> OcrIndexResult 
         with_text,
         skipped: 0,
         errors,
-        message: format!(
-            "OCR 索引完成：处理 {} 张，其中 {} 张识别到文字（长数字串已脱敏）。",
-            indexed, with_text
-        ),
+        message: if cancelled {
+            format!(
+                "OCR 索引已取消：已处理 {} 张（其中 {} 张识别到文字），未处理项未标记，可再次运行续跑。",
+                indexed, with_text
+            )
+        } else {
+            format!(
+                "OCR 索引完成：处理 {} 张，其中 {} 张识别到文字（长数字串已脱敏）。",
+                indexed, with_text
+            )
+        },
     }
 }
 

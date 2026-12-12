@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { api, formatSize, loadAiLabels, saveAiLabelsLocal, type AiStatus, type IndexQueueStatus, type LibraryStats, type OcrStatus, type SemanticStatus } from "../lib/api";
+import { api, formatSize, loadAiLabels, saveAiLabelsLocal, type AiStatus, type IndexQueueStatus, type LibraryStats, type OcrStatus, type SemanticStatus, type TaskProgress } from "../lib/api";
 import { Badge, Button, ConfirmDialog, Input, Spinner } from "./ui";
 
 export default function SettingsView({ onError }: { onError: (msg: string) => void }) {
@@ -14,24 +14,23 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
   const [busy, setBusy] = useState(false);
   const [ocr, setOcr] = useState<OcrStatus | null>(null);
   const [ocrMsg, setOcrMsg] = useState<string | null>(null);
-  const [ocrProgress, setOcrProgress] = useState<string | null>(null);
   const [clearOcrOpen, setClearOcrOpen] = useState(false);
   const [semantic, setSemantic] = useState<SemanticStatus | null>(null);
   const [semanticMsg, setSemanticMsg] = useState<string | null>(null);
-  const [semanticProgress, setSemanticProgress] = useState<string | null>(null);
   const [clearSemanticOpen, setClearSemanticOpen] = useState(false);
   const [queue, setQueue] = useState<IndexQueueStatus | null>(null);
+  const [tasks, setTasks] = useState<TaskProgress[]>([]);
 
   useEffect(() => {
     let alive = true;
     const tick = async () => {
       try {
-        const q = await api.getIndexQueueStatus();
-        if (alive) setQueue(q);
+        const [q, t] = await Promise.all([api.getIndexQueueStatus(), api.getTaskProgress()]);
+        if (alive) { setQueue(q); setTasks(t); }
       } catch { /* 轮询失败不打扰 */ }
     };
     tick();
-    const id = setInterval(tick, 2000);
+    const id = setInterval(tick, 1000);
     return () => { alive = false; clearInterval(id); };
   }, []);
 
@@ -59,7 +58,9 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
     setDownloading(kind);
     try {
       const r = await api.downloadModel(kind);
-      if (!r.ok) {
+      if (!r.ok && r.message.includes("已取消")) {
+        setClassifyMsg(r.message);
+      } else if (!r.ok) {
         onError(`下载${kind === "clip" ? "CLIP" : kind === "face" ? "人脸" : kind === "ocr" ? "OCR" : "语义"}模型失败：${r.message}`);
       }
       await load();
@@ -79,6 +80,26 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
     } catch (e) {
       onError(`保存 AI 标签词表失败：${String(e)}（已保存到本地）`);
     }
+  };
+
+  const taskOf = (kind: string) => tasks.find((t) => t.kind === kind && t.running);
+  const cancel = async (kind: string) => {
+    try { await api.cancelTask(kind); }
+    catch (e) { onError(`取消任务失败：${String(e)}`); }
+  };
+  const taskLine = (kind: string, unit: "items" | "bytes" = "items", showCancel = true) => {
+    const t = taskOf(kind);
+    if (!t) return null;
+    const pct = t.total > 0 ? Math.min(100, Math.round((t.done / t.total) * 100)) : null;
+    const amount = unit === "bytes"
+      ? `${formatSize(t.done)}${t.total > 0 ? ` / ${formatSize(t.total)}` : ""}`
+      : `${t.done.toLocaleString()}${t.total > 0 ? ` / ${t.total.toLocaleString()}` : ""}`;
+    return (
+      <span className="inline-flex items-center gap-2 text-xs tabular-nums text-[#86868B]">
+        <span>{t.label}{t.phase && t.phase !== t.label ? ` · ${t.phase}` : ""}：{amount}{pct !== null ? `（${pct}%）` : ""}</span>
+        {showCancel && <Button size="sm" variant="outline" onClick={() => cancel(kind)}>取消</Button>}
+      </span>
+    );
   };
 
   if (loading) {
@@ -114,6 +135,9 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                     {downloading === "clip" ? "下载中…" : "下载"}
                   </Button>
                 )}
+                {downloading === "clip" && (
+                  <Button size="sm" variant="outline" onClick={() => cancel("download")}>取消</Button>
+                )}
               </dd>
             </div>
             <div className="flex min-h-[44px] items-center justify-between gap-3 border-b border-black/[0.06] py-2 last:border-0">
@@ -133,6 +157,9 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                     {downloading === "face" ? "下载中…" : "下载"}
                   </Button>
                 )}
+                {downloading === "face" && (
+                  <Button size="sm" variant="outline" onClick={() => cancel("download")}>取消</Button>
+                )}
               </dd>
             </div>
             <div className="flex min-h-[44px] items-center justify-between gap-3 border-b border-black/[0.06] py-2 last:border-0">
@@ -144,8 +171,9 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
             模型目录：{ai?.models_dir ?? "—"}
             {ai?.note ? ` · ${ai.note}` : ""}
             <br />
-            模型下载走国内镜像优先、官方源兜底，支持断点续传与自动重试；中断后再次点击会从断点继续。
+            模型下载走国内镜像优先、官方源兜底，支持断点续传与自动重试；中断后再次点击会从断点继续，取消下载同样保留断点。
           </p>
+          {taskOf("download") && <p className="mt-2">{taskLine("download", "bytes", false)}</p>}
           {!ai?.clip_available && (
             <p className="mt-2 rounded-lg bg-[#FFF7E8] p-2.5 text-xs leading-relaxed text-[#8A5A00]">
               未下载 Chinese-CLIP 模型时，自动分类为“启发式分类，非 CLIP”（按 EXIF / 文件名 / 尺寸 / 长宽比推断），结果仅供参考；下载后为中文标签真 zero-shot 分类，并同时启用语义搜索。
@@ -204,6 +232,9 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
               运行人脸检测
             </Button>
           </div>
+          {(taskOf("classify") || taskOf("faces")) && (
+            <p className="mb-3 flex flex-wrap gap-4">{taskLine("classify")}{taskLine("faces")}</p>
+          )}
           {classifyMsg && (
             <p className="mb-3 rounded-lg bg-[#F5F5F7] p-2.5 text-xs text-[#86868B]">{classifyMsg}</p>
           )}
@@ -224,6 +255,11 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
               <div className="flex justify-between"><dt>当前进度</dt><dd>{queue.done.toLocaleString()} / {queue.total.toLocaleString()}</dd></div>
             )}
           </dl>
+          {queue && queue.total > 0 && queue.state !== "idle" && (
+            <div className="mt-3 h-1 overflow-hidden rounded-full bg-black/[0.08]">
+              <div className="h-full rounded-full bg-[#AF52DE] transition-all duration-200" style={{ width: `${Math.min(100, (queue.done / queue.total) * 100)}%` }} />
+            </div>
+          )}
           {queue?.last_message && (
             <p className="mt-3 rounded-lg bg-[#F5F5F7] p-2.5 text-xs leading-relaxed text-[#86868B]">{queue.last_message}</p>
           )}
@@ -240,6 +276,9 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
             }}>
               {queue?.state === "paused" ? "恢复" : "暂停"}
             </Button>
+            <Button size="sm" variant="outline" disabled={!queue || queue.state === "idle"} onClick={() => cancel("index_queue")}>
+              取消本轮
+            </Button>
           </div>
         </section></div>
 
@@ -255,6 +294,9 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                   <Button size="sm" disabled={downloading !== null} onClick={() => download("ocr")}>
                     {downloading === "ocr" ? "下载中…" : "下载"}
                   </Button>
+                )}
+                {downloading === "ocr" && (
+                  <Button size="sm" variant="outline" onClick={() => cancel("download")}>取消</Button>
                 )}
               </dd>
             </div>
@@ -275,14 +317,6 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
               onClick={async () => {
                 setBusy(true);
                 setOcrMsg(null);
-                const timer = window.setInterval(async () => {
-                  try {
-                    const pr = await api.getScanProgress();
-                    if (pr.running && pr.phase.includes("OCR")) {
-                      setOcrProgress(`OCR 索引中：${pr.done.toLocaleString()} / ${pr.total.toLocaleString()}`);
-                    }
-                  } catch { /* 进度轮询失败不打断索引 */ }
-                }, 800);
                 try {
                   const r = await api.runOcrIndex(null);
                   setOcrMsg(r.errors.length > 0 ? `${r.message} 部分失败：${r.errors.slice(0, 3).join("；")}` : r.message);
@@ -290,8 +324,6 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                 } catch (e) {
                   onError(`OCR 索引失败：${String(e)}`);
                 } finally {
-                  window.clearInterval(timer);
-                  setOcrProgress(null);
                   setBusy(false);
                 }
               }}
@@ -301,7 +333,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
             <Button size="sm" variant="outline" disabled={busy || !ocr || ocr.indexed === 0} onClick={() => setClearOcrOpen(true)}>
               清除 OCR 索引
             </Button>
-            {ocrProgress && <span className="text-xs tabular-nums text-[#86868B]">{ocrProgress}</span>}
+            {taskLine("ocr")}
           </div>
           {ocrMsg && <p className="mb-3 rounded-lg bg-[#F5F5F7] p-2.5 text-xs text-[#86868B]">{ocrMsg}</p>}
           <ConfirmDialog
@@ -342,6 +374,9 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                     {downloading === "cnclip" ? "下载中…" : "下载"}
                   </Button>
                 )}
+                {downloading === "cnclip" && (
+                  <Button size="sm" variant="outline" onClick={() => cancel("download")}>取消</Button>
+                )}
               </dd>
             </div>
             <div className="flex min-h-[44px] items-center justify-between gap-3 border-b border-black/[0.06] py-2 last:border-0">
@@ -361,14 +396,6 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
               onClick={async () => {
                 setBusy(true);
                 setSemanticMsg(null);
-                const timer = window.setInterval(async () => {
-                  try {
-                    const pr = await api.getScanProgress();
-                    if (pr.running && pr.phase.includes("语义")) {
-                      setSemanticProgress(`语义索引中：${pr.done.toLocaleString()} / ${pr.total.toLocaleString()}`);
-                    }
-                  } catch { /* 进度轮询失败不打断索引 */ }
-                }, 800);
                 try {
                   const r = await api.runSemanticIndex(null);
                   setSemanticMsg(r.errors.length > 0 ? `${r.message} 部分失败：${r.errors.slice(0, 3).join("；")}` : r.message);
@@ -376,8 +403,6 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                 } catch (e) {
                   onError(`语义索引失败：${String(e)}`);
                 } finally {
-                  window.clearInterval(timer);
-                  setSemanticProgress(null);
                   setBusy(false);
                 }
               }}
@@ -387,7 +412,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
             <Button size="sm" variant="outline" disabled={busy || !semantic || semantic.indexed === 0} onClick={() => setClearSemanticOpen(true)}>
               清除语义索引
             </Button>
-            {semanticProgress && <span className="text-xs tabular-nums text-[#86868B]">{semanticProgress}</span>}
+            {taskLine("semantic")}
           </div>
           {semanticMsg && <p className="mb-3 rounded-lg bg-[#F5F5F7] p-2.5 text-xs text-[#86868B]">{semanticMsg}</p>}
           <ConfirmDialog
@@ -511,6 +536,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
             >
               导出库
             </Button>
+            {taskLine("export")}
           </div>
         </section></div>
       </div>

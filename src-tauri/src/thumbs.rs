@@ -77,22 +77,43 @@ fn generate_thumb_inner(library_dir: &Path, asset_id: i64, path: &Path, kind: &s
 /// 批量生成缩略图（rayon 并行）。返回 (成功 asset id 列表, 失败列表)。
 /// jobs: (asset_id, 原文件路径, kind)。
 pub fn generate_batch(library_dir: &Path, jobs: &[(i64, PathBuf, String)]) -> (Vec<i64>, Vec<String>) {
+    let (ok, errors, _) =
+        generate_batch_ctx(library_dir, jobs, &crate::tasks::TaskContext::none());
+    (ok, errors)
+}
+
+/// 可取消版：取消后未开始的 job 直接跳过（不算失败），
+/// 已生成的保留；缺失的缩略图下轮扫描/watcher 会补。
+/// 返回 (成功 id, 失败列表, 因取消跳过数)。
+pub fn generate_batch_ctx(
+    library_dir: &Path,
+    jobs: &[(i64, PathBuf, String)],
+    ctx: &crate::tasks::TaskContext,
+) -> (Vec<i64>, Vec<String>, u64) {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(pool_size())
         .build()
         .unwrap_or_else(|_| rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
-    let results: Vec<Result<(), String>> = pool.install(|| {
+    let results: Vec<Option<Result<(), String>>> = pool.install(|| {
         jobs.par_iter()
-            .map(|(id, path, kind)| generate_thumb(library_dir, *id, path, kind))
+            .map(|(id, path, kind)| {
+                if ctx.is_cancelled() {
+                    None
+                } else {
+                    Some(generate_thumb(library_dir, *id, path, kind))
+                }
+            })
             .collect()
     });
     let mut ok_ids = Vec::new();
     let mut errors = Vec::new();
+    let mut skipped_cancelled = 0u64;
     for (job, r) in jobs.iter().zip(results) {
         match r {
-            Ok(()) => ok_ids.push(job.0),
-            Err(e) => errors.push(format!("{}: {}", job.1.display(), e)),
+            Some(Ok(())) => ok_ids.push(job.0),
+            Some(Err(e)) => errors.push(format!("{}: {}", job.1.display(), e)),
+            None => skipped_cancelled += 1,
         }
     }
-    (ok_ids, errors)
+    (ok_ids, errors, skipped_cancelled)
 }

@@ -223,6 +223,7 @@ export interface DownloadModelResult {
 export interface IndexQueueStatus {
   state: string; // idle | running | paused
   current: string;
+  current_kind: string; // ocr | semantic | faces | classify | ""
   done: number;
   total: number;
   pending_ocr: number;
@@ -230,6 +231,18 @@ export interface IndexQueueStatus {
   pending_faces: number;
   pending_classify: number;
   last_message: string;
+}
+
+/** 后台长任务进度（get_task_progress）；kind 见 cancelTask。 */
+export interface TaskProgress {
+  kind: string; // scan | download | classify | faces | ocr | semantic | duplicates | batch | xmp | export
+  label: string;
+  phase: string;
+  done: number;
+  total: number; // 0 = 总量未知（下载未拿到 Content-Length 等）
+  running: boolean;
+  cancelled: boolean;
+  message: string;
 }
 
 export interface BatchMoveResult {
@@ -383,6 +396,9 @@ export const api = {
   enqueueIndexQueue: () => invoke<boolean>("enqueue_index_queue"),
   setIndexQueuePaused: (paused: boolean) =>
     invoke<boolean>("set_index_queue_paused", { paused }),
+  getTaskProgress: () => invoke<TaskProgress[]>("get_task_progress"),
+  /** 取消长任务：kind 同 TaskProgress.kind，或 "index_queue" 取消整个自动索引轮次。返回是否有任务被取消。 */
+  cancelTask: (kind: string) => invoke<boolean>("cancel_task", { kind }),
 };
 
 // ---------- Helpers ----------
