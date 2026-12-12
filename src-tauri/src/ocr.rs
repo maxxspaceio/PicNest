@@ -694,7 +694,8 @@ mod tests {
         let text = ocr_image(&mut engine, &src.join("test_card.png")).expect("ocr");
         println!("OCR result: {:?}", text);
         assert!(text.contains("银行卡"), "应识别出银行卡: {}", text);
-        assert!(text.contains("中国建设银行"));
+        assert!(text.contains("中国银行"), "应识别出中国银行: {}", text);
+        assert!(text.contains("持卡人") && text.contains("有效期"));
         assert!(!text.contains("6222021234567890") && !text.contains("3456"), "卡号必须脱敏: {}", text);
     }
 }
