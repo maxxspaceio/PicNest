@@ -122,6 +122,7 @@ pub fn run() {
             commands::get_library_stats,
             commands::list_assets,
             commands::list_asset_ids,
+            commands::list_time_buckets,
             commands::get_asset,
             commands::import_folders,
             commands::get_scan_progress,

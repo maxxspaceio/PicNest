@@ -150,6 +150,11 @@ export interface AssetFilter {
   limit?: number;
 }
 
+export interface TimeBucket {
+  month: string; // YYYY-MM
+  count: number;
+}
+
 export interface ImportResult {
   scanned: number;
   added: number;
@@ -242,6 +247,8 @@ export const api = {
     invoke<{ items: Asset[]; total: number }>("list_assets", { filter }),
   listAssetIds: (filter: AssetFilter) =>
     invoke<number[]>("list_asset_ids", { filter }),
+  listTimeBuckets: (filter: AssetFilter) =>
+    invoke<TimeBucket[]>("list_time_buckets", { filter }),
   getAsset: (id: number) => invoke<Asset>("get_asset", { id }),
   importFolders: (paths: string[]) =>
     invoke<ImportResult>("import_folders", { paths }),

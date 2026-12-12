@@ -12,6 +12,7 @@ import {
   type ScanProgress,
   type SmartFolder,
   type Tag,
+  type TimeBucket,
 } from "./lib/api";
 import { Button, ConfirmDialog, Dialog, ErrorBar, Input, Select, Spinner } from "./components/ui";
 import { IconAlbum, IconCopy, IconFolder, IconGrid, IconHeart, IconImage, IconImport, IconMic, IconPlus, IconSearch, IconSettings, IconSliders, IconSparkles, IconTag, IconTrash, IconUser, IconVideo, IconX } from "./components/icons";
@@ -178,6 +179,9 @@ export default function App() {
   const itemsRef = useRef<Asset[]>([]);
   itemsRef.current = items;
   const offsetRef = useRef(0);
+  const windowStartRef = useRef(0);
+  const [timeBuckets, setTimeBuckets] = useState<TimeBucket[]>([]);
+  const [loadingPrev, setLoadingPrev] = useState(false);
 
   const onError = useCallback((msg: string) => setError(msg), []);
 
@@ -236,6 +240,7 @@ export default function App() {
         if (append) {
           setItems((prev) => [...prev, ...res.items]);
         } else {
+          windowStartRef.current = offset;
           setItems(res.items);
         }
         offsetRef.current = offset + res.items.length;
@@ -316,9 +321,56 @@ export default function App() {
   }, [scan, refreshAll, loadPage]);
 
   const loadMore = useCallback(() => {
-    if (itemsRef.current.length >= total || loadingMore) return;
+    if (offsetRef.current >= total || loadingMore) return;
     loadPage(offsetRef.current, true);
   }, [total, loadingMore, loadPage]);
+
+  const isGridViewEarly =
+    view.type !== "duplicates" && view.type !== "settings" && view.type !== "persons" && view.type !== "recently_deleted";
+  const groupByMonth =
+    (sort === "taken_at_desc" || sort === "taken_at_asc") && !query && isGridViewEarly;
+
+  useEffect(() => {
+    if (!groupByMonth) {
+      setTimeBuckets([]);
+      return;
+    }
+    let alive = true;
+    api
+      .listTimeBuckets(buildFilter(0))
+      .then((b) => { if (alive) setTimeBuckets(b); })
+      .catch(() => { if (alive) setTimeBuckets([]); });
+    return () => { alive = false; };
+  }, [groupByMonth, buildFilter]);
+
+  /** 时间滚动条跳转：直接加载该月份起始 offset 的窗口，向上滚动再前置加载。 */
+  const jumpToOffset = useCallback(
+    (offset: number) => {
+      setSelectedIds(new Set());
+      setFocusedIndex(0);
+      void loadPage(offset, false);
+    },
+    [loadPage],
+  );
+
+  const loadPrev = useCallback(async () => {
+    if (windowStartRef.current <= 0 || loadingPrev) return;
+    const start = Math.max(0, windowStartRef.current - PAGE_LIMIT);
+    const limit = windowStartRef.current - start;
+    setLoadingPrev(true);
+    try {
+      const filter = buildFilter(start);
+      filter.limit = limit;
+      const res = await api.listAssets(filter);
+      windowStartRef.current = start;
+      setItems((prev) => [...res.items, ...prev]);
+      setFocusedIndex((i) => i + res.items.length);
+    } catch (e) {
+      setError(`加载更早素材失败：${String(e)}`);
+    } finally {
+      setLoadingPrev(false);
+    }
+  }, [buildFilter, loadingPrev]);
 
   const importFolders = async () => {
     try {
@@ -1026,7 +1078,7 @@ export default function App() {
               ) : loading ? (
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : (
-                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} hasMore={items.length < total} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)} />
+                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} onLoadPrev={loadPrev} hasMore={offsetRef.current < total} groupByMonth={groupByMonth} timeBuckets={timeBuckets} onJumpToOffset={jumpToOffset} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)} />
               )}
             </div>
 
@@ -1211,7 +1263,7 @@ export default function App() {
           items={items}
           index={viewerIndex}
           total={total}
-          hasMore={items.length < total}
+          hasMore={offsetRef.current < total}
           onLoadMore={loadMore}
           onIndexChange={setViewerIndex}
           onClose={() => setViewerIndex(null)}

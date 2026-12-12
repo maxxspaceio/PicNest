@@ -69,8 +69,10 @@ pub struct AssetFilter {
 
 fn sort_sql(sort: &Option<String>) -> &'static str {
     match sort.as_deref() {
-        Some("date_asc") => "taken_at ASC, id ASC",
-        Some("date_desc") => "taken_at DESC, id DESC",
+        Some("date_asc") | Some("taken_at_asc") => "COALESCE(taken_at, created_at) ASC, id ASC",
+        Some("date_desc") | Some("taken_at_desc") => "COALESCE(taken_at, created_at) DESC, id DESC",
+        Some("created_at_desc") => "created_at DESC, id DESC",
+        Some("created_at_asc") => "created_at ASC, id ASC",
         Some("size_desc") => "size DESC, id DESC",
         Some("size_asc") => "size ASC, id ASC",
         Some("name_asc") => "filename ASC, id ASC",
@@ -154,12 +156,13 @@ pub fn list_asset_ids(
     Ok(out.items.into_iter().map(|a| a.id).collect())
 }
 
-pub fn list_assets_impl(
-    state: &AppState,
+/// 把 AssetFilter 展开为 SQL 条件（智能文件夹规则在此展开）。
+/// 返回 (展开后的 filter, 条件列表, 参数, 是否只看最近删除, FTS 查询词)。
+/// list_assets 与 list_time_buckets 共用，保证分组计数与列表一致。
+fn build_filter_conditions(
+    conn: &rusqlite::Connection,
     filter: AssetFilter,
-    max_limit: i64,
-) -> Result<AssetListOut, String> {
-    let conn = db::connect(state).map_err(|e| e.to_string())?;
+) -> (AssetFilter, Vec<String>, Vec<Value>, bool, Option<String>) {
     // 智能文件夹规则 -> 展开为过滤条件
     let mut filter = filter;
     if let Some(sf_id) = filter.smart_folder_id {
@@ -299,6 +302,17 @@ pub fn list_assets_impl(
         );
         values.push(Value::from(pid));
     }
+
+    (filter, conds, values, deleted_only, fts_query)
+}
+
+pub fn list_assets_impl(
+    state: &AppState,
+    filter: AssetFilter,
+    max_limit: i64,
+) -> Result<AssetListOut, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    let (filter, conds, values, deleted_only, fts_query) = build_filter_conditions(&conn, filter);
 
     let where_sql = conds.join(" AND ");
     let order = if deleted_only { "deleted_at DESC, id DESC" } else { sort_sql(&filter.sort) };
@@ -444,6 +458,59 @@ pub fn list_assets_impl(
     }
     let items = items.into_iter().map(|a| with_thumbs(state, a)).collect();
     Ok(AssetListOut { items, total })
+}
+
+#[derive(Serialize)]
+pub struct TimeBucket {
+    pub month: String, // YYYY-MM
+    pub count: i64,
+}
+
+/// 按月聚合计数（与 list_assets 同一筛选条件），供时间分组标题与
+/// 右侧时间滚动条跳转。月份取 COALESCE(taken_at, created_at)。
+/// 语义补充结果不计入（分组视图在有搜索词时前端会关闭）。
+#[tauri::command]
+pub fn list_time_buckets(
+    state: State<'_, AppState>,
+    filter: AssetFilter,
+) -> Result<Vec<TimeBucket>, String> {
+    list_time_buckets_impl(&state, filter)
+}
+
+pub fn list_time_buckets_impl(
+    state: &AppState,
+    filter: AssetFilter,
+) -> Result<Vec<TimeBucket>, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    let asc = matches!(filter.sort.as_deref(), Some("taken_at_asc") | Some("date_asc"));
+    let (filter, conds, mut values, _deleted_only, _fts) = build_filter_conditions(&conn, filter);
+    let mut conds = conds;
+    if let Some(q) = &filter.query {
+        let q = q.trim();
+        if !q.is_empty() {
+            conds.push("(filename LIKE ? OR path LIKE ? OR EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value LIKE ?) OR ocr_text LIKE ?)".to_string());
+            let like = format!("%{}%", q.replace(['%', '_'], ""));
+            for _ in 0..4 {
+                values.push(Value::from(like.clone()));
+            }
+        }
+    }
+    let dir = if asc { "ASC" } else { "DESC" };
+    let sql = format!(
+        "SELECT substr(COALESCE(taken_at, created_at), 1, 7) AS month, COUNT(*)          FROM assets WHERE {} GROUP BY month ORDER BY month {}",
+        conds.join(" AND "),
+        dir
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values.iter()), |r| {
+            Ok(TimeBucket {
+                month: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                count: r.get(1)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1901,7 +1968,7 @@ mod recently_deleted_tests {
     use super::*;
     use crate::db::{self, NewAsset};
 
-    fn setup(name: &str) -> (rusqlite::Connection, std::path::PathBuf, Vec<i64>, Vec<std::path::PathBuf>) {
+    pub(crate) fn setup(name: &str) -> (rusqlite::Connection, std::path::PathBuf, Vec<i64>, Vec<std::path::PathBuf>) {
         let base = std::env::temp_dir().join(format!("picnest-trash-test-{}-{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&base);
         let src = base.join("src"); let lib = base.join("lib");
@@ -2208,5 +2275,27 @@ mod album_tests {
         let conn = db::connect(&state).unwrap();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 3);
+    }
+    #[test]
+    fn time_buckets_aggregate_by_month_with_filter() {
+        let (_conn, lib, ids, _paths) = super::recently_deleted_tests::setup("buckets");
+        let state = AppState::new(lib.clone());
+        let conn = db::connect(&state).unwrap();
+        // 三张图分属两个月；一张改成视频验证 kind 过滤
+        conn.execute("UPDATE assets SET taken_at='2026-11-02T10:00:00' WHERE id=?1", params![ids[0]]).unwrap();
+        conn.execute("UPDATE assets SET taken_at='2026-11-20T10:00:00' WHERE id=?1", params![ids[1]]).unwrap();
+        conn.execute("UPDATE assets SET taken_at='2026-12-01T10:00:00', kind='video' WHERE id=?1", params![ids[2]]).unwrap();
+        drop(conn);
+        let buckets = list_time_buckets_impl(&state, AssetFilter::default()).unwrap();
+        assert_eq!(buckets.len(), 2);
+        assert_eq!((buckets[0].month.as_str(), buckets[0].count), ("2026-12", 1));
+        assert_eq!((buckets[1].month.as_str(), buckets[1].count), ("2026-11", 2));
+        // kind=image 过滤后只剩 11 月
+        let buckets = list_time_buckets_impl(&state, AssetFilter { kind: Some("image".into()), ..Default::default() }).unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].count, 2);
+        // 升序
+        let buckets = list_time_buckets_impl(&state, AssetFilter { sort: Some("taken_at_asc".into()), ..Default::default() }).unwrap();
+        assert_eq!(buckets[0].month, "2026-11");
     }
 }
