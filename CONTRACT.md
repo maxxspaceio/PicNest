@@ -135,3 +135,7 @@ interface ScanProgress { phase:string; done:number; total:number; added:number; 
 - `list_person_suggestions() -> PersonSuggestion[]`：质心余弦>=0.32 的相似人物对（已忽略的不再提示，隐藏/删除照片的人脸不计入质心）。
 - `dismiss_person_suggestion(person_a, person_b) -> boolean`：忽略持久化于 dismissed_person_pairs。
 - `set_person_cover(person_id, asset_id) -> boolean`：手动封面持久化 persons.cover_face_id；list_persons 优先手动封面，封面照片隐藏/删除时回退首张可见。
+
+## 导出与幻灯片（批次C-6 追加）
+- `export_assets(ids, dest_dir, options) -> ExportReport`：options=`{format:jpeg|png|original, maxDimension:number|null, quality, stripLocation（默认开）, applyEdit, conflict:rename|skip, includeHidden}`；report=`{exported,skipped,renamed,errors,notes,dest_dir}`。库目录拒绝、永不覆盖、隐藏默认不导出（已隐藏视图 includeHidden 才导）、已删除不导、视频仅原图；进度走 get_task_progress kind=export，可 cancel_task 取消。JPEG/PNG 重编码不保留 EXIF；原图+去位置对 JPEG/PNG 重编码、其它格式跳过报错。
+- 幻灯片为纯前端：全屏、间隔可调、淡入、空格暂停/左右/Esc、视频封面点播或跳过。

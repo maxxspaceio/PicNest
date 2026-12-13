@@ -4,6 +4,7 @@ import { COLOR_MARKS } from "../lib/color";
 import { Badge, Button, ConfirmDialog, Stars } from "./ui";
 import { IconHeart, IconSliders, IconX } from "./icons";
 import EditDialog from "./EditDialog";
+import ExportDialog from "./ExportDialog";
 
 const COLOR_OPTIONS: { value: string | null; label: string; hex: string }[] = [
   { value: null, label: "无", hex: "#FFFFFF" },
@@ -32,6 +33,7 @@ export default function DetailPanel({
   const [xmpOpen, setXmpOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [restoreOpen, setRestoreOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const [assetPersons, setAssetPersons] = useState<AssetPerson[]>([]);
   const [allPersons, setAllPersons] = useState<Person[]>([]);
   const [removeTarget, setRemoveTarget] = useState<AssetPerson | null>(null);
@@ -173,6 +175,9 @@ export default function DetailPanel({
               还原原图
             </Button>
           )}
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => setExportOpen(true)}>
+            导出
+          </Button>
           <Button
             size="sm"
             variant="outline"
@@ -394,6 +399,9 @@ export default function DetailPanel({
             } finally { setBusy(false); }
           }}
         />
+        {exportOpen && (
+          <ExportDialog ids={[asset.id]} includeHidden={asset.hidden} onClose={() => setExportOpen(false)} onError={onError} />
+        )}
         {editOpen && asset.kind === "image" && (
           <EditDialog asset={asset} onClose={() => setEditOpen(false)} onSaved={() => void refresh()} onError={onError} />
         )}

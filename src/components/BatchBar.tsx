@@ -14,6 +14,7 @@ import {
 } from "../lib/undo";
 import { Button, ConfirmDialog, Dialog, Input } from "./ui";
 import EditDialog from "./EditDialog";
+import ExportDialog from "./ExportDialog";
 
 const snapshotDeps: SnapshotDeps = {
   listAssetIds: api.listAssetIds,
@@ -44,6 +45,7 @@ export default function BatchBar({
   albumContext,
   onUndoable,
   hiddenContext,
+  onSlideshow,
 }: {
   count: number;
   ids: number[];
@@ -58,6 +60,7 @@ export default function BatchBar({
   albumContext?: { albumId: number; albumName: string } | null;
   onUndoable?: (label: string, undo: () => Promise<void>) => void;
   hiddenContext?: boolean;
+  onSlideshow?: (ids: number[]) => void;
 }) {
   const [tagOpen, setTagOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -76,6 +79,7 @@ export default function BatchBar({
   const [dateOpen, setDateOpen] = useState(false);
   const [dateInput, setDateInput] = useState("");
   const [editOpen, setEditOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
 
   const loadedMap = () => new Map((loadedItems ?? []).map((a) => [a.id, a]));
 
@@ -148,6 +152,14 @@ export default function BatchBar({
         <Button size="sm" variant="outline" onClick={() => setEditOpen(true)} disabled={busy}>
           批量编辑
         </Button>
+        <Button size="sm" variant="outline" onClick={() => setExportOpen(true)} disabled={busy}>
+          导出
+        </Button>
+        {onSlideshow && (
+          <Button size="sm" variant="outline" onClick={() => onSlideshow(ids)} disabled={busy}>
+            幻灯片
+          </Button>
+        )}
         <Button
           size="sm"
           variant="outline"
@@ -448,6 +460,14 @@ export default function BatchBar({
           ids={ids}
           onClose={() => setEditOpen(false)}
           onSaved={() => { setEditOpen(false); onDone(); }}
+          onError={onError}
+        />
+      )}
+      {exportOpen && (
+        <ExportDialog
+          ids={ids}
+          includeHidden={!!hiddenContext}
+          onClose={() => setExportOpen(false)}
           onError={onError}
         />
       )}

@@ -213,7 +213,7 @@ pub async fn list_places(state: State<'_, AppState>) -> Result<Vec<Place>, Strin
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// 构造带 GPS EXIF 的 JPEG（上海坐标 31°13'48"N 121°28'24"E ≈ 31.23, 121.4733）。

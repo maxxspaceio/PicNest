@@ -24,6 +24,7 @@ import DuplicatesView from "./components/DuplicatesView";
 import PersonsView from "./components/PersonsView";
 import PlacesView from "./components/PlacesView";
 import MemoriesView from "./components/MemoriesView";
+import Slideshow from "./components/Slideshow";
 import SmartFoldersView from "./components/SmartFoldersView";
 import SettingsView from "./components/SettingsView";
 import RecentlyDeletedView from "./components/RecentlyDeletedView";
@@ -179,6 +180,7 @@ export default function App() {
     localStorage.setItem("picnest.gridCell", String(cell));
   }, []);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [slideshow, setSlideshow] = useState<{ assets: Asset[]; index: number } | null>(null);
   const [toast, setToast] = useState<UndoEntry | null>(null);
   const undoStackRef = useRef(new UndoStack<UndoEntry>(20));
   const toastTimerRef = useRef<number | null>(null);
@@ -1302,6 +1304,9 @@ export default function App() {
                   />
                   <span className="text-[13px]">大</span>
                 </label>
+                <button type="button" disabled={items.length === 0} title="幻灯片播放当前已加载素材" onClick={() => setSlideshow({ assets: items, index: Math.min(focusedIndex, items.length - 1) })} className="h-8 shrink-0 rounded-full px-3 text-[13px] text-[#007AFF] transition duration-150 hover:bg-black/[0.05] disabled:opacity-40">
+                  幻灯片
+                </button>
                 <button type="button" onClick={selectAllCurrentView} disabled={selectingAll || total === 0} title="全选当前筛选下的全部素材（Ctrl+A）" className="h-8 shrink-0 rounded-full px-3 text-[13px] text-[#007AFF] transition duration-150 hover:bg-black/[0.05] disabled:opacity-40">
                   {selectingAll ? "全选中…" : "全选"}
                 </button>
@@ -1425,6 +1430,18 @@ export default function App() {
               albumContext={view.type === "album" ? { albumId: view.albumId, albumName: view.name } : null}
               onUndoable={pushUndo}
               hiddenContext={view.type === "collection" && view.key === "hidden"}
+              onSlideshow={async (ids) => {
+                try {
+                  const loaded = items.filter((a) => ids.includes(a.id));
+                  if (loaded.length === ids.length) {
+                    setSlideshow({ assets: loaded, index: 0 });
+                  } else {
+                    const res = await api.listAssets({ ids, limit: Math.min(ids.length, 1000), sort: "taken_at_asc" });
+                    if (res.items.length > 0) setSlideshow({ assets: res.items, index: 0 });
+                    else setError("选中项无法加载，幻灯片未启动");
+                  }
+                } catch (e) { setError(`启动幻灯片失败：${String(e)}`); }
+              }}
             />
           )}
         </main>
@@ -1590,6 +1607,9 @@ export default function App() {
           } catch (err) { setError(`删除智能文件夹失败：${String(err)}`); }
         }}
       />
+      {slideshow && slideshow.assets.length > 0 && (
+        <Slideshow assets={slideshow.assets} startIndex={slideshow.index} onClose={() => setSlideshow(null)} />
+      )}
       {viewerIndex !== null && items[viewerIndex] && (
         <Viewer
           items={items}

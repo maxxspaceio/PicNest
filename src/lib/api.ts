@@ -468,7 +468,28 @@ export const api = {
     invoke<boolean>("dismiss_person_suggestion", { personA, personB }),
   setPersonCover: (personId: number, assetId: number) =>
     invoke<boolean>("set_person_cover", { personId, assetId }),
+  exportAssets: (ids: number[], destDir: string, options: ExportOptions) =>
+    invoke<ExportReport>("export_assets", { ids, destDir, options }),
 };
+
+export interface ExportOptions {
+  format: string; // jpeg | png | original
+  maxDimension: number | null;
+  quality: number;
+  stripLocation: boolean;
+  applyEdit: boolean;
+  conflict: string; // rename | skip
+  includeHidden: boolean;
+}
+
+export interface ExportReport {
+  exported: number;
+  skipped: number;
+  renamed: number;
+  errors: string[];
+  notes: string[];
+  dest_dir: string;
+}
 
 export interface PersonSuggestion {
   person_a: number;
