@@ -130,3 +130,8 @@ interface ScanProgress { phase:string; done:number; total:number; added:number; 
 ## 重复合并（批次C-4 追加）
 - `duplicate_recommendation(ids) -> { keep_id, scores: [{id, score, reasons}] }`：分辨率+文件大小+EXIF 完整度+GPS/编辑评分推荐保留。
 - `merge_duplicates(keep_id, merge_ids) -> { merged, errors }`：相簿/标签汇聚、收藏 OR、评分取最高、说明拼接去重、颜色保留项优先、AI 标签并集；其余进最近删除。保留项在 merge_ids 内或 merge_ids 为空时后端拒绝（禁止删全部副本）。撤销=restore_deleted 恢复副本（汇聚元数据保留在保留项）。
+
+## 人物建议与封面（批次C-5 追加）
+- `list_person_suggestions() -> PersonSuggestion[]`：质心余弦>=0.32 的相似人物对（已忽略的不再提示，隐藏/删除照片的人脸不计入质心）。
+- `dismiss_person_suggestion(person_a, person_b) -> boolean`：忽略持久化于 dismissed_person_pairs。
+- `set_person_cover(person_id, asset_id) -> boolean`：手动封面持久化 persons.cover_face_id；list_persons 优先手动封面，封面照片隐藏/删除时回退首张可见。

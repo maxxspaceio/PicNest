@@ -14,6 +14,7 @@ pub mod index_queue;
 pub mod memories;
 pub mod ocr;
 pub mod orientation;
+pub mod persons_extra;
 pub mod places;
 pub mod semantic;
 pub mod tasks;
@@ -265,6 +266,9 @@ pub fn run() {
             memories::unhide_all_memories,
             dupmerge::duplicate_recommendation,
             dupmerge::merge_duplicates,
+            persons_extra::list_person_suggestions,
+            persons_extra::dismiss_person_suggestion,
+            persons_extra::set_person_cover,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PicNest application");

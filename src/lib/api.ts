@@ -462,7 +462,25 @@ export const api = {
       "duplicate_recommendation", { ids }),
   mergeDuplicates: (keepId: number, mergeIds: number[]) =>
     invoke<{ merged: number; errors: string[] }>("merge_duplicates", { keepId, mergeIds }),
+  listPersonSuggestions: () =>
+    invoke<PersonSuggestion[]>("list_person_suggestions"),
+  dismissPersonSuggestion: (personA: number, personB: number) =>
+    invoke<boolean>("dismiss_person_suggestion", { personA, personB }),
+  setPersonCover: (personId: number, assetId: number) =>
+    invoke<boolean>("set_person_cover", { personId, assetId }),
 };
+
+export interface PersonSuggestion {
+  person_a: number;
+  name_a: string;
+  count_a: number;
+  cover_a: number | null;
+  person_b: number;
+  name_b: string;
+  count_b: number;
+  cover_b: number | null;
+  similarity: number;
+}
 
 // ---------- Helpers ----------
 

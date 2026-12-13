@@ -3126,13 +3126,17 @@ pub async fn list_persons(state: State<'_, AppState>) -> Result<Vec<Person>, Str
     blocking(move || list_persons_blocking(&state)).await
 }
 
-fn list_persons_blocking(state: &AppState) -> Result<Vec<Person>, String> {
+pub fn list_persons_blocking(state: &AppState) -> Result<Vec<Person>, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare(
             "SELECT p.id, p.name, COUNT(f.id), \
-             (SELECT f2.asset_id FROM faces f2 JOIN assets a2 ON a2.id = f2.asset_id \
-              WHERE f2.person_id = p.id AND a2.deleted_at IS NULL AND a2.hidden = 0 LIMIT 1) \
+             COALESCE( \
+               (SELECT f0.asset_id FROM faces f0 JOIN assets a0 ON a0.id = f0.asset_id \
+                WHERE f0.id = p.cover_face_id AND f0.person_id = p.id \
+                AND a0.deleted_at IS NULL AND a0.hidden = 0 LIMIT 1), \
+               (SELECT f2.asset_id FROM faces f2 JOIN assets a2 ON a2.id = f2.asset_id \
+                WHERE f2.person_id = p.id AND a2.deleted_at IS NULL AND a2.hidden = 0 LIMIT 1)) \
              FROM persons p LEFT JOIN faces f ON f.person_id = p.id \
              AND f.asset_id IN (SELECT id FROM assets WHERE deleted_at IS NULL AND hidden = 0) \
              GROUP BY p.id HAVING COUNT(f.id) > 0 ORDER BY p.id",

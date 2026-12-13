@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { api, thumbUrl, type Asset, type Face, type Person } from "../lib/api";
-import { Button, Dialog, Input, Spinner } from "./ui";
+import { api, thumbUrl, type Asset, type Face, type Person, type PersonSuggestion } from "../lib/api";
+import { Button, ConfirmDialog, Dialog, Input, Spinner } from "./ui";
 import { IconUser } from "./icons";
 
 export default function PersonsView({
@@ -22,6 +22,11 @@ export default function PersonsView({
   const [faceAssets, setFaceAssets] = useState<Map<number, Asset>>(new Map());
   const [splitFaceIds, setSplitFaceIds] = useState<number[]>([]);
   const [busy, setBusy] = useState(false);
+  const [suggestions, setSuggestions] = useState<PersonSuggestion[]>([]);
+  const [suggCovers, setSuggCovers] = useState<Map<number, Asset>>(new Map());
+  const [mergeSugg, setMergeSugg] = useState<PersonSuggestion | null>(null);
+  const [coverTarget, setCoverTarget] = useState<Person | null>(null);
+  const [coverAssets, setCoverAssets] = useState<Asset[]>([]);
 
   const load = async () => {
     setLoading(true);
@@ -39,6 +44,17 @@ export default function PersonsView({
         }
       }
       setCovers(map);
+      const sugg = await api.listPersonSuggestions().catch(() => [] as PersonSuggestion[]);
+      setSuggestions(sugg);
+      const smap = new Map<number, Asset>();
+      for (const sg of sugg) {
+        for (const cid of [sg.cover_a, sg.cover_b]) {
+          if (cid != null && !smap.has(cid)) {
+            try { smap.set(cid, await api.getAsset(cid)); } catch { /* skip */ }
+          }
+        }
+      }
+      setSuggCovers(smap);
     } catch (e) {
       onError(`加载人物失败：${String(e)}`);
     } finally {
@@ -108,6 +124,44 @@ export default function PersonsView({
     <div className="h-full overflow-y-auto bg-white px-6 py-5">
       <h2 className="text-[22px] font-semibold tracking-tight">人物</h2>
       <p className="mb-6 mt-0.5 text-xs tabular-nums text-[#86868B]">{persons.length} 位</p>
+      {suggestions.length > 0 && (
+        <section className="mb-8 rounded-[10px] bg-[#F5F5F7] p-4">
+          <h3 className="text-[13px] font-semibold">可能是同一个人</h3>
+          <p className="mt-0.5 text-xs text-[#86868B]">按人脸特征相似度提示（质心余弦 ≥ 0.32），合并前请核对照片；忽略后不再提示这一对。</p>
+          <div className="mt-3 space-y-2">
+            {suggestions.map((sg) => {
+              const coverUrl = (cid: number | null) => {
+                const a = cid != null ? suggCovers.get(cid) : undefined;
+                return a ? thumbUrl(a) : null;
+              };
+              const targetIsA = sg.count_a >= sg.count_b;
+              return (
+                <div key={`${sg.person_a}-${sg.person_b}`} className="flex flex-wrap items-center gap-3 rounded-[10px] bg-white px-3 py-2.5">
+                  <span className="flex items-center gap-2">
+                    {coverUrl(sg.cover_a) && <img src={coverUrl(sg.cover_a)!} alt={sg.name_a} className="h-10 w-10 rounded-full object-cover" />}
+                    <span className="text-[13px] font-medium">{sg.name_a}<span className="ml-1 text-xs font-normal text-[#86868B]">{sg.count_a} 张</span></span>
+                  </span>
+                  <span className="text-xs tabular-nums text-[#86868B]">相似度 {Math.round(sg.similarity * 100)}%</span>
+                  <span className="flex items-center gap-2">
+                    {coverUrl(sg.cover_b) && <img src={coverUrl(sg.cover_b)!} alt={sg.name_b} className="h-10 w-10 rounded-full object-cover" />}
+                    <span className="text-[13px] font-medium">{sg.name_b}<span className="ml-1 text-xs font-normal text-[#86868B]">{sg.count_b} 张</span></span>
+                  </span>
+                  <span className="flex-1" />
+                  <Button size="sm" variant="outline" disabled={busy} onClick={async () => {
+                    setBusy(true);
+                    try { await api.dismissPersonSuggestion(sg.person_a, sg.person_b); await load(); }
+                    catch (e) { onError(`忽略建议失败：${String(e)}`); }
+                    finally { setBusy(false); }
+                  }}>不是同一人</Button>
+                  <Button size="sm" disabled={busy} onClick={() => setMergeSugg(sg)}>
+                    合并到「{targetIsA ? sg.name_a : sg.name_b}」…
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
       <div className="grid grid-cols-3 gap-x-6 gap-y-8 sm:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
         {persons.map((p) => {
           const cover = covers.get(p.id);
@@ -155,6 +209,17 @@ export default function PersonsView({
                 </Button>
                 <Button size="sm" variant="ghost" onClick={() => openSplit(p)}>
                   拆分
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={async () => {
+                    setCoverTarget(p);
+                    try { setCoverAssets(await api.searchPersonAssets(p.id)); }
+                    catch (e) { onError(`加载人物照片失败：${String(e)}`); setCoverAssets([]); }
+                  }}
+                >
+                  封面
                 </Button>
               </div>
             </div>
@@ -295,6 +360,63 @@ export default function PersonsView({
           >
             拆为新人物
           </Button>
+        </div>
+      </Dialog>
+
+      <ConfirmDialog
+        open={mergeSugg !== null}
+        title="合并人物"
+        message={mergeSugg ? <>确定把「{mergeSugg.count_a >= mergeSugg.count_b ? mergeSugg.name_b : mergeSugg.name_a}」合并到「{mergeSugg.count_a >= mergeSugg.count_b ? mergeSugg.name_a : mergeSugg.name_b}」吗？源人物将被删除，其人脸全部归入目标人物。此操作不可自动撤销，照片文件本身不会被修改。</> : null}
+        confirmLabel="确认合并"
+        destructive
+        busy={busy}
+        onCancel={() => setMergeSugg(null)}
+        onConfirm={async () => {
+          if (!mergeSugg) return;
+          const targetIsA = mergeSugg.count_a >= mergeSugg.count_b;
+          setBusy(true);
+          try {
+            await api.mergePersons(
+              targetIsA ? mergeSugg.person_b : mergeSugg.person_a,
+              targetIsA ? mergeSugg.person_a : mergeSugg.person_b,
+            );
+            setMergeSugg(null);
+            await load();
+          } catch (e) { onError(`合并失败：${String(e)}`); }
+          finally { setBusy(false); }
+        }}
+      />
+
+      <Dialog open={coverTarget !== null} onClose={() => setCoverTarget(null)} title={`选择「${coverTarget?.name ?? ""}」的封面`}>
+        <p className="mb-3 text-[13px] text-[#86868B]">从该人物的照片中选一张作为封面，人物列表立即生效。</p>
+        <div className="grid max-h-80 grid-cols-4 gap-1.5 overflow-y-auto">
+          {coverAssets.length === 0 && <p className="col-span-4 text-[13px] text-[#86868B]">该人物暂无可见照片。</p>}
+          {coverAssets.map((a) => {
+            const url = thumbUrl(a);
+            const isCover = coverTarget?.cover_asset_id === a.id;
+            return (
+              <button
+                key={a.id}
+                type="button"
+                disabled={busy}
+                title={a.filename}
+                onClick={async () => {
+                  if (!coverTarget) return;
+                  setBusy(true);
+                  try {
+                    await api.setPersonCover(coverTarget.id, a.id);
+                    setCoverTarget(null);
+                    await load();
+                  } catch (e) { onError(`设置封面失败：${String(e)}`); }
+                  finally { setBusy(false); }
+                }}
+                className={`relative aspect-square overflow-hidden rounded-lg bg-[#F5F5F7] ${isCover ? "shadow-[inset_0_0_0_3px_#007AFF]" : ""}`}
+              >
+                {url && <img src={url} alt={a.filename} className="h-full w-full object-cover" loading="lazy" />}
+                {isCover && <span className="absolute left-1 top-1 rounded-full bg-[#007AFF] px-1.5 py-px text-[10px] text-white">当前封面</span>}
+              </button>
+            );
+          })}
         </div>
       </Dialog>
     </div>

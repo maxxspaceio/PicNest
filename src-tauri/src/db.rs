@@ -265,6 +265,12 @@ CREATE TABLE IF NOT EXISTS album_assets (
     PRIMARY KEY (album_id, asset_id)
 );
 
+CREATE TABLE IF NOT EXISTS dismissed_person_pairs (
+    person_a INTEGER NOT NULL,
+    person_b INTEGER NOT NULL,
+    PRIMARY KEY (person_a, person_b)
+);
+
 CREATE TABLE IF NOT EXISTS hidden_memories (
     key TEXT PRIMARY KEY,
     hidden_at TEXT NOT NULL DEFAULT ''
@@ -447,7 +453,8 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
         conn.execute("ALTER TABLE assets ADD COLUMN gps_checked INTEGER NOT NULL DEFAULT 0", [])?;
     }
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS hidden_memories (key TEXT PRIMARY KEY, hidden_at TEXT NOT NULL DEFAULT '');",
+        "CREATE TABLE IF NOT EXISTS hidden_memories (key TEXT PRIMARY KEY, hidden_at TEXT NOT NULL DEFAULT '');
+         CREATE TABLE IF NOT EXISTS dismissed_person_pairs (person_a INTEGER NOT NULL, person_b INTEGER NOT NULL, PRIMARY KEY (person_a, person_b));",
     )?;
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_assets_hidden ON assets(hidden)",
