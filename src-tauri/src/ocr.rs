@@ -292,12 +292,9 @@ fn load_engine(state: &AppState) -> Result<OcrEngine, String> {
     while keys.last().map(|s| s.is_empty()).unwrap_or(false) {
         keys.pop();
     }
-    let env = crate::ort_env()?;
-    let det = ort::session::Session::builder(env)
-        .and_then(|mut b| b.commit_from_file(&det_path))
+    let det = crate::ort_session(&det_path)
         .map_err(|e| format!("OCR 检测模型加载失败: {}", e))?;
-    let rec = ort::session::Session::builder(env)
-        .and_then(|mut b| b.commit_from_file(&rec_path))
+    let rec = crate::ort_session(&rec_path)
         .map_err(|e| format!("OCR 识别模型加载失败: {}", e))?;
     Ok(OcrEngine { det, rec, keys })
 }
@@ -362,8 +359,15 @@ fn run_session(
     ))
 }
 
-/// 对单张图片跑 OCR，返回脱敏后的识别文本（多行以 \n 连接；无文字返回空串）。
-fn ocr_image(engine: &mut OcrEngine, path: &Path) -> Result<String, String> {
+/// OCR 预处理结果（解码+检测输入构造），可在引擎锁外并行做。
+struct OcrPrepared {
+    img: image::RgbImage,
+    det_data: Vec<f32>,
+    nw: u32,
+    nh: u32,
+}
+
+fn ocr_prepare(path: &Path) -> Result<Option<OcrPrepared>, String> {
     let img = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
@@ -373,7 +377,7 @@ fn ocr_image(engine: &mut OcrEngine, path: &Path) -> Result<String, String> {
         .to_rgb8();
     let (orig_w, orig_h) = (img.width(), img.height());
     if orig_w == 0 || orig_h == 0 {
-        return Ok(String::new());
+        return Ok(None);
     }
     // 检测预处理：长边限 960，尺寸取 32 倍数，ImageNet 归一化，RGB CHW
     let scale = (960.0 / orig_w.max(orig_h) as f32).min(1.0);
@@ -396,6 +400,16 @@ fn ocr_image(engine: &mut OcrEngine, path: &Path) -> Result<String, String> {
             }
         }
     }
+    Ok(Some(OcrPrepared { img, det_data: data, nw, nh }))
+}
+
+/// 对预处理结果跑检测+识别。识别保持逐行单张：PP-OCR rec 输入
+/// 宽随文本行长变，批处理需 padding 到最宽行且 CTC 解码逐行，
+/// 短行多时 padding 浪费大于批收益；检测同理尺寸随图变。
+/// 吞吐靠预处理并行 + 写库批事务 + 线程上限，不硬凑批推理。
+fn ocr_prepared(engine: &mut OcrEngine, prep: OcrPrepared) -> Result<String, String> {
+    let OcrPrepared { img, det_data: data, nw, nh } = prep;
+    let (orig_w, orig_h) = (img.width(), img.height());
     let (shape, prob) = run_session(
         &mut engine.det,
         data,
@@ -443,6 +457,13 @@ fn ocr_image(engine: &mut OcrEngine, path: &Path) -> Result<String, String> {
         }
     }
     Ok(mask_long_numbers(&lines.join("\n")))
+}
+
+fn ocr_image(engine: &mut OcrEngine, path: &Path) -> Result<String, String> {
+    match ocr_prepare(path)? {
+        Some(prep) => ocr_prepared(engine, prep),
+        None => Ok(String::new()),
+    }
 }
 
 /// 增量 OCR 索引：只处理 ocr_text IS NULL 的图片（已识别跳过，可断点续跑）。
@@ -511,45 +532,78 @@ pub fn run_ocr_index_ctx(
     let (mut indexed, mut with_text) = (0i64, 0i64);
     let mut errors: Vec<String> = Vec::new();
     let mut cancelled = false;
-    for (done, (id, path)) in targets.iter().enumerate() {
-        // 取消检查在处理前：未处理项 ocr_text 保持 NULL，可续跑；
-        // 已处理项（含识别失败标空串的）保留，不回滚。
+    let mut done = 0usize;
+    // 批处理：预处理（解码+检测输入）锁外并行，推理逐张持锁，
+    // 结果单事务写回。取消在批边界生效，未处理保持 NULL 可续跑；
+    // 已处理（含失败标空串）保留。
+    for chunk in targets.chunks(8) {
         if ctx.checkpoint() {
             cancelled = true;
             break;
         }
-        match with_engine(state, |engine| ocr_image(engine, Path::new(path))) {
-            Ok(text) => {
-                if !text.trim().is_empty() {
-                    with_text += 1;
-                }
-                if conn
-                    .execute(
-                        "UPDATE assets SET ocr_text = ?1 WHERE id = ?2",
-                        rusqlite::params![text, id],
-                    )
-                    .is_ok()
-                {
-                    indexed += 1;
-                }
+        let prepared: Vec<Result<Option<OcrPrepared>, String>> = {
+            use rayon::prelude::*;
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(crate::thumbs::pool_size().clamp(1, 3))
+                .build();
+            match pool {
+                Ok(pool) => pool.install(|| {
+                    chunk
+                        .par_iter()
+                        .map(|(_, path)| ocr_prepare(Path::new(path)))
+                        .collect()
+                }),
+                Err(_) => chunk
+                    .iter()
+                    .map(|(_, path)| ocr_prepare(Path::new(path)))
+                    .collect(),
             }
-            Err(e) => {
-                if errors.len() < 20 {
-                    errors.push(format!("{}: {}", path, e));
+        };
+        let mut writes: Vec<(i64, String)> = Vec::new();
+        for ((id, path), prep) in chunk.iter().zip(prepared) {
+            let result = match prep {
+                Ok(Some(prep)) => with_engine(state, |engine| ocr_prepared(engine, prep)),
+                Ok(None) => Ok(String::new()),
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(text) => {
+                    if !text.trim().is_empty() {
+                        with_text += 1;
+                    }
+                    writes.push((*id, text));
                 }
-                // 识别失败也标记为空串，避免每次全量重试同一张坏图；
-                // 清除索引后可重跑。
-                let _ = conn.execute(
-                    "UPDATE assets SET ocr_text = '' WHERE id = ?1",
-                    rusqlite::params![id],
-                );
-                indexed += 1;
+                Err(e) => {
+                    if errors.len() < 20 {
+                        errors.push(format!("{}: {}", path, e));
+                    }
+                    // 识别失败也标记为空串，避免每次全量重试同一张坏图
+                    writes.push((*id, String::new()));
+                }
             }
         }
-        ctx.report(done as u64 + 1, total, "OCR 索引");
-        if !ctx.is_chunk() && (done % 10 == 0 || done as u64 + 1 == total) {
+        if let Ok(tx) = conn.unchecked_transaction() {
+            let mut ok = 0i64;
+            {
+                if let Ok(mut stmt) =
+                    tx.prepare("UPDATE assets SET ocr_text = ?1 WHERE id = ?2")
+                {
+                    for (id, text) in &writes {
+                        if stmt.execute(rusqlite::params![text, id]).is_ok() {
+                            ok += 1;
+                        }
+                    }
+                }
+            }
+            if tx.commit().is_ok() {
+                indexed += ok;
+            }
+        }
+        done += chunk.len();
+        ctx.report(done as u64, total, "OCR 索引");
+        if !ctx.is_chunk() {
             let mut p = state.progress.lock().unwrap();
-            p.done = done as u64 + 1;
+            p.done = done as u64;
             p.added = indexed as u64;
         }
     }

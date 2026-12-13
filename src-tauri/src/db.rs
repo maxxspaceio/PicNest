@@ -414,7 +414,7 @@ pub fn search_bigram_match(query: &str) -> Option<String> {
 
 /// 当前 schema 版本（PRAGMA user_version）。每次 migrate 新增
 /// 列/索引/触发器必须 +1，否则已有库走快速路径跳过迁移。
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// 建库（幂等）：建表 + FTS5 + 触发器 + 索引。
 /// 已有库且 user_version 已达当前版本时走快速路径：旧实现每次启动
@@ -703,7 +703,7 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
                 "CREATE INDEX IF NOT EXISTS idx_assets_month ON assets(substr(COALESCE(taken_at, created_at), 1, 7)) WHERE deleted_at IS NULL AND hidden = 0".to_string(),
             ));
         }
-        if has_col("taken_at") && has_col("created_at") && has_col("lat") {
+        if has_col("taken_at") && has_col("created_at") && has_col("lat") && has_col("hidden") {
             v.push((
                 "idx_assets_memories",
                 "CREATE INDEX IF NOT EXISTS idx_assets_memories ON assets(COALESCE(taken_at, created_at), id, lat, lon, favorite, rating, width, height) WHERE deleted_at IS NULL AND hidden = 0".to_string(),
@@ -711,6 +711,26 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
             v.push((
                 "idx_assets_gps",
                 "CREATE INDEX IF NOT EXISTS idx_assets_gps ON assets(favorite DESC, rating DESC, id, lat, lon) WHERE deleted_at IS NULL AND hidden = 0 AND lat IS NOT NULL AND lon IS NOT NULL".to_string(),
+            ));
+        }
+        // 后台索引待处理部分索引：状态轮询每 2 秒 COUNT 四类待处理，
+        // pending_ids 每轮拉取；索引随索引完成而缩小，完成后近乎空。
+        if has_col("ocr_text") && has_col("kind") && has_col("hidden") {
+            v.push((
+                "idx_assets_pending_ocr",
+                "CREATE INDEX IF NOT EXISTS idx_assets_pending_ocr ON assets(id) WHERE kind = 'image' AND deleted_at IS NULL AND hidden = 0 AND ocr_text IS NULL".to_string(),
+            ));
+        }
+        if has_col("faces_checked") && has_col("kind") && has_col("hidden") {
+            v.push((
+                "idx_assets_pending_faces",
+                "CREATE INDEX IF NOT EXISTS idx_assets_pending_faces ON assets(id) WHERE kind = 'image' AND deleted_at IS NULL AND hidden = 0 AND faces_checked = 0".to_string(),
+            ));
+        }
+        if has_col("ai_tags") && has_col("hidden") {
+            v.push((
+                "idx_assets_pending_classify",
+                "CREATE INDEX IF NOT EXISTS idx_assets_pending_classify ON assets(id) WHERE deleted_at IS NULL AND hidden = 0 AND (ai_tags = '[]' OR ai_tags = '' OR ai_tags IS NULL)".to_string(),
             ));
         }
         if has_col("gps_checked") && has_col("kind") {
@@ -1136,7 +1156,7 @@ mod tests {
     #[test]
     fn collection_generated_columns_match_predicates_and_init_fast_path() {
         let (mut conn, path) = temp_db("gen-cols");
-        let mut mk = |i: i64, filename: &str, format: &str, exif: &str, w: i64, h: i64| {
+        let mk = |i: i64, filename: &str, format: &str, exif: &str, w: i64, h: i64| {
             let mut a = sample_asset(i);
             a.path = format!("/photos/{}", filename);
             a.filename = filename.to_string();

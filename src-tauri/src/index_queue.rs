@@ -4,7 +4,7 @@
 //!   ai_tags 为空），靠已有增量标记断点续跑，不重复跑。
 //! - 对应模型未下载的任务跳过并在状态里说明，不假装完成；
 //!   模型下载完成后由 download_model 重新入队自动补跑。
-//! - 分块执行（每块 20 张），块间让出 CPU；暂停/取消经 TaskContext
+//! - 分块执行（每块 32 张），块间让出 CPU；暂停/取消经 TaskContext
 //!   在单张粒度生效，不等整块跑完。取消后已处理保留、未处理不标记。
 //! - 全局单 worker 线程；重复 enqueue 只合并为一轮待跑。
 //! - 与手动任务同类互斥（tasks 注册表）：手动同类任务在跑时队列等待，
@@ -19,7 +19,10 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-const CHUNK: usize = 20;
+/// 队列分块：各索引内部已批处理（推理批 4/预处理批 8）并在批
+/// 边界响应暂停/取消，队列块主要控制让步与进度粒度。32 张/块
+/// 块间 sleep 5ms 让出 UI 查询；旧值 20/10ms 收益已 negligible。
+const CHUNK: usize = 32;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct IndexQueueStatus {
@@ -262,7 +265,7 @@ pub fn run_queue_once(state: &AppState) -> String {
             }
             // 分块让出：给 UI 查询/手动任务留出 DB 与 CPU 间隙
             std::thread::yield_now();
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         handle.finish(if cancelled {
             "自动索引已取消"

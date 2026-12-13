@@ -166,10 +166,7 @@ fn l2_normalize(v: &mut [f32]) {
 }
 
 fn load_session(path: &Path) -> Result<ort::session::Session, String> {
-    let env = crate::ort_env()?;
-    ort::session::Session::builder(env)
-        .and_then(|mut b| b.commit_from_file(path))
-        .map_err(|e| format!("模型加载失败（{}）: {}", path.display(), e))
+    crate::ort_session(path)
 }
 
 /// 单输入模型推理：返回全部输出（name -> 展平数据）。
@@ -372,11 +369,16 @@ pub fn classify_assets_ctx(
     };
     let assets: Vec<Asset> = match &ids {
         Some(list) => {
+            // 整批 IN 查询（旧实现逐 id 查询）；按 id 序与队列一致
             let mut out = Vec::new();
-            for id in list {
-                if let Ok(Some(a)) = db::get_asset_by_id(&conn, *id) {
-                    if a.deleted_at.is_none() {
-                        out.push(a);
+            for chunk in list.chunks(5000) {
+                let in_list = chunk.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+                if let Ok(mut stmt) = conn.prepare(&format!(
+                    "SELECT {} FROM assets WHERE id IN ({}) AND deleted_at IS NULL ORDER BY id",
+                    db::ASSET_COLUMNS, in_list
+                )) {
+                    if let Ok(rows) = stmt.query_map([], db::asset_from_row) {
+                        out.extend(rows.flatten());
                     }
                 }
             }
@@ -418,18 +420,24 @@ pub fn classify_assets_ctx(
     };
     let model_ready = classifier.is_some();
 
-    // 已有语义索引向量可直接复用打分，免重复跑图像塔；
-    // 无模型时不预加载全部向量（与 semantic_search 同理）
+    // 已有语义索引向量可直接复用打分，免重复跑图像塔；只加载
+    // 本批目标的向量（旧实现整库加载，30000 条约 61MB/块，
+    // 自动队列每块 20 张也全量加载）。无模型时不预加载。
     let mut existing_emb: HashMap<i64, Vec<f32>> = HashMap::new();
     if model_ready {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT e.asset_id, e.vec FROM embeddings e JOIN assets a ON a.id = e.asset_id WHERE a.deleted_at IS NULL",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-            }) {
-                for row in rows.flatten() {
-                    existing_emb.insert(row.0, crate::semantic::blob_to_embedding(&row.1));
+        let target_ids: Vec<i64> = assets.iter().map(|a| a.id).collect();
+        for chunk in target_ids.chunks(5000) {
+            let in_list = chunk.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            if let Ok(mut stmt) = conn.prepare(&format!(
+                "SELECT asset_id, vec FROM embeddings WHERE asset_id IN ({})",
+                in_list
+            )) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                }) {
+                    for row in rows.flatten() {
+                        existing_emb.insert(row.0, crate::semantic::blob_to_embedding(&row.1));
+                    }
                 }
             }
         }
@@ -441,59 +449,103 @@ pub fn classify_assets_ctx(
     let total = assets.len() as u64;
     ctx.report(0, total, "AI 分类");
     let mut cancelled = false;
-    for (done, asset) in assets.iter().enumerate() {
-        // 取消检查在处理前：已分类保留，未处理项 ai_tags 不动，可续跑
+    // 待写结果：(asset_id, ai_tags_json, 回填向量 blob)
+    let mut writes: Vec<(i64, String, Option<Vec<u8>>)> = Vec::new();
+    let flush_writes = |conn: &rusqlite::Connection,
+                            writes: &mut Vec<(i64, String, Option<Vec<u8>>)>,
+                            classified: &mut i64| {
+        if writes.is_empty() {
+            return;
+        }
+        if let Ok(tx) = conn.unchecked_transaction() {
+            let mut ok = 0i64;
+            {
+                if let Ok(mut upd) = tx.prepare("UPDATE assets SET ai_tags = ?1 WHERE id = ?2") {
+                    if let Ok(mut ins) = tx.prepare(
+                        "INSERT OR IGNORE INTO embeddings (asset_id, vec) VALUES (?2, ?1)",
+                    ) {
+                        for (id, json, emb_blob) in writes.iter() {
+                            if let Some(blob) = emb_blob {
+                                let _ = ins.execute(rusqlite::params![blob, id]);
+                            }
+                            if upd.execute(rusqlite::params![json, id]).is_ok() {
+                                ok += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if tx.commit().is_ok() {
+                *classified += ok;
+            }
+        }
+        writes.clear();
+    };
+    let mut done = 0usize;
+    'outer: for chunk in assets.chunks(crate::semantic::ENCODE_BATCH) {
+        // 取消检查在批处理前：已分类保留，未处理项 ai_tags 不动
         if ctx.checkpoint() {
             cancelled = true;
-            break;
+            break 'outer;
         }
-        let mut tags: Vec<String> = Vec::new();
-        if asset.kind == "image" {
-            if let Some(clf) = classifier.as_mut() {
-                let emb = match existing_emb.get(&asset.id) {
-                    Some(e) if !e.is_empty() => Some(e.clone()),
-                    _ => match clf.encode_image(Path::new(&asset.path)) {
-                        Ok(e) => {
-                            // 顺手回填语义索引，语义搜索可直接用
-                            let _ = conn.execute(
-                                "INSERT OR IGNORE INTO embeddings (asset_id, vec) VALUES (?2, ?1)",
-                                rusqlite::params![crate::semantic::embedding_to_blob(&e), asset.id],
-                            );
-                            Some(e)
-                        }
-                        Err(_) => None,
-                    },
-                };
-                if let Some(emb) = emb {
-                    tags = pick_zero_shot_labels(&clf.score_embedding(&emb));
-                    if !tags.is_empty() {
-                        zero_shot_count += 1;
+        // 本批需编码的图片（无现成向量）：一次批推理
+        let mut encoded: HashMap<i64, Vec<f32>> = HashMap::new();
+        if let Some(clf) = classifier.as_mut() {
+            let need: Vec<&Asset> = chunk
+                .iter()
+                .filter(|a| {
+                    a.kind == "image"
+                        && !matches!(existing_emb.get(&a.id), Some(e) if !e.is_empty())
+                })
+                .collect();
+            if !need.is_empty() {
+                let paths: Vec<&Path> = need.iter().map(|a| Path::new(&a.path)).collect();
+                for (asset, result) in need.iter().zip(clf.encode_images_batch(&paths)) {
+                    if let Ok(emb) = result {
+                        encoded.insert(asset.id, emb);
                     }
                 }
             }
         }
-        if tags.is_empty() {
-            tags = heuristic_labels(asset, &labels);
+        for asset in chunk {
+            let mut tags: Vec<String> = Vec::new();
+            let mut backfill: Option<Vec<u8>> = None;
+            if asset.kind == "image" {
+                if let Some(clf) = classifier.as_ref() {
+                    let emb = match existing_emb.get(&asset.id) {
+                        Some(e) if !e.is_empty() => Some(e.clone()),
+                        _ => encoded.get(&asset.id).cloned(),
+                    };
+                    if let Some(emb) = emb {
+                        if !existing_emb.contains_key(&asset.id) {
+                            // 顺手回填语义索引，语义搜索可直接用
+                            backfill = Some(crate::semantic::embedding_to_blob(&emb));
+                        }
+                        tags = pick_zero_shot_labels(&clf.score_embedding(&emb));
+                        if !tags.is_empty() {
+                            zero_shot_count += 1;
+                        }
+                    }
+                }
+            }
+            if tags.is_empty() {
+                tags = heuristic_labels(asset, &labels);
+                if !tags.is_empty() {
+                    heuristic_count += 1;
+                }
+            }
             if !tags.is_empty() {
-                heuristic_count += 1;
+                let json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
+                writes.push((asset.id, json, backfill));
             }
         }
-        if tags.is_empty() {
-            ctx.report(done as u64 + 1, total, "AI 分类");
-            continue;
+        done += chunk.len();
+        if writes.len() >= 64 {
+            flush_writes(&conn, &mut writes, &mut classified);
         }
-        let json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
-        if conn
-            .execute(
-                "UPDATE assets SET ai_tags = ?1 WHERE id = ?2",
-                rusqlite::params![json, asset.id],
-            )
-            .is_ok()
-        {
-            classified += 1;
-        }
-        ctx.report(done as u64 + 1, total, "AI 分类");
+        ctx.report(done as u64, total, "AI 分类");
     }
+    flush_writes(&conn, &mut writes, &mut classified);
     if zero_shot_count > 0 {
         crate::semantic::invalidate_embedding_cache();
     }
@@ -1199,10 +1251,14 @@ pub fn detect_faces_ctx(
     let assets: Vec<Asset> = match &ids {
         Some(list) => {
             let mut out = Vec::new();
-            for id in list {
-                if let Ok(Some(a)) = db::get_asset_by_id(&conn, *id) {
-                    if a.kind == "image" && a.deleted_at.is_none() {
-                        out.push(a);
+            for chunk in list.chunks(5000) {
+                let in_list = chunk.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+                if let Ok(mut stmt) = conn.prepare(&format!(
+                    "SELECT {} FROM assets WHERE id IN ({}) AND kind = 'image' AND deleted_at IS NULL ORDER BY id",
+                    db::ASSET_COLUMNS, in_list
+                )) {
+                    if let Ok(rows) = stmt.query_map([], db::asset_from_row) {
+                        out.extend(rows.flatten());
                     }
                 }
             }
@@ -1258,18 +1314,45 @@ pub fn detect_faces_ctx(
     let total = assets.len() as u64;
     ctx.report(0, total, "人脸检测");
     let mut cancelled = false;
-    for (done, asset) in assets.iter().enumerate() {
-        // 取消检查在处理前：已检测的保留，未处理项不标 faces_checked，可续跑
+    let mut done = 0usize;
+    // 批处理：解码锁外并行，检测/识别/聚类串行（聚类有顺序依赖），
+    // faces_checked 整批单事务回写。取消在批边界生效。
+    'outer: for chunk in assets.chunks(8) {
         if ctx.checkpoint() {
             cancelled = true;
-            break;
+            break 'outer;
         }
+        let decoded: Vec<Result<image::RgbImage, String>> = {
+            use rayon::prelude::*;
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(crate::thumbs::pool_size().clamp(1, 3))
+                .build();
+            match pool {
+                Ok(pool) => pool.install(|| {
+                    chunk
+                        .par_iter()
+                        .map(|a| {
+                            crate::orientation::decode_oriented(Path::new(&a.path))
+                                .map(|i| i.to_rgb8())
+                        })
+                        .collect()
+                }),
+                Err(_) => chunk
+                    .iter()
+                    .map(|a| {
+                        crate::orientation::decode_oriented(Path::new(&a.path))
+                            .map(|i| i.to_rgb8())
+                    })
+                    .collect(),
+            }
+        };
+        let mut checked_ids: Vec<i64> = Vec::new();
+        for (asset, img_result) in chunk.iter().zip(decoded) {
         // 解码/检测失败：旧人脸原样保留，不标 faces_checked，下轮可重试
-        let img = match crate::orientation::decode_oriented(Path::new(&asset.path)) {
-            Ok(i) => i.to_rgb8(),
+        let img = match img_result {
+            Ok(i) => i,
             Err(e) => {
                 errors.push(format!("{}: {}", asset.filename, e));
-                ctx.report(done as u64 + 1, total, "人脸检测");
                 continue;
             }
         };
@@ -1311,17 +1394,27 @@ pub fn detect_faces_ctx(
             }
             Err(e) => {
                 errors.push(format!("{}: {}", asset.filename, e));
-                ctx.report(done as u64 + 1, total, "人脸检测");
                 continue;
             }
         };
         total_faces += apply_detections(&conn, asset.id, &dets, &mut clusters);
-        // 只有检测真正成功才标记已检测（无脸也算）
-        let _ = conn.execute(
-            "UPDATE assets SET faces_checked = 1 WHERE id = ?1",
-            rusqlite::params![asset.id],
-        );
-        ctx.report(done as u64 + 1, total, "人脸检测");
+        // 只有检测真正成功才标记已检测（无脸也算），整批回写
+        checked_ids.push(asset.id);
+        }
+        if !checked_ids.is_empty() {
+            if let Ok(tx) = conn.unchecked_transaction() {
+                if let Ok(mut stmt) =
+                    tx.prepare("UPDATE assets SET faces_checked = 1 WHERE id = ?1")
+                {
+                    for id in &checked_ids {
+                        let _ = stmt.execute(rusqlite::params![id]);
+                    }
+                }
+                let _ = tx.commit();
+            }
+        }
+        done += chunk.len();
+        ctx.report(done as u64, total, "人脸检测");
     }
     let mut message = if cancelled {
         format!(

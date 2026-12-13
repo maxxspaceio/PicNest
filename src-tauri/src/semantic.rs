@@ -230,9 +230,7 @@ p.display()
 let vocab_text =
 std::fs::read_to_string(&vocab_path).map_err(|e| format!("读词表失败: {}", e))?;
 let tokenizer = BertTokenizer::from_vocab_text(&vocab_text);
-let env = crate::ort_env()?;
-let session = ort::session::Session::builder(env)
-.and_then(|mut b| b.commit_from_file(&model_path))
+let session = crate::ort_session(&model_path)
 .map_err(|e| format!("Chinese-CLIP 模型加载失败: {}", e))?;
 let names: Vec<String> = session.outputs().iter().map(|o| o.name().to_string()).collect();
 let text_out_idx = names.iter().position(|n| n == "text_embeds").unwrap_or(2);
@@ -312,17 +310,31 @@ Ok(data)
 }
 
 impl ClipEngine {
-fn run(
+/// 双塔批推理：text_batch 与 image_batch 独立（模型动态轴）。
+/// 图像批只配 1 条 dummy 文本、文本批只配 1 张零图，
+/// 避免旧实现每张图都重跑文本塔/每条文本都重跑图像塔。
+fn run_batch(
 &mut self,
-input_ids: Vec<i64>,
-attention_mask: Vec<i64>,
-pixel_values: Vec<f32>,
-) -> Result<(Vec<f32>, Vec<f32>), String> {
-let ids = ndarray::Array::from_shape_vec((1, TEXT_MAX_LEN), input_ids)
+texts: &[(Vec<i64>, Vec<i64>)],
+pixels_batch: &[Vec<f32>],
+) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
+let text_batch = texts.len().max(1);
+let image_batch = pixels_batch.len().max(1);
+let mut ids_flat = Vec::with_capacity(text_batch * TEXT_MAX_LEN);
+let mut attn_flat = Vec::with_capacity(text_batch * TEXT_MAX_LEN);
+for (ids, attn) in texts {
+ids_flat.extend_from_slice(ids);
+attn_flat.extend_from_slice(attn);
+}
+let mut pixels_flat = Vec::with_capacity(image_batch * 3 * 224 * 224);
+for px in pixels_batch {
+pixels_flat.extend_from_slice(px);
+}
+let ids = ndarray::Array::from_shape_vec((text_batch, TEXT_MAX_LEN), ids_flat)
 .map_err(|e| e.to_string())?;
-let attn = ndarray::Array::from_shape_vec((1, TEXT_MAX_LEN), attention_mask)
+let attn = ndarray::Array::from_shape_vec((text_batch, TEXT_MAX_LEN), attn_flat)
 .map_err(|e| e.to_string())?;
-let pixels = ndarray::Array::from_shape_vec((1, 3, 224, 224), pixel_values)
+let pixels = ndarray::Array::from_shape_vec((image_batch, 3, 224, 224), pixels_flat)
 .map_err(|e| e.to_string())?;
 let outputs = self
 .session
@@ -332,35 +344,176 @@ let outputs = self
 "pixel_values" => ort::value::Tensor::from_array(pixels).map_err(|e| e.to_string())?,
 ])
 .map_err(|e| format!("ONNX 推理失败: {}", e))?;
-let (_, text) = outputs[self.text_out_idx]
+let split = |idx: usize, batch: usize| -> Result<Vec<Vec<f32>>, String> {
+let (shape, data) = outputs[idx]
 .try_extract_tensor::<f32>()
 .map_err(|e| e.to_string())?;
-let (_, image) = outputs[self.image_out_idx]
-.try_extract_tensor::<f32>()
-.map_err(|e| e.to_string())?;
-Ok((text.to_vec(), image.to_vec()))
+let dim = if shape.len() == 2 { shape[1] as usize } else { 0 };
+if dim == 0 || data.len() < batch * dim {
+return Err(format!("模型输出形状异常: {:?}", shape));
+}
+Ok((0..batch)
+.map(|i| data[i * dim..(i + 1) * dim].to_vec())
+.collect())
+};
+Ok((
+split(self.text_out_idx, text_batch)?,
+split(self.image_out_idx, image_batch)?,
+))
 }
 
 fn encode_image(&mut self, path: &Path) -> Result<Vec<f32>, String> {
 let pixels = preprocess_clip_image(path)?;
-let (ids, attn) = self.tokenizer.encode("照片");
-let (_, mut emb) = self.run(ids, attn, pixels)?;
+let dummy = self.tokenizer.encode("照片");
+let (_, mut embs) = self.run_batch(&[dummy], &[pixels])?;
+let mut emb = embs.pop().unwrap_or_default();
 l2_normalize(&mut emb);
 Ok(emb)
 }
 
+/// 批编码已预处理的像素（调用方在锁外并行预处理）。
+fn encode_pixels_batch(&mut self, pixels_batch: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, String> {
+if pixels_batch.is_empty() {
+return Ok(Vec::new());
+}
+let dummy = self.tokenizer.encode("照片");
+let (_, mut embs) = self.run_batch(&[dummy], pixels_batch)?;
+for emb in embs.iter_mut() {
+l2_normalize(emb);
+}
+Ok(embs)
+}
+
 fn encode_text(&mut self, text: &str) -> Result<Vec<f32>, String> {
-let (ids, attn) = self.tokenizer.encode(text);
-let pixels = vec![0f32; 3 * 224 * 224];
-let (mut emb, _) = self.run(ids, attn, pixels)?;
+let pair = self.tokenizer.encode(text);
+let zeros = vec![0f32; 3 * 224 * 224];
+let (mut embs, _) = self.run_batch(&[pair], &[zeros])?;
+let mut emb = embs.pop().unwrap_or_default();
 l2_normalize(&mut emb);
 Ok(emb)
 }
+
+/// 批编码文本（分类标签集）：text_batch=N、image_batch=1。
+fn encode_texts_batch(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+if texts.is_empty() {
+return Ok(Vec::new());
+}
+let pairs: Vec<(Vec<i64>, Vec<i64>)> =
+texts.iter().map(|t| self.tokenizer.encode(t)).collect();
+let zeros = vec![0f32; 3 * 224 * 224];
+let (mut embs, _) = self.run_batch(&pairs, &[zeros])?;
+for emb in embs.iter_mut() {
+l2_normalize(emb);
+}
+Ok(embs)
+}
+}
+
+/// 图像编码批大小：4 张/批（暂停/取消延迟约一批量推理时间，
+/// 吞吐在 4 后边际递减；文本塔只跑 1 条 dummy 是主要收益）。
+pub const ENCODE_BATCH: usize = 4;
+
+/// 并行预处理（解码+缩放+归一化）在引擎锁外进行，线程上限
+/// 与推理线程互补：总并发受控不压垮 UI。结果与输入同序，
+/// 单张失败保留 Err 不拖垮整批。
+fn preprocess_batch(paths: &[&Path]) -> Vec<Result<Vec<f32>, String>> {
+use rayon::prelude::*;
+if paths.len() <= 1 {
+return paths.iter().map(|p| preprocess_clip_image(p)).collect();
+}
+let pool = rayon::ThreadPoolBuilder::new()
+.num_threads(crate::thumbs::pool_size().clamp(1, 3))
+.build();
+match pool {
+Ok(pool) => pool.install(|| paths.par_iter().map(|p| preprocess_clip_image(p)).collect()),
+Err(_) => paths.iter().map(|p| preprocess_clip_image(p)).collect(),
+}
+}
+
+/// 批编码图片：并行预处理 + 单次批推理；批推理失败时逐张
+/// 回退隔离坏图（模型不支持动态批时也能完成，只是慢）。
+pub fn encode_images_batch(
+state: &AppState,
+paths: &[&Path],
+) -> Vec<Result<Vec<f32>, String>> {
+let prepared = preprocess_batch(paths);
+let mut results: Vec<Option<Result<Vec<f32>, String>>> =
+prepared.iter().map(|_| None).collect();
+let ok_idx: Vec<usize> = prepared
+.iter()
+.enumerate()
+.filter(|(_, r)| r.is_ok())
+.map(|(i, _)| i)
+.collect();
+if !ok_idx.is_empty() {
+let pixels: Vec<Vec<f32>> = ok_idx
+.iter()
+.map(|&i| prepared[i].as_ref().unwrap().clone())
+.collect();
+match with_engine(state, |engine| engine.encode_pixels_batch(&pixels)) {
+Ok(embs) if embs.len() == ok_idx.len() => {
+for (pos, emb) in embs.into_iter().enumerate() {
+results[ok_idx[pos]] = Some(Ok(emb));
+}
+}
+_ => {
+// 批推理失败：逐张回退，坏图单独报错
+for &i in &ok_idx {
+results[i] = Some(with_engine(state, |engine| {
+engine.encode_image(paths[i])
+}));
+}
+}
+}
+}
+results
+.into_iter()
+.zip(prepared)
+.map(|(r, prep)| match r {
+Some(v) => v,
+None => Err(prep.err().unwrap_or_else(|| "预处理失败".to_string())),
+})
+.collect()
 }
 
 /// 文本向量缓存：同一查询/标签只编码一次（模型文件不变时向量恒定）。
 /// 分类时标签集固定，缓存后每张图只跑图像塔；语义搜索重复查询也受益。
 static TEXT_EMB_CACHE: Mutex<Option<HashMap<String, Vec<f32>>>> = Mutex::new(None);
+
+/// 批版文本缓存编码：未命中的标签一次批推理（旧实现逐标签跑
+/// 全模型，10 个默认标签约 2.3s，分类每轮都付）。
+fn encode_texts_cached(engine: &mut ClipEngine, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+let mut out: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
+let mut miss_idx: Vec<usize> = Vec::new();
+if let Ok(guard) = TEXT_EMB_CACHE.lock() {
+if let Some(cache) = guard.as_ref() {
+for (i, text) in texts.iter().enumerate() {
+if let Some(v) = cache.get(text) {
+out[i] = Some(v.clone());
+}
+}
+}
+}
+for (i, slot) in out.iter().enumerate() {
+if slot.is_none() {
+miss_idx.push(i);
+}
+}
+if !miss_idx.is_empty() {
+let miss_texts: Vec<String> = miss_idx.iter().map(|&i| texts[i].clone()).collect();
+let embs = engine.encode_texts_batch(&miss_texts)?;
+if let Ok(mut guard) = TEXT_EMB_CACHE.lock() {
+let cache = guard.get_or_insert_with(HashMap::new);
+for (pos, emb) in embs.iter().enumerate() {
+cache.insert(miss_texts[pos].clone(), emb.clone());
+}
+}
+for (pos, emb) in embs.into_iter().enumerate() {
+out[miss_idx[pos]] = Some(emb);
+}
+}
+Ok(out.into_iter().map(|v| v.unwrap_or_default()).collect())
+}
 
 fn encode_text_cached(engine: &mut ClipEngine, text: &str) -> Result<Vec<f32>, String> {
 if let Ok(guard) = TEXT_EMB_CACHE.lock() {
@@ -393,14 +546,13 @@ text_embs: Vec<Vec<f32>>,
 
 impl ZeroShotClassifier {
 pub fn new(state: &AppState, labels: &[String]) -> Result<Self, String> {
-let text_embs = with_engine(state, |engine| {
-let mut embs = Vec::with_capacity(labels.len());
-for label in labels {
-embs.push(encode_text_cached(engine, &label_prompt(label))?);
-}
-Ok(embs)
-})?;
+let prompts: Vec<String> = labels.iter().map(|l| label_prompt(l)).collect();
+let text_embs = with_engine(state, |engine| encode_texts_cached(engine, &prompts))?;
 Ok(Self { state: state.clone(), labels: labels.to_vec(), text_embs })
+}
+
+pub fn encode_images_batch(&mut self, paths: &[&Path]) -> Vec<Result<Vec<f32>, String>> {
+encode_images_batch(&self.state, paths)
 }
 
 pub fn encode_image(&mut self, path: &Path) -> Result<Vec<f32>, String> {
@@ -495,34 +647,54 @@ running: true,
 let mut indexed = 0i64;
 let mut errors: Vec<String> = Vec::new();
 let mut cancelled = false;
-for (done, (id, path)) in targets.iter().enumerate() {
+let mut done = 0usize;
+// 批处理：并行预处理 + 批推理 + 单事务写回（旧实现逐张推理
+// 且逐张 autocommit 写）。取消/暂停在批边界生效，未处理不标记。
+for chunk in targets.chunks(ENCODE_BATCH) {
 if ctx.checkpoint() {
 cancelled = true;
 break;
 }
-match with_engine(state, |engine| engine.encode_image(Path::new(path))) {
-Ok(emb) => {
-if conn
-.execute(
-"INSERT INTO embeddings (asset_id, vec) VALUES (?2, ?1) \
-ON CONFLICT(asset_id) DO UPDATE SET vec = excluded.vec",
-rusqlite::params![embedding_to_blob(&emb), id],
-)
-.is_ok()
-{
-indexed += 1;
-}
-}
+let paths: Vec<&Path> = chunk.iter().map(|(_, path)| Path::new(path)).collect();
+let results = encode_images_batch(state, &paths);
+let mut writes: Vec<(i64, Vec<u8>)> = Vec::new();
+for ((id, path), result) in chunk.iter().zip(results) {
+match result {
+Ok(emb) => writes.push((*id, embedding_to_blob(&emb))),
 Err(e) => {
 if errors.len() < 20 {
 errors.push(format!("{}: {}", path, e));
 }
 }
 }
-ctx.report(done as u64 + 1, total, "语义索引");
-if !ctx.is_chunk() && (done % 10 == 0 || done as u64 + 1 == total) {
+}
+if !writes.is_empty() {
+let write_ok = (|| -> Result<i64, rusqlite::Error> {
+let tx = conn.unchecked_transaction()?;
+let mut n = 0i64;
+{
+let mut stmt = tx.prepare(
+"INSERT INTO embeddings (asset_id, vec) VALUES (?2, ?1) \
+ON CONFLICT(asset_id) DO UPDATE SET vec = excluded.vec",
+)?;
+for (id, blob) in &writes {
+if stmt.execute(rusqlite::params![blob, id]).is_ok() {
+n += 1;
+}
+}
+}
+tx.commit()?;
+Ok(n)
+})();
+if let Ok(n) = write_ok {
+indexed += n;
+}
+}
+done += chunk.len();
+ctx.report(done as u64, total, "语义索引");
+if !ctx.is_chunk() {
 let mut p = state.progress.lock().unwrap();
-p.done = done as u64 + 1;
+p.done = done as u64;
 p.added = indexed as u64;
 }
 }
@@ -803,4 +975,51 @@ println!("{} -> {} ({:.4}) 共{}条 次名分数 {:?}", query, top_name, hits[0]
 assert_eq!(top_name, expect, "query {}", query);
 }
 }
+/// 批编码与逐张编码近似等价（真实模型）：量化模型动态量化 scale
+/// 随批激活范围变化，批向量与单张余弦实测约 0.965-0.991
+/// （python onnxruntime 同批复现，非实现 bug；同图重复批余弦=1）。
+/// 阈值取 0.95 守卫实现错误（错序/错塔会远低于此），
+/// 语义排序在样本上与单张一致。
+/// PICNEST_MODELS_DIR/PICNEST_SAMPLES_DIR 同 real_semantic_ranking。
+#[test]
+#[ignore]
+fn real_batch_encode_matches_single() {
+let models = std::env::var("PICNEST_MODELS_DIR").unwrap_or_else(|_| "/tmp/picnest-models".into());
+let samples = std::env::var("PICNEST_SAMPLES_DIR").unwrap_or_else(|_| "/tmp/picnest-samples".into());
+let models = Path::new(&models);
+let samples = Path::new(&samples);
+let dir = std::env::temp_dir().join(format!("picnest-clip-batch-{}", std::process::id()));
+let _ = std::fs::remove_dir_all(&dir);
+let state = AppState::new(dir.clone());
+std::fs::create_dir_all(state.models_dir()).unwrap();
+#[cfg(unix)]
+{
+std::os::unix::fs::symlink(models.join("cnclip.onnx"), state.models_dir().join(CNCLIP_MODEL_FILE)).unwrap();
+std::os::unix::fs::symlink(models.join("cnclip-vocab.txt"), state.models_dir().join(CNCLIP_VOCAB_FILE)).unwrap();
+}
+let names = ["bankcard.png", "sunset.png", "document.png", "forest.png"];
+let paths: Vec<std::path::PathBuf> = names.iter().map(|n| samples.join(n)).collect();
+let path_refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
+let batch = encode_images_batch(&state, &path_refs);
+let cosine = |a: &[f32], b: &[f32]| -> f32 {
+a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+};
+for (i, path) in paths.iter().enumerate() {
+let single = with_engine(&state, |e| e.encode_image(path)).unwrap();
+let batched = batch[i].as_ref().unwrap();
+let cos = cosine(&single, batched);
+println!("{} batch-vs-single cosine={:.6}", names[i], cos);
+assert!(cos > 0.95, "{} 批编码向量偏离单张: {}", names[i], cos);
+}
+let labels: Vec<String> = ["风景", "人像", "美食", "文档"].iter().map(|s| s.to_string()).collect();
+let prompts: Vec<String> = labels.iter().map(|l| label_prompt(l)).collect();
+let text_batch = with_engine(&state, |e| encode_texts_cached(e, &prompts)).unwrap();
+for (i, prompt) in prompts.iter().enumerate() {
+let single = with_engine(&state, |e| e.encode_text(prompt)).unwrap();
+let cos = cosine(&single, &text_batch[i]);
+println!("label {} batch-vs-single cosine={:.6}", labels[i], cos);
+assert!(cos > 0.95, "标签 {} 批编码偏离: {}", labels[i], cos);
+}
+}
+
 }

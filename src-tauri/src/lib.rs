@@ -34,10 +34,38 @@ use tauri::Manager;
 /// 全进程共享的 ONNX Runtime 环境：ort 只允许创建一次 environment，
 /// AI 分类/人脸/OCR/语义搜索必须共用，否则第二个功能会报
 /// "only one environment is allowed per process"。
+/// 后台索引推理的 ORT intra-op 线程上限：留一核给 UI/系统，
+/// 上限 4 避免大核数机器上索引把整机吃满（吞吐在 4 线程后
+/// 边际递减，实测见 perf_stage）。单张搜索也走同一会话，
+/// 延迟仍以模型计算为主。
+pub fn index_intra_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).clamp(1, 4))
+        .unwrap_or(1)
+}
+
+/// 建 ORT 会话（统一线程上限）：后台索引不压垮 UI。
+pub fn ort_session(path: &std::path::Path) -> Result<ort::session::Session, String> {
+    let env = ort_env()?;
+    let builder = ort::session::Session::builder(env)
+        .map_err(|e| e.to_string())?
+        .with_intra_threads(index_intra_threads())
+        .map_err(|e| e.to_string())?;
+    let mut builder = builder;
+    builder
+        .commit_from_file(path)
+        .map_err(|e| format!("模型加载失败（{}）: {}", path.display(), e))
+}
+
 pub fn ort_env() -> Result<&'static ort::environment::Environment, String> {
     static ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
         std::sync::OnceLock::new();
     ENV.get_or_init(|| {
+        // 微软预编译 ORT 用 OpenMP 并行，intra_threads 不生效，
+        // 需在环境创建前用 OMP_NUM_THREADS 限线程（用户已设则尊重）。
+        if std::env::var_os("OMP_NUM_THREADS").is_none() {
+            std::env::set_var("OMP_NUM_THREADS", index_intra_threads().to_string());
+        }
         ort::init()
             .with_name("picnest")
             .build()
