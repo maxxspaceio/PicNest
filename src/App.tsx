@@ -1640,7 +1640,7 @@ export default function App() {
                   onClick={() => setThemeMode(mode)}
                   className={`h-6 flex-1 whitespace-nowrap rounded-full px-1 text-xs transition duration-150 ${
                     themeMode === mode
-                      ? "bg-white font-medium text-[#1D1D1F] shadow-[0_1px_4px_rgba(0,0,0,0.12)]"
+                      ? "bg-[#EDEDF0] font-medium text-[#1D1D1F] shadow-[0_1px_4px_rgba(0,0,0,0.12)]"
                       : "text-[#86868B] hover:text-[#1D1D1F]"
                   }`}
                 >
@@ -1654,7 +1654,7 @@ export default function App() {
         {/* Main column */}
         <main className="relative flex min-w-0 flex-1 flex-col bg-white">
           {view.type !== "settings" && view.type !== "duplicates" && view.type !== "persons" && view.type !== "recently_deleted" && view.type !== "places" && view.type !== "memories" && !(view.type === "smart" && view.folderId === -1) && (
-            <header className="z-10 border-b border-black/[0.08] bg-white/80 px-5 pb-3 pt-4 backdrop-blur-xl">
+            <header className="relative z-20 border-b border-black/[0.08] bg-white/80 px-5 pb-3 pt-4 backdrop-blur-xl">
               <div className="flex items-center gap-3">
                 <div className="min-w-0 shrink-0">
                   <h2 className="truncate text-[22px] font-semibold leading-7 tracking-tight">{viewTitle().replace(/^(标签|智能文件夹|AI 标签|相簿)：/, "")}</h2>

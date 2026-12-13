@@ -118,7 +118,6 @@ export default function VirtualGrid({
     setHover(null);
   }, []);
   const scheduleHover = useCallback((asset: Asset, el: HTMLElement) => {
-    if (!window.matchMedia?.("(hover: hover)").matches) return;
     if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
     hoverIdRef.current = asset.id;
     const rect = el.getBoundingClientRect();
@@ -522,10 +521,13 @@ export default function VirtualGrid({
                   return (
                     <div
                       key={asset.id}
-                      onMouseEnter={(e) => {
-                        if (e.buttons === 0) scheduleHover(asset, e.currentTarget);
+                      onPointerEnter={(e) => {
+                        // 仅鼠标/笔悬停触发，触摸点按不弹预览
+                        if (e.pointerType !== "touch" && e.buttons === 0) {
+                          scheduleHover(asset, e.currentTarget);
+                        }
                       }}
-                      onMouseLeave={() => {
+                      onPointerLeave={() => {
                         if (hoverIdRef.current === asset.id) clearHover();
                       }}
                       onPointerDown={(e) => {
