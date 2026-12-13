@@ -36,6 +36,20 @@ export interface Asset {
   caption: string | null;
   edit_json: string | null; // 非破坏编辑参数 JSON；null=未编辑
   edited_preview: string | null; // 查看器编辑预览图绝对路径
+  lat: number | null; // EXIF GPS 纬度（南为负）
+  lon: number | null; // EXIF GPS 经度（西为负）
+  place_name: string | null; // 离线粗粒度地点名（内置城市表）
+}
+
+export interface Place {
+  key: string;
+  name: string;
+  lat: number;
+  lon: number;
+  count: number;
+  cover_asset_id: number | null;
+  cover_thumb_small: string | null;
+  asset_ids: number[];
 }
 
 export interface CropRect { x: number; y: number; w: number; h: number }
@@ -175,6 +189,7 @@ export interface AssetFilter {
   ai_tag?: string | null;
   album_id?: number | null;
   collection?: string | null;
+  ids?: number[] | null; // 限定 id 集合（地点/回忆网格）
   /** 颜色标记筛选：red|orange|green|blue|purple，省略/null 表示不限（后端 AssetFilter.color）。 */
   color?: string | null;
   sort?: string | null;
@@ -424,6 +439,7 @@ export const api = {
     invoke<boolean>("set_asset_edit", { id, edit }),
   batchSetAssetEdit: (ids: number[], edit: EditParams | null) =>
     invoke<BatchEditResult>("batch_set_asset_edit", { ids, edit }),
+  listPlaces: () => invoke<Place[]>("list_places"),
 };
 
 // ---------- Helpers ----------

@@ -469,7 +469,7 @@ mod tests {
             path: src.to_string_lossy().to_string(), filename: "photo.png".into(),
             format: "png".into(), kind: "image".into(), size: orig_bytes.len() as i64,
             width: 40, height: 20, duration: 0.0, taken_at: None, mtime: 1,
-            sha256: None, phash: None, exif_json: "{}".into(),
+            sha256: None, phash: None, exif_json: "{}".into(), lat: None, lon: None,
         }]).unwrap();
         drop(conn);
         let id = ids[0];

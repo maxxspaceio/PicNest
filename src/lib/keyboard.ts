@@ -16,7 +16,7 @@ export function isEditableTarget(target: unknown): boolean {
   );
 }
 
-const NON_GRID_VIEWS = new Set(["duplicates", "settings", "persons", "recently_deleted"]);
+const NON_GRID_VIEWS = new Set(["duplicates", "settings", "persons", "recently_deleted", "places", "memories"]);
 
 /**
  * - "ignore"：输入框/查看器/弹窗/菜单/智能文件夹管理页打开时，网格快捷键一律不处理。

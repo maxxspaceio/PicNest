@@ -1492,7 +1492,7 @@ mod tests {
             mtime: 1,
             sha256: None,
             phash: None,
-            exif_json: "{}".into(),
+            exif_json: "{}".into(), lat: None, lon: None,
         }];
         db::insert_assets_batch(conn, &assets).unwrap()[0]
     }

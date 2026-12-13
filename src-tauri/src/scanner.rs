@@ -48,18 +48,20 @@ pub fn is_supported(path: &Path) -> bool {
     kind_of(&ext_of(path)).is_some()
 }
 
-/// 读取 EXIF：返回 (taken_at, 其它字段 map)。
-/// taken_at 归一化为 "YYYY-MM-DDTHH:MM:SS"；无 EXIF 时返回 (None, 空 map)。
-pub fn read_exif(path: &Path) -> (Option<String>, HashMap<String, String>) {
+/// 读取 EXIF：返回 (taken_at, 其它字段 map, GPS (lat, lon))。
+/// taken_at 归一化为 "YYYY-MM-DDTHH:MM:SS"；无 EXIF 时返回 (None, 空 map, None)。
+/// GPS 度分秒 Rational + N/S/E/W 参考方向换算十进制度（南/西为负），
+/// 校验范围（|lat|<=90、|lon|<=180、非 0,0 空岛）后才返回。
+pub fn read_exif(path: &Path) -> (Option<String>, HashMap<String, String>, Option<(f64, f64)>) {
     let mut out: HashMap<String, String> = HashMap::new();
     let file = match File::open(path) {
         Ok(f) => f,
-        Err(_) => return (None, out),
+        Err(_) => return (None, out, None),
     };
     let mut reader = BufReader::new(file);
     let exif = match exif::Reader::new().read_from_container(&mut reader) {
         Ok(e) => e,
-        Err(_) => return (None, out),
+        Err(_) => return (None, out, None),
     };
     let mut taken_at: Option<String> = None;
     for field in exif.fields() {
@@ -76,14 +78,54 @@ pub fn read_exif(path: &Path) -> (Option<String>, HashMap<String, String>) {
         if matches!(
             name.as_str(),
             "Make" | "Model" | "FNumber" | "ExposureTime" | "ISOSpeedRatings"
-                | "FocalLength" | "GPSLatitude" | "GPSLongitude" | "Software"
+                | "FocalLength" | "GPSLatitude" | "GPSLongitude" | "GPSLatitudeRef"
+                | "GPSLongitudeRef" | "Software"
                 | "ImageWidth" | "ImageLength" | "Orientation" | "DateTimeOriginal" | "DateTime"
                 | "LensModel" | "LensMake" | "UserComment" | "ImageDescription"
         ) {
             out.insert(name, value);
         }
     }
-    (taken_at, out)
+    (taken_at, out, gps_from_exif(&exif))
+}
+
+/// 度分秒 -> 十进制度。
+fn dms_to_degrees(parts: &[exif::Rational]) -> Option<f64> {
+    if parts.len() < 3 {
+        return None;
+    }
+    let d = parts[0].to_f64();
+    let m = parts[1].to_f64();
+    let s = parts[2].to_f64();
+    if !(d.is_finite() && m.is_finite() && s.is_finite()) || m >= 60.0 || s >= 60.0 {
+        return None;
+    }
+    Some(d + m / 60.0 + s / 3600.0)
+}
+
+fn gps_from_exif(exif: &exif::Exif) -> Option<(f64, f64)> {
+    let coord = |tag: exif::Tag, ref_tag: exif::Tag, negative: u8| -> Option<f64> {
+        let field = exif.get_field(tag, exif::In::PRIMARY)?;
+        let parts = match &field.value {
+            exif::Value::Rational(v) => v,
+            _ => return None,
+        };
+        let mut deg = dms_to_degrees(parts)?;
+        if let Some(rf) = exif.get_field(ref_tag, exif::In::PRIMARY) {
+            if let exif::Value::Ascii(v) = &rf.value {
+                if v.first().and_then(|b| b.first()) == Some(&negative) {
+                    deg = -deg;
+                }
+            }
+        }
+        Some(deg)
+    };
+    let lat = coord(exif::Tag::GPSLatitude, exif::Tag::GPSLatitudeRef, b'S')?;
+    let lon = coord(exif::Tag::GPSLongitude, exif::Tag::GPSLongitudeRef, b'W')?;
+    if lat.abs() > 90.0 || lon.abs() > 180.0 || (lat == 0.0 && lon == 0.0) {
+        return None;
+    }
+    Some((lat, lon))
 }
 
 /// "2024:01:02 03:04:05" 或 "2024-01-02 03:04:05" -> "2024-01-02T03:04:05"。
@@ -121,11 +163,11 @@ pub fn process_file(path: &Path) -> Result<(NewAsset, Option<String>), String> {
         .unwrap_or_default();
     let sha256 = crate::hash::sha256_file(path).map_err(|e| format!("SHA256 失败: {}", e))?;
 
-    let (width, height, duration, taken_at, phash, exif_json, warning) = if kind == "image" {
+    let (width, height, duration, taken_at, phash, exif_json, warning, gps) = if kind == "image" {
         // 入库宽高为显示尺寸：普通格式 orientation 5..=8 时互换；
         // HEIC/HEIF 由 heifer 返回 irot/imir 后的显示尺寸，不再互换。
         let (w, h) = crate::orientation::image_display_dimensions(path).unwrap_or((0, 0));
-        let (taken, exif_map) = read_exif(path);
+        let (taken, exif_map, gps) = read_exif(path);
         let exif_json =
             serde_json::to_string(&exif_map).unwrap_or_else(|_| "{}".to_string());
         let phash = crate::hash::phash_file(path);
@@ -152,7 +194,7 @@ pub fn process_file(path: &Path) -> Result<(NewAsset, Option<String>), String> {
         } else {
             None
         };
-        (w as i64, h as i64, 0.0, taken, phash, exif_json, warning)
+        (w as i64, h as i64, 0.0, taken, phash, exif_json, warning, gps)
     } else {
         match crate::video::probe(path) {
             Ok(vm) => {
@@ -164,6 +206,7 @@ pub fn process_file(path: &Path) -> Result<(NewAsset, Option<String>), String> {
                     None,
                     first,
                     "{}".to_string(),
+                    None,
                     None,
                 )
             }
@@ -181,6 +224,7 @@ pub fn process_file(path: &Path) -> Result<(NewAsset, Option<String>), String> {
                         path.display(),
                         e
                     )),
+                    None,
                 )
             }
         }
@@ -201,6 +245,8 @@ pub fn process_file(path: &Path) -> Result<(NewAsset, Option<String>), String> {
             sha256: Some(sha256),
             phash,
             exif_json,
+            lat: gps.map(|g| g.0),
+            lon: gps.map(|g| g.1),
         },
         warning,
     ))

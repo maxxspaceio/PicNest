@@ -349,6 +349,9 @@ export default function DetailPanel({
           <Row k="大小" v={formatSize(asset.size)} />
           {asset.duration > 0 && <Row k="时长" v={formatDuration(asset.duration)} />}
           <Row k="拍摄时间" v={formatDate(asset.taken_at)} />
+          {asset.lat != null && asset.lon != null && (
+            <Row k="地点" v={`${asset.place_name ?? "未知地点"}（${asset.lat.toFixed(5)}, ${asset.lon.toFixed(5)}）`} />
+          )}
           <Row k="导入时间" v={formatUtcDate(asset.created_at)} />
           {asset.sha256 && <Row k="SHA256" v={`${asset.sha256.slice(0, 16)}…`} />}
           {asset.phash && <Row k="pHash" v={asset.phash} />}

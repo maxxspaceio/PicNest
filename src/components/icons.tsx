@@ -47,3 +47,4 @@ export const IconEyeOff = ({ size = 16, className = "" }: P) => base(size, class
 export const IconClock = ({ size = 16, className = "" }: P) => base(size, className, <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>);
 export const IconPanorama = ({ size = 16, className = "" }: P) => base(size, className, <><rect x="2" y="7" width="20" height="10" rx="2" /><path d="m7 17 3-4 2.5 3L15 13l3 4" /></>);
 export const IconScreenshot = ({ size = 16, className = "" }: P) => base(size, className, <><rect x="7" y="2" width="10" height="20" rx="2" /><path d="M11 18h2" /></>);
+export const IconMapPin = ({ size = 16, className = "" }: P) => base(size, className, <><path d="M12 21s-7-5.5-7-11a7 7 0 0 1 14 0c0 5.5-7 11-7 11Z" /><circle cx="12" cy="10" r="2.5" /></>);

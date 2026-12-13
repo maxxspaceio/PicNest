@@ -44,6 +44,11 @@ pub struct Asset {
     pub edit_json: Option<String>,
     /// 查看器编辑预览图绝对路径（with_thumbs 补全）；无编辑为 None
     pub edited_preview: Option<String>,
+    /// EXIF GPS 纬度/经度（十进制度，南/西为负）；无定位为 None
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    /// 离线粗粒度地点名（with_thumbs 按内置城市表补全）
+    pub place_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -143,6 +148,8 @@ pub struct NewAsset {
     pub sha256: Option<String>,
     pub phash: Option<String>,
     pub exif_json: String,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
 }
 
 /// 已入库文件的增量比对信息（path -> mtime/size/sha256）。
@@ -196,7 +203,10 @@ CREATE TABLE IF NOT EXISTS assets (
     date_edited INTEGER NOT NULL DEFAULT 0,
     faces_checked INTEGER NOT NULL DEFAULT 0,
     orientation_checked INTEGER NOT NULL DEFAULT 0,
-    edit_json TEXT
+    edit_json TEXT,
+    lat REAL,
+    lon REAL,
+    gps_checked INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -421,6 +431,15 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
     }
     if !cols.iter().any(|c| c == "edit_json") {
         conn.execute("ALTER TABLE assets ADD COLUMN edit_json TEXT", [])?;
+    }
+    if !cols.iter().any(|c| c == "lat") {
+        conn.execute("ALTER TABLE assets ADD COLUMN lat REAL", [])?;
+    }
+    if !cols.iter().any(|c| c == "lon") {
+        conn.execute("ALTER TABLE assets ADD COLUMN lon REAL", [])?;
+    }
+    if !cols.iter().any(|c| c == "gps_checked") {
+        conn.execute("ALTER TABLE assets ADD COLUMN gps_checked INTEGER NOT NULL DEFAULT 0", [])?;
     }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_assets_hidden ON assets(hidden)",
@@ -664,11 +683,14 @@ pub fn asset_from_row(row: &rusqlite::Row) -> rusqlite::Result<Asset> {
         caption: row.get("caption").unwrap_or(None),
         edit_json: row.get("edit_json").unwrap_or(None),
         edited_preview: None,
+        lat: row.get("lat").unwrap_or(None),
+        lon: row.get("lon").unwrap_or(None),
+        place_name: None,
     })
 }
 
 pub const ASSET_COLUMNS: &str = "id, path, filename, format, kind, size, width, height, \
-    duration, taken_at, created_at, rating, favorite, color, sha256, phash, ai_tags, exif, missing, deleted_at, ocr_text, hidden, caption, edit_json";
+    duration, taken_at, created_at, rating, favorite, color, sha256, phash, ai_tags, exif, missing, deleted_at, ocr_text, hidden, caption, edit_json, lat, lon";
 
 /// 批量 upsert：每 500 条一个事务提交。返回每条记录的 asset id（与输入顺序一致）。
 pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlResult<Vec<i64>> {
@@ -680,12 +702,12 @@ pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlRes
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO assets (path, filename, format, kind, size, width, height, \
-                 duration, taken_at, created_at, mtime, sha256, phash, exif, missing, orientation_checked) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, 0) \
+                 duration, taken_at, created_at, mtime, sha256, phash, exif, missing, orientation_checked, lat, lon, gps_checked) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, 0, ?15, ?16, 1) \
                  ON CONFLICT(path) DO UPDATE SET filename=excluded.filename, format=excluded.format, \
                  kind=excluded.kind, size=excluded.size, width=excluded.width, height=excluded.height, \
                  duration=excluded.duration, taken_at=CASE WHEN assets.date_edited=1 THEN assets.taken_at ELSE excluded.taken_at END, mtime=excluded.mtime, \
-                 sha256=excluded.sha256, phash=excluded.phash, exif=excluded.exif, missing=0, orientation_checked=0 /* 缩略图重生成功后由 scanner 置 1，失败则下轮扫描自愈重试 */, ocr_text=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ocr_text ELSE NULL END, faces_checked=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.faces_checked ELSE 0 END, ai_tags=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ai_tags ELSE '[]' END /* 文件已变更，OCR/语义索引失效待重跑（向量由 sha256 变化触发器清 embeddings）；deleted_at 不动：最近删除中的文件重扫不复活 */ \
+                 sha256=excluded.sha256, phash=excluded.phash, exif=excluded.exif, lat=excluded.lat, lon=excluded.lon, gps_checked=1, missing=0, orientation_checked=0 /* 缩略图重生成功后由 scanner 置 1，失败则下轮扫描自愈重试 */, ocr_text=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ocr_text ELSE NULL END, faces_checked=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.faces_checked ELSE 0 END, ai_tags=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ai_tags ELSE '[]' END /* 文件已变更，OCR/语义索引失效待重跑（向量由 sha256 变化触发器清 embeddings）；deleted_at 不动：最近删除中的文件重扫不复活 */ \
                  RETURNING id",
             )?;
             for a in &assets[offset..end] {
@@ -694,7 +716,7 @@ pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlRes
                 let id: i64 = stmt.query_row(
                     params![
                         a.path, a.filename, a.format, a.kind, a.size, a.width, a.height,
-                        a.duration, a.taken_at, created_at, a.mtime, a.sha256, a.phash, a.exif_json,
+                        a.duration, a.taken_at, created_at, a.mtime, a.sha256, a.phash, a.exif_json, a.lat, a.lon,
                     ],
                     |r| r.get(0),
                 )?;
@@ -821,7 +843,7 @@ mod tests {
             mtime: 1700000000,
             sha256: Some(format!("{:064}", i)),
             phash: Some("aaaaaaaaaaaaaaaa".into()),
-            exif_json: "{}".into(),
+            exif_json: "{}".into(), lat: None, lon: None,
         }
     }
 

@@ -354,7 +354,7 @@ mod tests {
                 mtime: 1700000000,
                 sha256: Some(format!("{:064}", i)),
                 phash: None,
-                exif_json: "{}".into(),
+                exif_json: "{}".into(), lat: None, lon: None,
             })
             .collect();
         let ids = db::insert_assets_batch(&mut conn, &assets).unwrap();

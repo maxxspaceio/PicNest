@@ -117,3 +117,8 @@ interface ScanProgress { phase:string; done:number; total:number; added:number; 
 - `set_asset_edit(id, edit: EditParams|null) -> boolean`：edit=null 或恒等参数=还原原图；先按参数重渲染缩略图两档+编辑预览成功才落库，原图永不动。
 - `batch_set_asset_edit(ids, edit) -> { updated, errors }`：同一调整批量应用（视频逐项报错跳过）。
 - EditParams（camelCase）：`{ rotate:0|90|180|270, flipH, flipV, crop:{x,y,w,h}|null（归一化）, straighten:-15..15, exposure:-2..2, contrast/saturation/temperature:-1..1, filter:none|vivid|warm|cool|mono|fade|dramatic }`。管线：旋转/翻转->水平校正（内切裁剪）->裁剪->色彩；重扫缩略图按 edit_json 渲染不丢失。
+
+## 地点（批次C-2 追加）
+- Asset 增加 `lat/lon: number|null`（EXIF GPS 十进制度）、`place_name: string|null`（离线粗粒度命名）。
+- `list_places() -> Place[]`：`{ key, name, lat, lon, count, cover_asset_id, cover_thumb_small, asset_ids }`，30km 半径贪心聚类，隐藏/已删除不计入；首次调用回填旧库 GPS（gps_checked 标记，不重复读文件）。命名为内置约 70 城坐标表最近城市匹配（80km 内），不联网逆地理。
+- AssetFilter 增加 `ids?: number[]`（限定 id 集合，地点/回忆点进网格；隐藏排除规则不变）。

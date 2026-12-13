@@ -69,6 +69,9 @@ fn with_thumbs(state: &AppState, mut asset: Asset) -> Asset {
     if large.exists() {
         asset.thumb_large = Some(large.to_string_lossy().to_string());
     }
+    if let (Some(lat), Some(lon)) = (asset.lat, asset.lon) {
+        asset.place_name = Some(crate::places::place_name(lat, lon));
+    }
     if asset.edit_json.is_some() {
         let preview = crate::edit::edited_preview_path(&state.library_dir, asset.id);
         if preview.exists() {
@@ -114,6 +117,9 @@ pub struct AssetFilter {
     pub album_id: Option<i64>,
     /// 媒体类型/实用工具集合：screenshots|selfies|portraits|panoramas|animated|recent|hidden
     pub collection: Option<String>,
+    /// 限定素材 id 集合（地点/回忆等聚合视图点进网格用）；空数组=空集。
+    /// 隐藏/删除排除规则不变（普通视图仍不泄漏隐藏项）。
+    pub ids: Option<Vec<i64>>,
     pub sort: Option<String>,
     pub offset: Option<i64>,
     pub limit: Option<i64>,
@@ -516,6 +522,18 @@ fn build_filter_conditions(
             "id IN (SELECT asset_id FROM faces WHERE person_id = ?)".to_string(),
         );
         values.push(Value::from(pid));
+    }
+    if let Some(ids) = &filter.ids {
+        if ids.is_empty() {
+            conds.push("1 = 0".to_string());
+        } else {
+            let capped = &ids[..ids.len().min(100_000)];
+            let placeholders = vec!["?"; capped.len()].join(",");
+            conds.push(format!("id IN ({})", placeholders));
+            for id in capped {
+                values.push(Value::from(*id));
+            }
+        }
     }
     if let Some(color) = &filter.color {
         let color = color.trim();
@@ -3610,7 +3628,7 @@ mod recently_deleted_tests {
             std::fs::write(&p, b"fake-jpeg").unwrap(); paths.push(p.clone());
             assets.push(NewAsset { path: p.to_string_lossy().to_string(), filename: format!("photo{}.jpg", i),
                 format: "jpg".into(), kind: "image".into(), size: 9, width: 10, height: 10, duration: 0.0,
-                taken_at: None, mtime: 1700000000, sha256: Some(format!("{:064}", i)), phash: None, exif_json: "{}".into() });
+                taken_at: None, mtime: 1700000000, sha256: Some(format!("{:064}", i)), phash: None, exif_json: "{}".into(), lat: None, lon: None });
         }
         let ids = db::insert_assets_batch(&mut conn, &assets).unwrap();
         // 标签+评分+收藏，验证恢复保留
@@ -3643,7 +3661,7 @@ mod recently_deleted_tests {
         let mut conn2 = db::connect_path(&lib.join("library.db")).unwrap();
         let again = vec![NewAsset { path: paths[0].to_string_lossy().to_string(), filename: "photo0.jpg".into(),
             format: "jpg".into(), kind: "image".into(), size: 9, width: 10, height: 10, duration: 0.0,
-            taken_at: None, mtime: 1700000001, sha256: Some(format!("{:064}", 0)), phash: None, exif_json: "{}".into() }];
+            taken_at: None, mtime: 1700000001, sha256: Some(format!("{:064}", 0)), phash: None, exif_json: "{}".into(), lat: None, lon: None }];
         db::insert_assets_batch(&mut conn2, &again).unwrap();
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM assets WHERE deleted_at IS NOT NULL"), 1);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM assets"), 3, "no duplicate row");
@@ -3869,7 +3887,7 @@ mod smart_folder_tests {
             path: format!("/tmp/{}", name), filename: name.into(), format: "jpg".into(),
             kind: "image".into(), size: 1, width: 10, height: 10, duration: 0.0,
             taken_at: Some(taken.into()), mtime: 1, sha256: None, phash: None,
-            exif_json: "{}".into(),
+            exif_json: "{}".into(), lat: None, lon: None,
         };
         let ids = db::insert_assets_batch(&mut conn, &[
             mk("a.jpg", "2026-05-01T10:00:00"),
@@ -3929,7 +3947,7 @@ mod album_tests {
         let mk = |name: &str| NewAsset {
             path: format!("/tmp/{}", name), filename: name.into(), format: "jpg".into(),
             kind: "image".into(), size: 1, width: 10, height: 10, duration: 0.0,
-            taken_at: None, mtime: 1, sha256: None, phash: None, exif_json: "{}".into(),
+            taken_at: None, mtime: 1, sha256: None, phash: None, exif_json: "{}".into(), lat: None, lon: None,
         };
         let ids = db::insert_assets_batch(&mut conn, &[mk("x.jpg"), mk("y.jpg"), mk("z.jpg")]).unwrap();
         drop(conn);
@@ -4064,7 +4082,7 @@ mod album_tests {
             path: paths[0].to_string_lossy().to_string(), filename: "photo0.jpg".into(),
             format: "jpg".into(), kind: "image".into(), size: 10, width: 10, height: 10,
             duration: 0.0, taken_at: Some("2026-12-01T00:00:00".into()), mtime: 1700000002,
-            sha256: Some(format!("{:064}", 0)), phash: None, exif_json: "{}".into(),
+            sha256: Some(format!("{:064}", 0)), phash: None, exif_json: "{}".into(), lat: None, lon: None,
         }];
         db::insert_assets_batch(&mut conn, &again).unwrap();
         let a = db::get_asset_by_id(&conn, ids[0]).unwrap().unwrap();
@@ -4234,7 +4252,7 @@ mod backend_core_tests {
                 mtime: 1,
                 sha256: Some(format!("{:064}", i + 1)),
                 phash: None,
-                exif_json: "{}".into(),
+                exif_json: "{}".into(), lat: None, lon: None,
             })
             .collect();
         let ids = db::insert_assets_batch(&mut conn, &assets).unwrap();

@@ -12,6 +12,7 @@ pub mod hash;
 pub mod index_queue;
 pub mod ocr;
 pub mod orientation;
+pub mod places;
 pub mod semantic;
 pub mod tasks;
 pub mod scanner;
@@ -256,6 +257,7 @@ pub fn run() {
             commands::cancel_task,
             edit::set_asset_edit,
             edit::batch_set_asset_edit,
+            places::list_places,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PicNest application");

@@ -16,12 +16,13 @@ import {
   type TimeBucket,
 } from "./lib/api";
 import { Button, ConfirmDialog, Dialog, ErrorBar, Input, Select, Spinner } from "./components/ui";
-import { IconAlbum, IconClock, IconCopy, IconEyeOff, IconPanorama, IconScreenshot, IconFolder, IconGrid, IconHeart, IconImage, IconImport, IconMic, IconPlay, IconPlus, IconSearch, IconSettings, IconSliders, IconSparkles, IconTag, IconTrash, IconUser, IconVideo, IconX } from "./components/icons";
+import { IconAlbum, IconClock, IconCopy, IconEyeOff, IconPanorama, IconScreenshot, IconFolder, IconGrid, IconHeart, IconMapPin, IconImage, IconImport, IconMic, IconPlay, IconPlus, IconSearch, IconSettings, IconSliders, IconSparkles, IconTag, IconTrash, IconUser, IconVideo, IconX } from "./components/icons";
 import VirtualGrid from "./components/VirtualGrid";
 import DetailPanel from "./components/DetailPanel";
 import BatchBar from "./components/BatchBar";
 import DuplicatesView from "./components/DuplicatesView";
 import PersonsView from "./components/PersonsView";
+import PlacesView from "./components/PlacesView";
 import SmartFoldersView from "./components/SmartFoldersView";
 import SettingsView from "./components/SettingsView";
 import RecentlyDeletedView from "./components/RecentlyDeletedView";
@@ -66,6 +67,8 @@ type View =
   | { type: "smart"; folderId: number; name: string }
   | { type: "settings" }
   | { type: "collection"; key: string; name: string }
+  | { type: "places" }
+  | { type: "asset_ids"; ids: number[]; name: string }
   | { type: "recently_deleted" };
 
 const PAGE_LIMIT = 200;
@@ -83,6 +86,7 @@ export default function App() {
   const [renameAlbumTarget, setRenameAlbumTarget] = useState<Album | null>(null);
   const [renameAlbumName, setRenameAlbumName] = useState("");
   const [folders, setFolders] = useState<string[]>([]);
+  const [placesCount, setPlacesCount] = useState<number | undefined>(undefined);
   const [items, setItems] = useState<Asset[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -267,7 +271,7 @@ export default function App() {
       mode: "replace" | "append" | "prepend",
       seq?: number,
     ): Promise<number> => {
-      if (view.type === "duplicates" || view.type === "settings" || view.type === "persons" || view.type === "recently_deleted") return 0;
+      if (view.type === "duplicates" || view.type === "settings" || view.type === "persons" || view.type === "recently_deleted" || view.type === "places") return 0;
       // 调用方领取的序号若已被取代（如刷新途中切视图），直接放弃，不碰 loading 标记
       if (seq !== undefined && !loadSeqRef.current.isCurrent(seq)) return 0;
       const mySeq = seq ?? loadSeqRef.current.next();
@@ -343,14 +347,16 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [s, t, sf, fo, at, al] = await Promise.all([
+      const [s, t, sf, fo, at, al, pl] = await Promise.all([
         api.getLibraryStats(),
         api.listTags(),
         api.listSmartFolders(),
         api.getFolders(),
         api.listAiTags().catch(() => [] as AiTagCount[]),
         api.listAlbums().catch(() => [] as Album[]),
+        api.listPlaces().catch(() => null),
       ]);
+      if (pl) setPlacesCount(pl.length);
       setAlbums(al);
       setStats(s);
       setTags(t);
@@ -427,7 +433,7 @@ export default function App() {
   }, [total, loadingMore, loadPage]);
 
   const isGridViewEarly =
-    view.type !== "duplicates" && view.type !== "settings" && view.type !== "persons" && view.type !== "recently_deleted";
+    view.type !== "duplicates" && view.type !== "settings" && view.type !== "persons" && view.type !== "recently_deleted" && view.type !== "places";
   const groupByMonth =
     (sort === "taken_at_desc" || sort === "taken_at_asc") && !query && isGridViewEarly;
 
@@ -890,12 +896,14 @@ export default function App() {
       case "settings": return "设置";
       case "recently_deleted": return "最近删除";
       case "collection": return view.name;
+      case "places": return "地点";
+      case "asset_ids": return view.name;
       default: return "全部";
     }
   };
 
   const isGridView =
-    view.type !== "duplicates" && view.type !== "settings" && view.type !== "persons" && view.type !== "recently_deleted";
+    view.type !== "duplicates" && view.type !== "settings" && view.type !== "persons" && view.type !== "recently_deleted" && view.type !== "places";
 
   const navItem = (icon: React.ReactNode, label: string, active: boolean, onClick: () => void, count?: number, onContextMenu?: (e: React.MouseEvent) => void) => (
     <button
@@ -998,6 +1006,7 @@ export default function App() {
             {navItem(<IconVideo />, "视频", view.type === "videos", () => setView({ type: "videos" }), stats?.videos)}
             {navItem(<IconHeart />, "收藏", view.type === "favorites", () => setView({ type: "favorites" }))}
             {navItem(<IconUser />, "人物", view.type === "persons" || view.type === "person", () => setView({ type: "persons" }), stats?.persons)}
+            {navItem(<IconMapPin />, "地点", view.type === "places", () => setView({ type: "places" }), placesCount)}
           </nav>
 
           <p className={sectionLabel}>媒体类型</p>
@@ -1221,7 +1230,7 @@ export default function App() {
 
         {/* Main column */}
         <main className="relative flex min-w-0 flex-1 flex-col bg-white">
-          {view.type !== "settings" && view.type !== "duplicates" && view.type !== "persons" && view.type !== "recently_deleted" && !(view.type === "smart" && view.folderId === -1) && (
+          {view.type !== "settings" && view.type !== "duplicates" && view.type !== "persons" && view.type !== "recently_deleted" && view.type !== "places" && !(view.type === "smart" && view.folderId === -1) && (
             <header className="z-10 border-b border-black/[0.08] bg-white/80 px-5 pb-3 pt-4 backdrop-blur-xl">
               <div className="flex items-center gap-3">
                 <div className="min-w-0 shrink-0">
@@ -1352,6 +1361,8 @@ export default function App() {
                 <SmartFoldersView tags={tags} onOpen={(f) => setView({ type: "smart", folderId: f.id, name: f.name })} onError={onError} onChanged={() => void refreshAll()} />
               ) : view.type === "persons" ? (
                 <PersonsView onOpenPerson={(id, name) => setView({ type: "person", personId: id, personName: name })} onError={onError} />
+              ) : view.type === "places" ? (
+                <PlacesView onOpenPlace={(p) => setView({ type: "asset_ids", ids: p.asset_ids, name: p.name })} onError={onError} />
               ) : loading && items.length === 0 ? (
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : (

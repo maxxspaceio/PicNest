@@ -707,7 +707,7 @@ let assets: Vec<db::NewAsset> = (0..3).map(|i| db::NewAsset {
 path: format!("/tmp/emb{}.jpg", i), filename: format!("emb{}.jpg", i),
 format: "jpg".into(), kind: "image".into(), size: 1, width: 10, height: 10,
 duration: 0.0, taken_at: None, mtime: 1, sha256: None, phash: None,
-exif_json: "{}".into(),
+exif_json: "{}".into(), lat: None, lon: None,
 }).collect();
 let ids = db::insert_assets_batch(&mut conn, &assets).unwrap();
 for id in &ids {
@@ -760,7 +760,7 @@ let assets: Vec<db::NewAsset> = names.iter().map(|n| db::NewAsset {
 path: samples.join(n).to_string_lossy().to_string(),
 filename: n.to_string(), format: "png".into(), kind: "image".into(),
 size: 1, width: 10, height: 10, duration: 0.0, taken_at: None,
-mtime: 1, sha256: None, phash: None, exif_json: "{}".into(),
+mtime: 1, sha256: None, phash: None, exif_json: "{}".into(), lat: None, lon: None,
 }).collect();
 db::insert_assets_batch(&mut conn, &assets).unwrap();
 }

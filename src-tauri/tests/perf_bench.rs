@@ -54,7 +54,7 @@ fn perf_bench_5k() {
                 mtime: 1_700_000_000,
                 sha256: Some(format!("{:064x}", i)),
                 phash: Some("aaaaaaaaaaaaaaaa".into()),
-                exif_json: "{\"Make\":\"Canon\"}".into(),
+                exif_json: "{\"Make\":\"Canon\"}".into(), lat: None, lon: None,
             }
         })
         .collect();

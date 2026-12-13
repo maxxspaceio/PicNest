@@ -661,7 +661,7 @@ mod tests {
             path: "/tmp/card-photo.jpg".into(), filename: "card-photo.jpg".into(),
             format: "jpg".into(), kind: "image".into(), size: 100, width: 10, height: 10,
             duration: 0.0, taken_at: None, mtime: 1, sha256: None, phash: None,
-            exif_json: "{}".into(),
+            exif_json: "{}".into(), lat: None, lon: None,
         }]).unwrap();
         conn.execute("UPDATE assets SET ocr_text = ?1 WHERE id = ?2",
             rusqlite::params!["中国建设银行\n银行卡 6222 **** **** 7890", ids[0]]).unwrap();

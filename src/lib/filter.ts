@@ -10,6 +10,7 @@ export interface ViewDescriptor {
   personId?: number;
   folderId?: number;
   collectionKey?: string;
+  assetIds?: number[];
 }
 
 export function viewDescriptor(view: {
@@ -20,6 +21,7 @@ export function viewDescriptor(view: {
   personId?: number;
   folderId?: number;
   key?: string;
+  ids?: number[];
 }): ViewDescriptor {
   switch (view.type) {
     case "tag":
@@ -34,6 +36,8 @@ export function viewDescriptor(view: {
       return { type: view.type, folderId: view.folderId };
     case "collection":
       return { type: view.type, collectionKey: view.key };
+    case "asset_ids":
+      return { type: view.type, assetIds: view.ids };
     default:
       return { type: view.type };
   }
@@ -109,6 +113,9 @@ export function buildAssetFilter(s: FilterState): AssetFilter {
       break;
     case "collection":
       f.collection = s.view.collectionKey;
+      break;
+    case "asset_ids":
+      f.ids = s.view.assetIds ?? [];
       break;
     default:
       break;
