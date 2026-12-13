@@ -50,6 +50,20 @@ import { buildAssetFilter, viewDescriptor } from "./lib/filter";
 import { RequestSequencer, clampWindowOffset, refreshWindow } from "./lib/grid";
 import { gridKeyScope } from "./lib/keyboard";
 import {
+  applyTheme,
+  loadThemeMode,
+  resolveDark,
+  saveThemeMode,
+  type ThemeMode,
+} from "./lib/theme";
+import {
+  isPositionVisible,
+  parseSidebarWidth,
+  parseWindowState,
+  SIDEBAR_WIDTH_KEY,
+  WINDOW_STATE_KEY,
+} from "./lib/windowState";
+import {
   dragIdsFor,
   dragThresholdExceeded,
   dropTargetKey,
@@ -218,6 +232,23 @@ export default function App() {
     localStorage.setItem("picnest.gridCell", String(cell));
   }, []);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => loadThemeMode());
+  useEffect(() => {
+    saveThemeMode(themeMode);
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => applyTheme(resolveDark(themeMode, mq.matches));
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [themeMode]);
+  const [sidebarWidth, setSidebarWidth] = useState(() =>
+    parseSidebarWidth(localStorage.getItem(SIDEBAR_WIDTH_KEY)),
+  );
+  const changeSidebarWidth = useCallback((w: number) => {
+    const clamped = parseSidebarWidth(String(w));
+    setSidebarWidth(clamped);
+    localStorage.setItem(SIDEBAR_WIDTH_KEY, String(clamped));
+  }, []);
   const [slideshow, setSlideshow] = useState<{ assets: Asset[]; index: number } | null>(null);
   const [toast, setToast] = useState<UndoEntry | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -492,6 +523,83 @@ export default function App() {
     }
   }, [view]);
 
+
+  // 窗口状态记忆：恢复大小/位置/最大化，移动/缩放后防抖保存。
+  // 权限：读取与 onResized/onMoved 在 core:default 内，写入已在
+  // capabilities 补 allow-set-size/set-position/maximize。
+  useEffect(() => {
+    let cancelled = false;
+    const unlisteners: (() => void)[] = [];
+    let saveTimer: number | null = null;
+    (async () => {
+      try {
+        const { getCurrentWindow, availableMonitors } = await import("@tauri-apps/api/window");
+        const { LogicalPosition, LogicalSize } = await import("@tauri-apps/api/dpi");
+        const win = getCurrentWindow();
+        const saved = parseWindowState(localStorage.getItem(WINDOW_STATE_KEY));
+        if (saved && !cancelled) {
+          if (saved.maximized) {
+            await win.maximize().catch(() => {});
+          } else {
+            await win.setSize(new LogicalSize(saved.width, saved.height)).catch(() => {});
+            const monitors = await availableMonitors().catch(() => []);
+            const logicalMonitors = monitors.map((m) => ({
+              x: m.position.x / m.scaleFactor,
+              y: m.position.y / m.scaleFactor,
+              width: m.size.width / m.scaleFactor,
+              height: m.size.height / m.scaleFactor,
+            }));
+            if (isPositionVisible(saved.x, saved.y, logicalMonitors)) {
+              await win.setPosition(new LogicalPosition(saved.x, saved.y)).catch(() => {});
+            }
+          }
+        }
+        const scheduleSave = () => {
+          if (saveTimer) window.clearTimeout(saveTimer);
+          saveTimer = window.setTimeout(async () => {
+            try {
+              const maximized = await win.isMaximized();
+              const prev = parseWindowState(localStorage.getItem(WINDOW_STATE_KEY));
+              if (maximized) {
+                // 最大化时只记标记，保留之前的窗口化大小/位置供还原
+                const base = prev ?? { width: 1280, height: 800, x: 0, y: 0, maximized: false };
+                localStorage.setItem(
+                  WINDOW_STATE_KEY,
+                  JSON.stringify({ ...base, maximized: true }),
+                );
+                return;
+              }
+              const scale = await win.scaleFactor();
+              const size = await win.innerSize();
+              const pos = await win.outerPosition();
+              localStorage.setItem(
+                WINDOW_STATE_KEY,
+                JSON.stringify({
+                  width: Math.round(size.width / scale),
+                  height: Math.round(size.height / scale),
+                  x: Math.round(pos.x / scale),
+                  y: Math.round(pos.y / scale),
+                  maximized: false,
+                }),
+              );
+            } catch {
+              // 保存失败不影响使用
+            }
+          }, 400);
+        };
+        unlisteners.push(await win.onResized(scheduleSave));
+        unlisteners.push(await win.onMoved(scheduleSave));
+        if (cancelled) unlisteners.forEach((fn) => fn());
+      } catch {
+        // 非 Tauri 环境：无窗口状态
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (saveTimer) window.clearTimeout(saveTimer);
+      unlisteners.forEach((fn) => fn());
+    };
+  }, []);
 
   // scan progress polling every 2s
   useEffect(() => {
@@ -1171,6 +1279,7 @@ export default function App() {
     <button
       key={label}
       type="button"
+      aria-current={active ? "page" : undefined}
       onClick={onClick}
       onContextMenu={onContextMenu ? (e) => { e.preventDefault(); onContextMenu(e); } : undefined}
       className={`group flex h-[30px] w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] transition duration-150 ${
@@ -1251,7 +1360,37 @@ export default function App() {
 
       <div className="flex min-h-0 flex-1">
         {/* Sidebar — macOS source list */}
-        <aside className="flex w-60 shrink-0 flex-col overflow-y-auto border-r border-black/[0.08] bg-[#F5F5F7]/90 px-3 pb-3 backdrop-blur-xl">
+        <aside
+          className="relative flex shrink-0 flex-col overflow-y-auto border-r border-black/[0.08] bg-[#F5F5F7]/90 px-3 pb-3 backdrop-blur-xl"
+          style={{ width: sidebarWidth }}
+          aria-label="侧栏导航"
+        >
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整侧栏宽度"
+            aria-valuenow={sidebarWidth}
+            tabIndex={0}
+            className="absolute bottom-0 right-0 top-0 z-10 w-1.5 cursor-col-resize touch-none transition hover:bg-[#007AFF]/30 focus:bg-[#007AFF]/30"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              const startX = e.clientX;
+              const startW = sidebarWidth;
+              const onMove = (ev: PointerEvent) =>
+                setSidebarWidth(parseSidebarWidth(String(startW + ev.clientX - startX)));
+              const onUp = (ev: PointerEvent) => {
+                window.removeEventListener("pointermove", onMove);
+                window.removeEventListener("pointerup", onUp);
+                changeSidebarWidth(startW + ev.clientX - startX);
+              };
+              window.addEventListener("pointermove", onMove);
+              window.addEventListener("pointerup", onUp);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowLeft") { e.preventDefault(); changeSidebarWidth(sidebarWidth - 8); }
+              if (e.key === "ArrowRight") { e.preventDefault(); changeSidebarWidth(sidebarWidth + 8); }
+            }}
+          />
           <div className="px-2.5 pb-0.5 pt-4">
             <h1 className="text-[15px] font-semibold tracking-tight">PicNest 图巢</h1>
             {stats && (
@@ -1487,6 +1626,28 @@ export default function App() {
               <IconImport size={15} />
               <span>{importing ? "导入中…" : "导入文件夹"}</span>
             </button>
+            <p className="px-2.5 pb-1 pt-3 text-[11px] font-semibold uppercase tracking-[0.06em] text-[#86868B]">外观</p>
+            <div className="flex rounded-full bg-black/[0.06] p-0.5" role="group" aria-label="外观主题">
+              {([
+                ["light", "浅色"],
+                ["dark", "深色"],
+                ["system", "跟随系统"],
+              ] as [ThemeMode, string][]).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={themeMode === mode}
+                  onClick={() => setThemeMode(mode)}
+                  className={`h-6 flex-1 whitespace-nowrap rounded-full px-1 text-xs transition duration-150 ${
+                    themeMode === mode
+                      ? "bg-white font-medium text-[#1D1D1F] shadow-[0_1px_4px_rgba(0,0,0,0.12)]"
+                      : "text-[#86868B] hover:text-[#1D1D1F]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
         </aside>
 
@@ -1605,7 +1766,7 @@ export default function App() {
                     <IconMic size={14} />
                   </button>
                 </form>
-                <Select value={sort} onChange={(e) => setSort(e.target.value)} title="排序" className="h-8 shrink-0 rounded-full bg-black/[0.06] px-3 text-[13px]">
+                <Select value={sort} onChange={(e) => setSort(e.target.value)} title="排序" aria-label="排序方式" className="h-8 shrink-0 rounded-full bg-black/[0.06] px-3 text-[13px]">
                   <option value="taken_at_desc">拍摄时间 ↓</option>
                   <option value="taken_at_asc">拍摄时间 ↑</option>
                   <option value="created_at_desc">导入时间 ↓</option>
@@ -1817,6 +1978,53 @@ export default function App() {
                 <MemoriesView onOpenMemory={(m) => setView({ type: "asset_ids", ids: m.asset_ids, name: m.title })} onError={onError} />
               ) : loading && items.length === 0 ? (
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
+              ) : stats !== null && stats.total === 0 && view.type === "all" && !query && chips.length === 0 ? (
+                <div className="flex h-full flex-col items-center justify-center px-8">
+                  <h3 className="text-[22px] font-semibold tracking-tight">欢迎使用 PicNest 图巢</h3>
+                  <p className="mt-1.5 max-w-md text-center text-[13px] leading-relaxed text-[#86868B]">
+                    照片留在原地，PicNest 只建索引。三步开始：
+                  </p>
+                  <ol className="mt-6 grid max-w-2xl grid-cols-1 gap-3 sm:grid-cols-3">
+                    <li className="rounded-2xl bg-[#F5F5F7] p-4">
+                      <p className="text-xs font-semibold text-[#007AFF]">第 1 步 · 导入</p>
+                      <p className="mt-1.5 text-[13px] leading-relaxed">
+                        选择照片文件夹，或把文件夹/图片直接拖进窗口。原文件不移动、不复制。
+                      </p>
+                      <button
+                        type="button"
+                        onClick={importFolders}
+                        disabled={importing}
+                        className="mt-3 rounded-full bg-[#007AFF] px-4 py-1.5 text-[13px] text-white transition hover:bg-[#0066D6] disabled:opacity-40"
+                      >
+                        {importing ? "导入中…" : "导入文件夹"}
+                      </button>
+                    </li>
+                    <li className="rounded-2xl bg-[#F5F5F7] p-4">
+                      <p className="text-xs font-semibold text-[#007AFF]">第 2 步 · 自动索引</p>
+                      <p className="mt-1.5 text-[13px] leading-relaxed">
+                        导入后自动生成缩略图并排队索引：AI 分类、人物、地点、图片文字与语义搜索在后台完成，可在顶部进度条暂停。
+                      </p>
+                    </li>
+                    <li className="rounded-2xl bg-[#F5F5F7] p-4">
+                      <p className="text-xs font-semibold text-[#007AFF]">第 3 步 · 搜索</p>
+                      <p className="mt-1.5 text-[13px] leading-relaxed">
+                        用一句话找照片，或输入人物、地点、标签添加筛选条件组合查找。
+                      </p>
+                      <div className="mt-3 flex flex-wrap gap-1.5">
+                        {["海边", "猫", "去年"].map((term) => (
+                          <button
+                            key={term}
+                            type="button"
+                            className="rounded-full bg-black/[0.06] px-3 py-1 text-xs transition hover:bg-black/[0.09]"
+                            onClick={() => { setQueryInput(term); setQuery(term); }}
+                          >
+                            试试「{term}」
+                          </button>
+                        ))}
+                      </div>
+                    </li>
+                  </ol>
+                </div>
               ) : (
                 <VirtualGrid items={items} selectedIds={selectedIds} onAssetPointerDown={onAssetPointerDown} onToggleSelect={(id, additive, shift) => {
                     if (suppressClickRef.current) { suppressClickRef.current = false; return; }
@@ -1844,7 +2052,25 @@ export default function App() {
                           hidden: "暂无已隐藏素材。右键照片选择「隐藏」后会出现在这里，不会出现在普通视图和搜索中。",
                           pets: "暂无宠物照片。AI 判定需要语义模型（设置中下载 Chinese-CLIP 并运行语义索引）后点上方「重新判定」；也可以在任意照片详情或批量栏手动加入。",
                         }[view.key] ?? "没有找到素材。"
-                      : undefined
+                      : view.type === "favorites"
+                        ? "暂无收藏。悬停照片按 F，或右键选择「收藏」，收藏的照片会汇集在这里。"
+                        : view.type === "images"
+                          ? "暂无图片。导入文件夹后，图片会自动出现在这里（视频在「视频」中）。"
+                          : view.type === "videos"
+                            ? "暂无视频。导入文件夹后，视频会自动出现在这里，悬停可静音预览。"
+                            : view.type === "tag"
+                              ? `标签「${view.name}」下暂无素材。把网格照片拖到侧栏这个标签上，或右键「打标签」即可归入。`
+                              : view.type === "ai_tag"
+                                ? `AI 标签「${view.name}」下暂无素材。运行 AI 分类（设置）后，命中的照片会自动归入。`
+                                : view.type === "album"
+                                  ? `相簿「${view.name}」是空的。把网格照片拖到侧栏这个相簿上，或右键「加入相簿」即可添加；删除相簿不会删除照片。`
+                                  : view.type === "person"
+                                    ? "这个人物下暂无照片。人脸识别（设置）后，同一人的照片会自动汇集；误判可在批量栏移出。"
+                                    : view.type === "smart"
+                                      ? `智能文件夹「${view.name}」暂无命中素材。规则命中的照片会自动出现，修改规则后立即重新匹配。`
+                                      : view.type === "asset_ids"
+                                        ? "这里暂无素材（可能已被隐藏或移入最近删除）。"
+                                        : "没有找到素材，试试导入文件夹或调整筛选。"
                   } />
               )}
             </div>

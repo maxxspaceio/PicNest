@@ -8,3 +8,57 @@ body{font-family:-apple-system,"SF Pro Text","PingFang SC","Microsoft YaHei",san
 *::-webkit-scrollbar-thumb{background:rgba(0,0,0,.18);border-radius:4px;border:2px solid transparent;background-clip:padding-box}
 *::-webkit-scrollbar-track{background:transparent}
 :focus-visible{outline:2px solid rgba(0,122,255,.55);outline-offset:1px}
+
+/*
+ * 深色模式（10d）：全应用只用一组 Apple 调色板 token（bg-white /
+ * #F5F5F7 / #1D1D1F / #86868B / black alpha 等），深色在此按
+ * token 一一映射到 Apple 深色调色板，新组件沿用同一组 token 即
+ * 自动适配。根元素 .dark 由 lib/theme.ts 按 浅/深/跟随系统 切换。
+ * 次要文字 #98989F 在 #1C1C1E 上对比度约 5.9:1，链接蓝用深色
+ * 系统蓝 #0A84FF（约 5.2:1），满足基本可读性。
+ */
+.dark body{background:#121212;color:#f5f5f7}
+.dark .bg-white{background-color:#1c1c1e}
+.dark .bg-white\/80{background-color:rgba(28,28,30,.8)}
+.dark .bg-white\/85{background-color:rgba(28,28,30,.85)}
+.dark .bg-white\/90{background-color:rgba(28,28,30,.9)}
+.dark .bg-white\/95{background-color:rgba(36,36,38,.95)}
+.dark .focus\:bg-white:focus{background-color:#2c2c2e}
+.dark .hover\:bg-white:hover{background-color:#2c2c2e}
+.dark .bg-\[\#F5F5F7\]{background-color:#2c2c2e}
+.dark .bg-\[\#F5F5F7\]\/90{background-color:rgba(28,28,30,.92)}
+.dark .hover\:bg-\[\#F5F5F7\]:hover{background-color:#3a3a3c}
+.dark .bg-\[\#EDEDF0\]{background-color:#3a3a3c}
+.dark .bg-\[\#1D1D1F\]{background-color:#2c2c2e}
+.dark .bg-\[\#1D1D1F\]\/90{background-color:rgba(44,44,46,.92)}
+.dark .text-\[\#1D1D1F\]{color:#f5f5f7}
+.dark .hover\:text-\[\#1D1D1F\]:hover{color:#ffffff}
+.dark .text-\[\#86868B\]{color:#98989f}
+.dark .placeholder\:text-\[\#86868B\]::placeholder{color:#98989f}
+.dark .text-\[\#6E6E73\]{color:#aeaeb2}
+.dark .text-\[\#007AFF\]{color:#0a84ff}
+.dark .hover\:text-\[\#007AFF\]:hover{color:#0a84ff}
+.dark .text-black{color:#f5f5f7}
+.dark .text-black\/15{color:rgba(255,255,255,.28)}
+.dark .text-black\/20{color:rgba(255,255,255,.32)}
+.dark .bg-black\/\[0\.05\]{background-color:rgba(255,255,255,.07)}
+.dark .bg-black\/\[0\.06\]{background-color:rgba(255,255,255,.08)}
+.dark .bg-black\/\[0\.08\]{background-color:rgba(255,255,255,.12)}
+.dark .hover\:bg-black\/\[0\.04\]:hover{background-color:rgba(255,255,255,.06)}
+.dark .hover\:bg-black\/\[0\.05\]:hover{background-color:rgba(255,255,255,.07)}
+.dark .hover\:bg-black\/\[0\.06\]:hover{background-color:rgba(255,255,255,.08)}
+.dark .hover\:bg-black\/\[0\.09\]:hover{background-color:rgba(255,255,255,.12)}
+.dark .border-black\/\[0\.05\]{border-color:rgba(255,255,255,.08)}
+.dark .border-black\/\[0\.06\]{border-color:rgba(255,255,255,.09)}
+.dark .border-black\/\[0\.08\]{border-color:rgba(255,255,255,.12)}
+.dark .border-black\/10{border-color:rgba(255,255,255,.14)}
+.dark .ring-black\/10{--tw-ring-color:rgba(255,255,255,.18)}
+.dark .shadow-\[inset_0_0_0_0\.5px_rgba\(0\,0\,0\,0\.12\)\]{box-shadow:inset 0 0 0 .5px rgba(255,255,255,.2)}
+.dark .bg-\[\#FFF2F2\]{background-color:rgba(255,59,48,.16)}
+.dark .text-\[\#B42318\]{color:#ff6961}
+.dark .bg-\[\#FFF7E8\],.dark .bg-\[\#FFF8E6\],.dark .bg-\[\#FFF8F0\]{background-color:rgba(255,149,0,.16)}
+.dark .text-\[\#8A5A00\],.dark .text-\[\#8A6D00\]{color:#ffd60a}
+.dark .bg-\[\#E8F5E9\]{background-color:rgba(52,199,89,.18)}
+.dark svg [stroke="#E5E5EA"]{stroke:#3a3a3c}
+.dark *::-webkit-scrollbar-thumb{background:rgba(255,255,255,.24);background-clip:padding-box}
+.dark :focus-visible{outline-color:rgba(10,132,255,.7)}

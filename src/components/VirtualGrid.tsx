@@ -549,6 +549,7 @@ export default function VirtualGrid({
                         selected ? "shadow-[inset_0_0_0_3px_#007AFF]" : ""
                       }`}
                       title={`${asset.filename}\n${asset.path}`}
+                      aria-label={`${asset.filename}${selected ? "（已选）" : ""}${asset.favorite ? "，已收藏" : ""}`}
                     >
                       {url ? (
                         <img src={url} alt={asset.filename} loading="lazy" decoding="async" draggable={false} className="h-full w-full object-cover transition duration-150 group-hover:brightness-[0.92]" />
