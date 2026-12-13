@@ -457,6 +457,11 @@ export const api = {
     invoke<{ memories: Memory[]; hidden_count: number }>("list_memories"),
   hideMemory: (key: string) => invoke<boolean>("hide_memory", { key }),
   unhideAllMemories: () => invoke<number>("unhide_all_memories"),
+  duplicateRecommendation: (ids: number[]) =>
+    invoke<{ keep_id: number; scores: { id: number; score: number; reasons: string[] }[] }>(
+      "duplicate_recommendation", { ids }),
+  mergeDuplicates: (keepId: number, mergeIds: number[]) =>
+    invoke<{ merged: number; errors: string[] }>("merge_duplicates", { keepId, mergeIds }),
 };
 
 // ---------- Helpers ----------

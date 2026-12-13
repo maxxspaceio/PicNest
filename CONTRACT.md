@@ -126,3 +126,7 @@ interface ScanProgress { phase:string; done:number; total:number; added:number; 
 ## 回忆/旅行（批次C-3 追加）
 - `list_memories() -> { memories: Memory[], hidden_count }`：Memory=`{key,title,kind:trip|memory,start_at,end_at,count,cover_asset_id,cover_thumb_small,place_name,asset_ids}`。分段：时间间隔>72h 或地点跳变>150km 且间隔>12h 切分，每段>=3 项；有 GPS（过半）且跨度>=20h 为旅行；无 GPS 按时间簇。封面：收藏>评分>分辨率。隐藏/已删除不计入。
 - `hide_memory(key) -> boolean` / `unhide_all_memories() -> number`：隐藏按稳定 key（起始日+地点簇）持久化于 hidden_memories 表。
+
+## 重复合并（批次C-4 追加）
+- `duplicate_recommendation(ids) -> { keep_id, scores: [{id, score, reasons}] }`：分辨率+文件大小+EXIF 完整度+GPS/编辑评分推荐保留。
+- `merge_duplicates(keep_id, merge_ids) -> { merged, errors }`：相簿/标签汇聚、收藏 OR、评分取最高、说明拼接去重、颜色保留项优先、AI 标签并集；其余进最近删除。保留项在 merge_ids 内或 merge_ids 为空时后端拒绝（禁止删全部副本）。撤销=restore_deleted 恢复副本（汇聚元数据保留在保留项）。

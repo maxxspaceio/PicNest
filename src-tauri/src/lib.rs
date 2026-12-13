@@ -7,6 +7,7 @@ pub mod ai;
 pub mod backup;
 pub mod commands;
 pub mod db;
+pub mod dupmerge;
 pub mod edit;
 pub mod hash;
 pub mod index_queue;
@@ -262,6 +263,8 @@ pub fn run() {
             memories::list_memories,
             memories::hide_memory,
             memories::unhide_all_memories,
+            dupmerge::duplicate_recommendation,
+            dupmerge::merge_duplicates,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PicNest application");
