@@ -180,6 +180,15 @@ export default function DetailPanel({
           </Button>
           <Button
             size="sm"
+            variant={asset.is_pet ? "default" : "outline"}
+            disabled={busy}
+            title={asset.is_pet ? "移出宠物集合（误判纠正，重跑判定不回加）" : "手动加入宠物集合"}
+            onClick={() => mutate(() => api.setPetMembership([asset.id], !asset.is_pet))}
+          >
+            {asset.is_pet ? `宠物${asset.pet_label ? ` · ${asset.pet_label}` : ""}（移出）` : "加入宠物"}
+          </Button>
+          <Button
+            size="sm"
             variant="outline"
             disabled={busy}
             onClick={async () => {

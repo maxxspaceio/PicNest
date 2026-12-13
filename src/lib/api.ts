@@ -39,6 +39,19 @@ export interface Asset {
   lat: number | null; // EXIF GPS 纬度（南为负）
   lon: number | null; // EXIF GPS 经度（西为负）
   place_name: string | null; // 离线粗粒度地点名（内置城市表）
+  is_pet: boolean; // 宠物集合成员（AI 判定或手动加入）
+  pet_label: string | null; // AI 判定标签（猫/狗/…）；手动加入为 null
+}
+
+export interface PetStatus {
+  model_available: boolean;
+  count: number;
+  ai_count: number;
+  manual_count: number;
+  excluded_count: number;
+  indexed: number;
+  total_images: number;
+  note: string;
 }
 
 export interface Memory {
@@ -162,6 +175,7 @@ export interface LibraryStats {
   portraits: number;
   panoramas: number;
   animated: number;
+  pets: number;
 }
 
 export interface AiStatus {
@@ -470,6 +484,10 @@ export const api = {
     invoke<boolean>("set_person_cover", { personId, assetId }),
   exportAssets: (ids: number[], destDir: string, options: ExportOptions) =>
     invoke<ExportReport>("export_assets", { ids, destDir, options }),
+  getPetStatus: () => invoke<PetStatus>("get_pet_status"),
+  refreshPets: () => invoke<PetStatus>("refresh_pets"),
+  setPetMembership: (ids: number[], member: boolean) =>
+    invoke<number>("set_pet_membership", { ids, member }),
 };
 
 export interface ExportOptions {

@@ -10,6 +10,7 @@ pub mod db;
 pub mod dupmerge;
 pub mod edit;
 pub mod export;
+pub mod pets;
 pub mod hash;
 pub mod index_queue;
 pub mod memories;
@@ -271,6 +272,9 @@ pub fn run() {
             persons_extra::dismiss_person_suggestion,
             persons_extra::set_person_cover,
             export::export_assets,
+            pets::get_pet_status,
+            pets::refresh_pets,
+            pets::set_pet_membership,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PicNest application");

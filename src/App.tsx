@@ -13,10 +13,11 @@ import {
   type SmartFolder,
   type Tag,
   type IndexQueueStatus,
+  type PetStatus,
   type TimeBucket,
 } from "./lib/api";
 import { Button, ConfirmDialog, Dialog, ErrorBar, Input, Select, Spinner } from "./components/ui";
-import { IconAlbum, IconClock, IconCopy, IconEyeOff, IconPanorama, IconScreenshot, IconFolder, IconGrid, IconHeart, IconMapPin, IconSparkleHeart, IconImage, IconImport, IconMic, IconPlay, IconPlus, IconSearch, IconSettings, IconSliders, IconSparkles, IconTag, IconTrash, IconUser, IconVideo, IconX } from "./components/icons";
+import { IconAlbum, IconClock, IconCopy, IconEyeOff, IconPanorama, IconScreenshot, IconFolder, IconGrid, IconHeart, IconMapPin, IconSparkleHeart, IconPaw, IconImage, IconImport, IconMic, IconPlay, IconPlus, IconSearch, IconSettings, IconSliders, IconSparkles, IconTag, IconTrash, IconUser, IconVideo, IconX } from "./components/icons";
 import VirtualGrid from "./components/VirtualGrid";
 import DetailPanel from "./components/DetailPanel";
 import BatchBar from "./components/BatchBar";
@@ -91,6 +92,8 @@ export default function App() {
   const [folders, setFolders] = useState<string[]>([]);
   const [placesCount, setPlacesCount] = useState<number | undefined>(undefined);
   const [memoriesCount, setMemoriesCount] = useState<number | undefined>(undefined);
+  const [petStatus, setPetStatus] = useState<PetStatus | null>(null);
+  const [petRefreshing, setPetRefreshing] = useState(false);
   const [items, setItems] = useState<Asset[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -388,6 +391,12 @@ export default function App() {
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    if (view.type === "collection" && view.key === "pets") {
+      api.getPetStatus().then(setPetStatus).catch(() => setPetStatus(null));
+    }
+  }, [view]);
 
 
   // scan progress polling every 2s
@@ -1016,6 +1025,7 @@ export default function App() {
             {navItem(<IconUser />, "人物", view.type === "persons" || view.type === "person", () => setView({ type: "persons" }), stats?.persons)}
             {navItem(<IconMapPin />, "地点", view.type === "places", () => setView({ type: "places" }), placesCount)}
             {navItem(<IconSparkleHeart />, "回忆", view.type === "memories", () => setView({ type: "memories" }), memoriesCount)}
+            {navItem(<IconPaw />, "宠物", view.type === "collection" && view.key === "pets", () => setView({ type: "collection", key: "pets", name: "宠物" }), stats?.pets)}
           </nav>
 
           <p className={sectionLabel}>媒体类型</p>
@@ -1361,6 +1371,32 @@ export default function App() {
             </header>
           )}
 
+          {view.type === "collection" && view.key === "pets" && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-black/[0.06] bg-[#FFF8F0] px-5 py-2.5 text-[13px]">
+              <span className="font-medium">AI 判定，可纠正</span>
+              <span className="min-w-0 flex-1 text-[#6E6E73]">
+                {petStatus
+                  ? `${petStatus.note}（当前 ${petStatus.count} 项：AI 判定 ${petStatus.ai_count}、手动加入 ${petStatus.manual_count}、已移出误判 ${petStatus.excluded_count}）`
+                  : "正在读取宠物判定状态…"}
+              </span>
+              <button
+                type="button"
+                disabled={petRefreshing}
+                className="shrink-0 rounded-full bg-black/[0.06] px-3 py-1 text-[13px] transition hover:bg-black/[0.09] disabled:opacity-50"
+                onClick={async () => {
+                  setPetRefreshing(true);
+                  try {
+                    setPetStatus(await api.refreshPets());
+                    await refreshAll();
+                    await loadPage(0, false);
+                  } catch (e) { setError(`重新判定失败：${String(e)}`); }
+                  finally { setPetRefreshing(false); }
+                }}
+              >
+                {petRefreshing ? "判定中…" : "重新判定"}
+              </button>
+            </div>
+          )}
           <div className="flex min-h-0 flex-1">
             <div className="min-w-0 flex-1">
               {view.type === "recently_deleted" ? (
@@ -1380,7 +1416,7 @@ export default function App() {
               ) : loading && items.length === 0 ? (
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : (
-                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} onLoadPrev={loadPrev} hasMore={windowStart + items.length < total} groupByMonth={groupByMonth} timeBuckets={timeBuckets} onJumpToOffset={jumpToOffset} scrollResetToken={scrollResetToken} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : null)}
+                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} onLoadPrev={loadPrev} hasMore={windowStart + items.length < total} groupByMonth={groupByMonth} timeBuckets={timeBuckets} onJumpToOffset={jumpToOffset} scrollResetToken={scrollResetToken} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : a.is_pet && a.pet_label ? a.pet_label : null)}
                   emptyText={
                     view.type === "collection"
                       ? {
@@ -1391,6 +1427,7 @@ export default function App() {
                           animated: "暂无动图。GIF 文件会自动归入。",
                           recent: "暂无素材，导入文件夹后按导入时间显示。",
                           hidden: "暂无已隐藏素材。右键照片选择「隐藏」后会出现在这里，不会出现在普通视图和搜索中。",
+                          pets: "暂无宠物照片。AI 判定需要语义模型（设置中下载 Chinese-CLIP 并运行语义索引）后点上方「重新判定」；也可以在任意照片详情或批量栏手动加入。",
                         }[view.key] ?? "没有找到素材。"
                       : undefined
                   } />
@@ -1430,6 +1467,7 @@ export default function App() {
               albumContext={view.type === "album" ? { albumId: view.albumId, albumName: view.name } : null}
               onUndoable={pushUndo}
               hiddenContext={view.type === "collection" && view.key === "hidden"}
+              petsContext={view.type === "collection" && view.key === "pets"}
               onSlideshow={async (ids) => {
                 try {
                   const loaded = items.filter((a) => ids.includes(a.id));

@@ -49,6 +49,10 @@ pub struct Asset {
     pub lon: Option<f64>,
     /// 离线粗粒度地点名（with_thumbs 按内置城市表补全）
     pub place_name: Option<String>,
+    /// 是否在宠物集合（AI 判定或手动加入且未被纠正移除）
+    pub is_pet: bool,
+    /// AI 判定标签（猫/狗/…）；手动加入为 None
+    pub pet_label: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -119,6 +123,7 @@ pub struct LibraryStats {
     pub portraits: i64,
     pub panoramas: i64,
     pub animated: i64,
+    pub pets: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -274,6 +279,17 @@ CREATE TABLE IF NOT EXISTS dismissed_person_pairs (
 CREATE TABLE IF NOT EXISTS hidden_memories (
     key TEXT PRIMARY KEY,
     hidden_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS pet_ai_assets (
+    asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    label TEXT NOT NULL DEFAULT '',
+    score REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS pet_corrections (
+    asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    action TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS folders (
@@ -454,7 +470,9 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
     }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS hidden_memories (key TEXT PRIMARY KEY, hidden_at TEXT NOT NULL DEFAULT '');
-         CREATE TABLE IF NOT EXISTS dismissed_person_pairs (person_a INTEGER NOT NULL, person_b INTEGER NOT NULL, PRIMARY KEY (person_a, person_b));",
+         CREATE TABLE IF NOT EXISTS dismissed_person_pairs (person_a INTEGER NOT NULL, person_b INTEGER NOT NULL, PRIMARY KEY (person_a, person_b));
+         CREATE TABLE IF NOT EXISTS pet_ai_assets (asset_id INTEGER PRIMARY KEY, label TEXT NOT NULL DEFAULT '', score REAL NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS pet_corrections (asset_id INTEGER PRIMARY KEY, action TEXT NOT NULL);",
     )?;
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_assets_hidden ON assets(hidden)",
@@ -701,6 +719,8 @@ pub fn asset_from_row(row: &rusqlite::Row) -> rusqlite::Result<Asset> {
         lat: row.get("lat").unwrap_or(None),
         lon: row.get("lon").unwrap_or(None),
         place_name: None,
+        is_pet: false,
+        pet_label: None,
     })
 }
 

@@ -139,3 +139,7 @@ interface ScanProgress { phase:string; done:number; total:number; added:number; 
 ## 导出与幻灯片（批次C-6 追加）
 - `export_assets(ids, dest_dir, options) -> ExportReport`：options=`{format:jpeg|png|original, maxDimension:number|null, quality, stripLocation（默认开）, applyEdit, conflict:rename|skip, includeHidden}`；report=`{exported,skipped,renamed,errors,notes,dest_dir}`。库目录拒绝、永不覆盖、隐藏默认不导出（已隐藏视图 includeHidden 才导）、已删除不导、视频仅原图；进度走 get_task_progress kind=export，可 cancel_task 取消。JPEG/PNG 重编码不保留 EXIF；原图+去位置对 JPEG/PNG 重编码、其它格式跳过报错。
 - 幻灯片为纯前端：全屏、间隔可调、淡入、空格暂停/左右/Esc、视频封面点播或跳过。
+
+## 宠物（批次C-7 追加）
+- `get_pet_status() -> PetStatus{model_available,count,ai_count,manual_count,excluded_count,indexed,total_images,note}`；`refresh_pets() -> PetStatus`（CN-CLIP 猫/狗/兔子/鸟/宠物提示词对已有语义向量打分，阈值 0.31，AI 标签猫/狗/宠物辅助；无模型清空 AI 判定并说明）；`set_pet_membership(ids, member) -> number`（手动加入/移出误判，纠正持久化、重跑不回加）。
+- 集合走 `collection="pets"` 谓词：(AI 判定 ∪ 手动加入) − 纠正移除；隐藏/删除排除；`LibraryStats.pets` 计数。Asset 新增 `is_pet/pet_label`。

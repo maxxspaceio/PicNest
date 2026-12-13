@@ -45,6 +45,7 @@ export default function BatchBar({
   albumContext,
   onUndoable,
   hiddenContext,
+  petsContext,
   onSlideshow,
 }: {
   count: number;
@@ -60,6 +61,7 @@ export default function BatchBar({
   albumContext?: { albumId: number; albumName: string } | null;
   onUndoable?: (label: string, undo: () => Promise<void>) => void;
   hiddenContext?: boolean;
+  petsContext?: boolean;
   onSlideshow?: (ids: number[]) => void;
 }) {
   const [tagOpen, setTagOpen] = useState(false);
@@ -154,6 +156,15 @@ export default function BatchBar({
         </Button>
         <Button size="sm" variant="outline" onClick={() => setExportOpen(true)} disabled={busy}>
           导出
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          title={petsContext ? "移出误判（重跑 AI 判定不会回加）" : "手动加入宠物集合"}
+          onClick={() => run(async () => { await api.setPetMembership(ids, !petsContext); })}
+        >
+          {petsContext ? "移出宠物" : "加入宠物"}
         </Button>
         {onSlideshow && (
           <Button size="sm" variant="outline" onClick={() => onSlideshow(ids)} disabled={busy}>

@@ -157,22 +157,22 @@ pub fn get_library_stats_blocking(state: &AppState) -> Result<LibraryStats, Stri
     let vis = "deleted_at IS NULL AND hidden = 0";
     let pred = |name: &str| collection_predicate(name).unwrap();
     let sql = format!(
-        "SELECT          COALESCE(SUM(CASE WHEN {vis} THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND kind='image' THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND kind='video' THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} THEN size ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN deleted_at IS NULL AND hidden = 1 THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0)          FROM assets",
+        "SELECT          COALESCE(SUM(CASE WHEN {vis} THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND kind='image' THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND kind='video' THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} THEN size ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN deleted_at IS NULL AND hidden = 1 THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0)          FROM assets",
         pred("screenshots"), pred("selfies"), pred("portraits"),
-        pred("panoramas"), pred("animated"),
+        pred("panoramas"), pred("animated"), pred("pets"),
         vis = vis,
     );
     let (total, images, videos, total_size, recently_deleted, hidden,
-         screenshots, selfies, portraits, panoramas, animated) = conn
+         screenshots, selfies, portraits, panoramas, animated, pets) = conn
         .query_row(&sql, [], |r| {
             Ok((
                 r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?,
                 r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?,
-                r.get::<_, i64>(9)?, r.get::<_, i64>(10)?,
+                r.get::<_, i64>(9)?, r.get::<_, i64>(10)?, r.get::<_, i64>(11)?,
             ))
         })
-        .unwrap_or((0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+        .unwrap_or((0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
     let duplicates: i64 = conn
         .query_row("SELECT COUNT(*) FROM duplicates", [], |r| r.get(0))
         .unwrap_or(0);
@@ -203,6 +203,7 @@ pub fn get_library_stats_blocking(state: &AppState) -> Result<LibraryStats, Stri
         portraits,
         panoramas,
         animated,
+        pets,
     })
 }
 
@@ -340,6 +341,7 @@ pub fn collection_predicate(collection: &str) -> Option<&'static str> {
         ),
         "panoramas" => Some("kind='image' AND width > 0 AND height > 0 AND width * 2 >= height * 5"),
         "animated" => Some("format='gif'"),
+        "pets" => Some(crate::pets::PET_PREDICATE),
         _ => None,
     }
 }
@@ -793,8 +795,9 @@ pub fn list_assets_impl(
                         extra.drain(..).skip(extra_skip).take(extra_take),
                     );
                 }
-                let page_items =
+                let mut page_items: Vec<Asset> =
                     page_items.into_iter().map(|a| with_thumbs(state, a)).collect();
+                crate::pets::fill_pet_info_batch(&conn, &mut page_items);
                 return Ok(AssetListOut {
                     items: page_items,
                     total: merged_total,
@@ -802,7 +805,8 @@ pub fn list_assets_impl(
             }
         }
     }
-    let items = items.into_iter().map(|a| with_thumbs(state, a)).collect();
+    let mut items: Vec<Asset> = items.into_iter().map(|a| with_thumbs(state, a)).collect();
+    crate::pets::fill_pet_info_batch(&conn, &mut items);
     Ok(AssetListOut { items, total })
 }
 
@@ -878,7 +882,9 @@ pub async fn get_asset(state: State<'_, AppState>, id: i64) -> Result<Asset, Str
 fn get_asset_blocking(state: &AppState, id: i64) -> Result<Asset, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     let asset = get_asset_or_err(&conn, id)?;
-    Ok(with_thumbs(&state, asset))
+    let mut asset = with_thumbs(&state, asset);
+    crate::pets::fill_pet_info_batch(&conn, std::slice::from_mut(&mut asset));
+    Ok(asset)
 }
 
 // ---------------------------------------------------------------------------
