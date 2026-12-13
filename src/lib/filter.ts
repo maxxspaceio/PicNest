@@ -1,5 +1,6 @@
 import type { AssetFilter } from "./api";
 import { isColorMarkValue } from "./color";
+import { applyChips, type Chip } from "./chips";
 
 /** 与筛选相关的视图描述（不含 name 等展示字段，改名不应触发网格重载）。 */
 export interface ViewDescriptor {
@@ -58,6 +59,8 @@ export interface FilterState {
   maxDuration: string;
   /** 颜色标记筛选："" 表示不限；合法值见 color.ts COLOR_MARKS。 */
   color: string;
+  /** 组合筛选 chips（10a），叠加在视图与上述筛选之上，AND 语义。 */
+  chips?: Chip[];
 }
 
 function numOrUndef(raw: string): number | undefined {
@@ -120,5 +123,5 @@ export function buildAssetFilter(s: FilterState): AssetFilter {
     default:
       break;
   }
-  return f;
+  return s.chips && s.chips.length ? applyChips(f, s.chips) : f;
 }

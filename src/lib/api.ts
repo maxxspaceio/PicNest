@@ -217,6 +217,11 @@ export interface AssetFilter {
   album_id?: number | null;
   collection?: string | null;
   ids?: number[] | null; // 限定 id 集合（地点/回忆网格）
+  /** 组合筛选 chips 多值字段（后端逐值 AND，与单值字段并存同样 AND）。 */
+  tag_ids?: number[] | null;
+  ai_tags?: string[] | null;
+  album_ids?: number[] | null;
+  person_ids?: number[] | null;
   /** 颜色标记筛选：red|orange|green|blue|purple，省略/null 表示不限（后端 AssetFilter.color）。 */
   color?: string | null;
   sort?: string | null;

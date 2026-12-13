@@ -143,3 +143,7 @@ interface ScanProgress { phase:string; done:number; total:number; added:number; 
 ## 宠物（批次C-7 追加）
 - `get_pet_status() -> PetStatus{model_available,count,ai_count,manual_count,excluded_count,indexed,total_images,note}`；`refresh_pets() -> PetStatus`（CN-CLIP 猫/狗/兔子/鸟/宠物提示词对已有语义向量打分，阈值 0.31，AI 标签猫/狗/宠物辅助；无模型清空 AI 判定并说明）；`set_pet_membership(ids, member) -> number`（手动加入/移出误判，纠正持久化、重跑不回加）。
 - 集合走 `collection="pets"` 谓词：(AI 判定 ∪ 手动加入) − 纠正移除；隐藏/删除排除；`LibraryStats.pets` 计数。Asset 新增 `is_pet/pet_label`。
+
+## 组合筛选 chips（loop 第3阶段 10a 追加）
+- AssetFilter 增加多值字段 `tag_ids?: number[]`、`ai_tags?: string[]`、`album_ids?: number[]`、`person_ids?: number[]`：每个值各成一条条件、彼此 AND，与单值 `tag_id/ai_tag/album_id/person_id`（视图）及 query/收藏/评分/颜色/日期并存时同样 AND；空数组=不筛选；每类最多取前 64 个值。隐藏/已删除排除规则不变，`list_assets`/`list_asset_ids`/`list_time_buckets` 同口径。
+- 地点 chip 前端以 Place.asset_ids 与现有 `ids` 取交集实现（无新后端字段）。

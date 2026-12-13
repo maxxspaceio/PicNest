@@ -50,6 +50,7 @@ export default function VirtualGrid({
   onJumpToOffset,
   scrollResetToken = 0,
   emptyText = "没有找到素材，试试导入文件夹或调整筛选。",
+  emptyAction,
   badgeText,
 }: {
   items: Asset[];
@@ -72,6 +73,7 @@ export default function VirtualGrid({
   /** 变化时滚动回顶部（切视图/筛选/时间跳转）；操作后刷新不改变它，滚动位置得以保持。 */
   scrollResetToken?: number;
   emptyText?: string;
+  emptyAction?: { label: string; onClick: () => void };
   badgeText?: (asset: Asset) => string | null;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -397,6 +399,15 @@ export default function VirtualGrid({
       <div className="flex h-full flex-col items-center justify-center gap-2 text-[#86868B]">
         <IconImage size={40} className="text-black/15" />
         <p className="max-w-md px-6 text-center text-[13px] leading-relaxed">{emptyText}</p>
+        {emptyAction && (
+          <button
+            type="button"
+            onClick={emptyAction.onClick}
+            className="mt-1 rounded-full bg-[#007AFF] px-4 py-1.5 text-[13px] text-white transition hover:bg-[#0066D6]"
+          >
+            {emptyAction.label}
+          </button>
+        )}
       </div>
     );
   }

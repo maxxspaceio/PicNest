@@ -14,8 +14,20 @@ import {
   type Tag,
   type IndexQueueStatus,
   type PetStatus,
+  type Person,
+  type Place,
   type TimeBucket,
 } from "./lib/api";
+import {
+  addChip,
+  buildSuggestions,
+  chipCategory,
+  chipKey,
+  findChip,
+  nextSuggestionIndex,
+  removeChip,
+  type Chip,
+} from "./lib/chips";
 import { Button, ConfirmDialog, Dialog, ErrorBar, Input, Select, Spinner } from "./components/ui";
 import { IconAlbum, IconClock, IconCopy, IconEyeOff, IconPanorama, IconScreenshot, IconFolder, IconGrid, IconHeart, IconMapPin, IconSparkleHeart, IconPaw, IconImage, IconImport, IconMic, IconPlay, IconPlus, IconSearch, IconSettings, IconSliders, IconSparkles, IconTag, IconTrash, IconUser, IconVideo, IconX } from "./components/icons";
 import VirtualGrid from "./components/VirtualGrid";
@@ -90,7 +102,8 @@ export default function App() {
   const [renameAlbumTarget, setRenameAlbumTarget] = useState<Album | null>(null);
   const [renameAlbumName, setRenameAlbumName] = useState("");
   const [folders, setFolders] = useState<string[]>([]);
-  const [placesCount, setPlacesCount] = useState<number | undefined>(undefined);
+  const [places, setPlaces] = useState<Place[]>([]);
+  const [persons, setPersons] = useState<Person[]>([]);
   const [memoriesCount, setMemoriesCount] = useState<number | undefined>(undefined);
   const [petStatus, setPetStatus] = useState<PetStatus | null>(null);
   const [petRefreshing, setPetRefreshing] = useState(false);
@@ -150,15 +163,29 @@ export default function App() {
       setError(`语音识别不可用：${String(err)}。请打字搜索或用 Windows 语音输入（Win+H）。`);
     }
   };
-  const [rating, setRating] = useState("");
-  const [dateFrom, setDateFrom] = useState("");
-  const [dateTo, setDateTo] = useState("");
+  // 组合筛选 chips：评分/颜色/时间/类型/收藏与实体筛选的唯一来源，
+  // 筛选面板与搜索建议都读写它（见 lib/chips.ts）。
+  const [chips, setChips] = useState<Chip[]>([]);
   const [minSizeMB, setMinSizeMB] = useState("");
   const [maxSizeMB, setMaxSizeMB] = useState("");
   const [minDuration, setMinDuration] = useState("");
   const [maxDuration, setMaxDuration] = useState("");
-  const [colorFilter, setColorFilter] = useState("");
   const [sort, setSort] = useState("taken_at_desc");
+  const ratingChip = findChip(chips, "rating");
+  const colorChip = findChip(chips, "color");
+  const dateChip = findChip(chips, "date_range");
+  const kindChip = findChip(chips, "media_kind");
+  const favoriteChip = findChip(chips, "favorite");
+  const setDateRangeChip = (from: string, to: string) => {
+    setChips((prev) => {
+      const rest = prev.filter((c) => c.kind !== "date_range");
+      if (!from && !to) return rest;
+      return addChip(rest, {
+        kind: "date_range", from, to,
+        label: `${from || "…"} ~ ${to || "…"}`,
+      });
+    });
+  };
 
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [detailAsset, setDetailAsset] = useState<Asset | null>(null);
@@ -189,6 +216,23 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const columnsRef = useRef(6);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [suggestIndex, setSuggestIndex] = useState(-1);
+  const suggestions = buildSuggestions(queryInput, {
+    persons,
+    places,
+    tags,
+    aiTags,
+    albums,
+  }, chips);
+  const pickSuggestion = (chip: Chip) => {
+    setChips((prev) => addChip(prev, chip));
+    setQueryInput("");
+    setQuery("");
+    setSuggestOpen(false);
+    setSuggestIndex(-1);
+    searchInputRef.current?.focus();
+  };
 
   /** 注册可撤销操作：底部 toast 5 秒 + Ctrl+Z 撤销最近一步。 */
   const pushUndo = useCallback((label: string, undo: () => Promise<void>) => {
@@ -255,16 +299,17 @@ export default function App() {
         limit: PAGE_LIMIT,
         sort,
         query,
-        rating,
-        dateFrom,
-        dateTo,
+        rating: "",
+        dateFrom: "",
+        dateTo: "",
         minSizeMB,
         maxSizeMB,
         minDuration,
         maxDuration,
-        color: colorFilter,
+        color: "",
+        chips,
       }),
-    [stableDescriptor, query, rating, dateFrom, dateTo, minSizeMB, maxSizeMB, minDuration, maxDuration, colorFilter, sort],
+    [stableDescriptor, query, chips, minSizeMB, maxSizeMB, minDuration, maxDuration, sort],
   );
 
   /**
@@ -356,14 +401,16 @@ export default function App() {
   // 侧栏次要计数（AI 标签/地点/回忆）：30000 条库后端合计约 160ms，
   // 不进首屏关键路径，空闲时再拉；操作后 refreshAll 会一并刷新。
   const refreshSecondary = useCallback(async () => {
-    const [at, pl, me] = await Promise.all([
+    const [at, pl, me, pe] = await Promise.all([
       api.listAiTags().catch(() => [] as AiTagCount[]),
       api.listPlaces().catch(() => null),
       api.listMemories().catch(() => null),
+      api.listPersons().catch(() => [] as Person[]),
     ]);
     setAiTags(at);
-    if (pl) setPlacesCount(pl.length);
+    if (pl) setPlaces(pl);
     if (me) setMemoriesCount(me.memories.length);
+    setPersons(pe);
   }, []);
 
   const refreshAll = useCallback(async () => {
@@ -1043,7 +1090,7 @@ export default function App() {
             {navItem(<IconVideo />, "视频", view.type === "videos", () => setView({ type: "videos" }), stats?.videos)}
             {navItem(<IconHeart />, "收藏", view.type === "favorites", () => setView({ type: "favorites" }))}
             {navItem(<IconUser />, "人物", view.type === "persons" || view.type === "person", () => setView({ type: "persons" }), stats?.persons)}
-            {navItem(<IconMapPin />, "地点", view.type === "places", () => setView({ type: "places" }), placesCount)}
+            {navItem(<IconMapPin />, "地点", view.type === "places", () => setView({ type: "places" }), places.length || undefined)}
             {navItem(<IconSparkleHeart />, "回忆", view.type === "memories", () => setView({ type: "memories" }), memoriesCount)}
             {navItem(<IconPaw />, "宠物", view.type === "collection" && view.key === "pets", () => setView({ type: "collection", key: "pets", name: "宠物" }), stats?.pets)}
           </nav>
@@ -1146,14 +1193,12 @@ export default function App() {
                   style={{ backgroundColor: c.hex }}
                 />,
                 `${c.label}色标记`,
-                colorFilter === c.value,
+                colorChip?.value === c.value,
                 () => {
-                  if (colorFilter === c.value) {
-                    setColorFilter("");
-                  } else {
-                    setColorFilter(c.value);
-                    setView({ type: "all" });
-                  }
+                  const chip: Chip = { kind: "color", value: c.value, label: `${c.label}色标记` };
+                  setChips((prev) =>
+                    colorChip?.value === c.value ? removeChip(prev, chip) : addChip(prev, chip),
+                  );
                 },
               ),
             )}
@@ -1279,16 +1324,88 @@ export default function App() {
                 <div className="flex-1" />
                 <form
                   className="relative w-64 shrink-0"
-                  onSubmit={(e) => { e.preventDefault(); setQuery(queryInput.trim()); }}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (suggestOpen && suggestIndex >= 0 && suggestions[suggestIndex]) {
+                      pickSuggestion(suggestions[suggestIndex].chip);
+                      return;
+                    }
+                    setSuggestOpen(false);
+                    setQuery(queryInput.trim());
+                  }}
                 >
                   <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[#86868B]"><IconSearch size={14} /></span>
                   <input
                     ref={searchInputRef}
                     value={queryInput}
-                    onChange={(e) => { setQueryInput(e.target.value); if (!e.target.value) setQuery(""); }}
-                    placeholder="搜索文件名、图片文字或描述"
+                    role="combobox"
+                    aria-expanded={suggestOpen && suggestions.length > 0}
+                    aria-controls="search-suggestions"
+                    aria-activedescendant={
+                      suggestOpen && suggestIndex >= 0 ? `search-suggestion-${suggestIndex}` : undefined
+                    }
+                    aria-label="搜索"
+                    onChange={(e) => {
+                      setQueryInput(e.target.value);
+                      setSuggestOpen(true);
+                      setSuggestIndex(-1);
+                      if (!e.target.value) setQuery("");
+                    }}
+                    onFocus={() => setSuggestOpen(true)}
+                    onBlur={() => window.setTimeout(() => setSuggestOpen(false), 120)}
+                    onKeyDown={(e) => {
+                      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                        if (suggestions.length === 0) return;
+                        e.preventDefault();
+                        setSuggestOpen(true);
+                        setSuggestIndex((i) =>
+                          nextSuggestionIndex(i, e.key === "ArrowDown" ? 1 : -1, suggestions.length),
+                        );
+                      } else if (e.key === "Escape" && suggestOpen) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSuggestOpen(false);
+                        setSuggestIndex(-1);
+                      }
+                    }}
+                    placeholder="搜索，或输入人物/地点/标签"
                     className="h-8 w-full rounded-full bg-black/[0.06] pl-8 pr-9 text-[13px] outline-none transition duration-150 placeholder:text-[#86868B] focus:bg-white focus:shadow-[0_0_0_3px_rgba(0,122,255,0.25)]"
                   />
+                  {suggestOpen && suggestions.length > 0 && (
+                    <ul
+                      id="search-suggestions"
+                      role="listbox"
+                      aria-label="搜索建议"
+                      className="absolute left-0 right-0 top-9 z-30 overflow-hidden rounded-xl bg-white/95 py-1 shadow-[0_10px_36px_rgba(0,0,0,0.18)] backdrop-blur-xl"
+                    >
+                      {suggestions.map((sg, i) => (
+                        <li
+                          key={chipKey(sg.chip)}
+                          id={`search-suggestion-${i}`}
+                          role="option"
+                          aria-selected={i === suggestIndex}
+                          className={`flex cursor-pointer items-center gap-2 px-3 py-[7px] text-[13px] ${
+                            i === suggestIndex ? "bg-[#007AFF] text-white" : "text-[#1D1D1F]"
+                          }`}
+                          onMouseDown={(e) => { e.preventDefault(); pickSuggestion(sg.chip); }}
+                          onMouseEnter={() => setSuggestIndex(i)}
+                        >
+                          <span className={`w-12 shrink-0 text-xs ${i === suggestIndex ? "text-white/80" : "text-[#86868B]"}`}>
+                            {sg.category}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">{sg.label}</span>
+                          {sg.detail && (
+                            <span className={`shrink-0 text-xs tabular-nums ${i === suggestIndex ? "text-white/80" : "text-[#86868B]"}`}>
+                              {sg.detail}
+                            </span>
+                          )}
+                        </li>
+                      ))}
+                      <li className="px-3 pb-1 pt-1.5 text-[11px] text-[#86868B]">
+                        ↑↓ 选择 · 回车添加筛选 · 直接回车搜索文字
+                      </li>
+                    </ul>
+                  )}
                   {(queryInput || query) && (
                     <button
                       type="button"
@@ -1320,7 +1437,7 @@ export default function App() {
                 </Select>
                 <button type="button" onClick={() => setShowFilters((v) => !v)} title="筛选" aria-label="筛选" className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition duration-150 ${showFilters ? "bg-[#007AFF] text-white" : "bg-black/[0.06] text-[#1D1D1F] hover:bg-black/[0.09]"}`}>
                   <IconSliders size={15} />
-                  {(rating || dateFrom || dateTo || minSizeMB || maxSizeMB || minDuration || maxDuration || colorFilter) && (
+                  {(chips.length > 0 || minSizeMB || maxSizeMB || minDuration || maxDuration) && (
                     <span className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${showFilters ? "bg-white" : "bg-[#FF3B30]"}`} />
                   )}
                 </button>
@@ -1345,16 +1462,104 @@ export default function App() {
                   <span>{importing ? "导入中…" : "导入"}</span>
                 </button>
               </div>
+              {chips.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5" aria-label="已选筛选条件">
+                  {chips.map((chip) => (
+                    <span
+                      key={chipKey(chip)}
+                      className="inline-flex items-center gap-1 rounded-full bg-[#007AFF]/10 py-[3px] pl-2.5 pr-1 text-xs text-[#007AFF]"
+                    >
+                      <span className="opacity-70">{chipCategory(chip)}</span>
+                      <span className="font-medium">{chip.label}</span>
+                      <button
+                        type="button"
+                        aria-label={`移除筛选 ${chipCategory(chip)} ${chip.label}`}
+                        className="flex h-4 w-4 items-center justify-center rounded-full transition hover:bg-[#007AFF]/20"
+                        onClick={() => setChips((prev) => removeChip(prev, chip))}
+                      >
+                        <IconX size={10} />
+                      </button>
+                    </span>
+                  ))}
+                  <button
+                    type="button"
+                    className="rounded-full px-2 py-[3px] text-xs text-[#86868B] transition hover:bg-black/[0.05] hover:text-[#1D1D1F]"
+                    onClick={() => setChips([])}
+                  >
+                    清除全部
+                  </button>
+                </div>
+              )}
               {showFilters && (
                 <div className="mt-3 flex flex-wrap items-end gap-x-4 gap-y-2 text-xs text-[#86868B]">
+                  <label className="flex flex-col gap-1">类型
+                    <Select
+                      value={kindChip?.value ?? ""}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setChips((prev) => {
+                          const rest = prev.filter((c) => c.kind !== "media_kind");
+                          if (v !== "image" && v !== "video") return rest;
+                          return addChip(rest, {
+                            kind: "media_kind", value: v, label: v === "image" ? "图片" : "视频",
+                          });
+                        });
+                      }}
+                      className="w-28"
+                    >
+                      <option value="">不限</option>
+                      <option value="image">图片</option>
+                      <option value="video">视频</option>
+                    </Select>
+                  </label>
+                  <label className="flex flex-col gap-1">收藏
+                    <Select
+                      value={favoriteChip ? "fav" : ""}
+                      onChange={(e) =>
+                        setChips((prev) =>
+                          e.target.value === "fav"
+                            ? addChip(prev, { kind: "favorite", label: "收藏" })
+                            : prev.filter((c) => c.kind !== "favorite"),
+                        )
+                      }
+                      className="w-28"
+                    >
+                      <option value="">不限</option>
+                      <option value="fav">仅收藏</option>
+                    </Select>
+                  </label>
                   <label className="flex flex-col gap-1">评分
-                    <Select value={rating} onChange={(e) => setRating(e.target.value)} className="w-28">
+                    <Select
+                      value={ratingChip ? String(ratingChip.min) : ""}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        setChips((prev) => {
+                          const rest = prev.filter((c) => c.kind !== "rating");
+                          return n >= 1 && n <= 5
+                            ? addChip(rest, { kind: "rating", min: n, label: `${n} 星及以上` })
+                            : rest;
+                        });
+                      }}
+                      className="w-28"
+                    >
                       <option value="">不限</option>
                       {[1, 2, 3, 4, 5].map((n) => (<option key={n} value={n}>{n} 星及以上</option>))}
                     </Select>
                   </label>
                   <label className="flex flex-col gap-1">颜色标记
-                    <Select value={colorFilter} onChange={(e) => setColorFilter(e.target.value)} className="w-28">
+                    <Select
+                      value={colorChip?.value ?? ""}
+                      onChange={(e) => {
+                        const mark = COLOR_MARKS.find((c) => c.value === e.target.value);
+                        setChips((prev) => {
+                          const rest = prev.filter((c) => c.kind !== "color");
+                          return mark
+                            ? addChip(rest, { kind: "color", value: mark.value, label: `${mark.label}色标记` })
+                            : rest;
+                        });
+                      }}
+                      className="w-28"
+                    >
                       <option value="">不限</option>
                       {COLOR_MARKS.map((c) => (
                         <option key={c.value} value={c.value}>{c.label}色</option>
@@ -1362,10 +1567,10 @@ export default function App() {
                     </Select>
                   </label>
                   <label className="flex flex-col gap-1">日期 从
-                    <Input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="w-36" />
+                    <Input type="date" value={dateChip?.from ?? ""} onChange={(e) => setDateRangeChip(e.target.value, dateChip?.to ?? "")} className="w-36" />
                   </label>
                   <label className="flex flex-col gap-1">日期 到
-                    <Input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} className="w-36" />
+                    <Input type="date" value={dateChip?.to ?? ""} onChange={(e) => setDateRangeChip(dateChip?.from ?? "", e.target.value)} className="w-36" />
                   </label>
                   <label className="flex flex-col gap-1">大小 ≥ (MB)
                     <Input type="number" min={0} value={minSizeMB} onChange={(e) => setMinSizeMB(e.target.value)} className="w-24" />
@@ -1380,10 +1585,9 @@ export default function App() {
                     <Input type="number" min={0} value={maxDuration} onChange={(e) => setMaxDuration(e.target.value)} className="w-24" />
                   </label>
                   <button type="button" className="pb-1.5 text-[13px] text-[#007AFF] hover:underline" onClick={() => {
-                    setRating(""); setDateFrom(""); setDateTo("");
+                    setChips([]);
                     setMinSizeMB(""); setMaxSizeMB("");
                     setMinDuration(""); setMaxDuration("");
-                    setColorFilter("");
                     setQuery(""); setQueryInput("");
                   }}>清除筛选</button>
                 </div>
@@ -1437,8 +1641,18 @@ export default function App() {
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : (
                 <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} onLoadPrev={loadPrev} hasMore={windowStart + items.length < total} groupByMonth={groupByMonth} timeBuckets={timeBuckets} onJumpToOffset={jumpToOffset} scrollResetToken={scrollResetToken} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : a.is_pet && a.pet_label ? a.pet_label : null)}
+                  emptyAction={
+                    query || chips.length > 0
+                      ? {
+                          label: "清除搜索与筛选",
+                          onClick: () => { setQuery(""); setQueryInput(""); setChips([]); },
+                        }
+                      : undefined
+                  }
                   emptyText={
-                    view.type === "collection"
+                    query || chips.length > 0
+                      ? `没有同时满足全部条件的素材${query ? `（搜索「${query}」` : "（"}${chips.length ? `${query ? " + " : ""}${chips.length} 个筛选条件` : ""}）。试试移除上方某个筛选、换个搜索词，或确认素材已导入并完成自动索引。`
+                      : view.type === "collection"
                       ? {
                           screenshots: "暂无截屏。按文件名/路径的 Screenshot、截屏标记，或无相机信息的较大 PNG 自动归入（启发式，可能误判）。",
                           selfies: "暂无自拍。仅当 EXIF 含前置镜头标识（front/前置/TrueDepth）时自动归入；多数照片不带此信息，所以这里可能一直为空。",

@@ -154,6 +154,12 @@ pub struct AssetFilter {
     /// 限定素材 id 集合（地点/回忆等聚合视图点进网格用）；空数组=空集。
     /// 隐藏/删除排除规则不变（普通视图仍不泄漏隐藏项）。
     pub ids: Option<Vec<i64>>,
+    /// 组合筛选 chips 的多值字段（10a）：每个值各成一条条件，彼此 AND；
+    /// 与单值 tag_id/ai_tag/album_id/person_id 并存时同样 AND（视图+chip 叠加）。
+    pub tag_ids: Option<Vec<i64>>,
+    pub ai_tags: Option<Vec<String>>,
+    pub album_ids: Option<Vec<i64>>,
+    pub person_ids: Option<Vec<i64>>,
     pub sort: Option<String>,
     pub offset: Option<i64>,
     pub limit: Option<i64>,
@@ -608,6 +614,34 @@ fn build_filter_conditions(
             "id IN (SELECT asset_id FROM faces WHERE person_id = ?)".to_string(),
         );
         values.push(Value::from(pid));
+    }
+    // 多值 chips：逐值 AND（同一素材须同时满足每个标签/人物/相簿/AI 标签）
+    if let Some(tag_ids) = &filter.tag_ids {
+        for tag_id in tag_ids.iter().take(64) {
+            conds.push("id IN (SELECT asset_id FROM asset_tags WHERE tag_id = ?)".to_string());
+            values.push(Value::from(*tag_id));
+        }
+    }
+    if let Some(ai_tags) = &filter.ai_tags {
+        for ai_tag in ai_tags.iter().take(64) {
+            let ai_tag = ai_tag.trim();
+            if !ai_tag.is_empty() {
+                conds.push("EXISTS (SELECT 1 FROM json_each(ai_tags) WHERE value = ?)".to_string());
+                values.push(Value::from(ai_tag.to_string()));
+            }
+        }
+    }
+    if let Some(album_ids) = &filter.album_ids {
+        for album_id in album_ids.iter().take(64) {
+            conds.push("id IN (SELECT asset_id FROM album_assets WHERE album_id = ?)".to_string());
+            values.push(Value::from(*album_id));
+        }
+    }
+    if let Some(person_ids) = &filter.person_ids {
+        for pid in person_ids.iter().take(64) {
+            conds.push("id IN (SELECT asset_id FROM faces WHERE person_id = ?)".to_string());
+            values.push(Value::from(*pid));
+        }
     }
     if let Some(ids) = &filter.ids {
         if ids.is_empty() {
@@ -4048,6 +4082,101 @@ mod smart_folder_tests {
         let mut expect = vec![ids[0], ids[1]]; expect.sort();
         assert_eq!(smart_ids(&state, "{\"date_from\":\"2026-01-01\",\"date_to\":\"2026-06-15\"}"), expect);
         assert_eq!(smart_ids(&state, "{\"date_from\":\"2026-06-01\"}"), vec![ids[1]]);
+    }
+}
+
+
+#[cfg(test)]
+mod chips_filter_tests {
+    use super::*;
+    use crate::db::{self, NewAsset};
+
+    /// 组合筛选 chips 后端多值字段：tag_ids/ai_tags/album_ids/person_ids
+    /// 逐值 AND、与单值视图字段叠加、隐藏项不泄漏、全选与列表一致。
+    #[test]
+    fn multi_value_chips_and_semantics_and_hidden_guard() {
+        let dir = std::env::temp_dir().join(format!("picnest-chips-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(dir);
+        db::init_db(&state.db_path).unwrap();
+        let mut conn = db::connect(&state).unwrap();
+        let mk = |name: &str| NewAsset {
+            path: format!("/tmp/{}", name), filename: name.into(), format: "jpg".into(),
+            kind: "image".into(), size: 1, width: 10, height: 10, duration: 0.0,
+            taken_at: Some("2026-05-01T10:00:00".into()), mtime: 1, sha256: None, phash: None,
+            exif_json: "{}".into(), lat: None, lon: None,
+        };
+        let ids = db::insert_assets_batch(&mut conn, &[mk("a.jpg"), mk("b.jpg"), mk("c.jpg"), mk("d.jpg")]).unwrap();
+        // 标签 t1: a,b,c；t2: a,b。AI 风景: a,b；美食: a。收藏: a,c。隐藏: d（带全部标记也不得泄漏）
+        for name in ["t1", "t2"] {
+            conn.execute("INSERT INTO tags (name, color) VALUES (?1,'#007AFF')", params![name]).unwrap();
+        }
+        let (t1, t2): (i64, i64) = (1, 2);
+        for (asset, tag) in [(ids[0], t1), (ids[1], t1), (ids[2], t1), (ids[3], t1), (ids[0], t2), (ids[1], t2), (ids[3], t2)] {
+            conn.execute("INSERT INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)", params![asset, tag]).unwrap();
+        }
+        conn.execute("UPDATE assets SET ai_tags='[\"风景\",\"美食\"]', favorite=1 WHERE id=?1", params![ids[0]]).unwrap();
+        conn.execute("UPDATE assets SET ai_tags='[\"风景\"]' WHERE id=?1", params![ids[1]]).unwrap();
+        conn.execute("UPDATE assets SET favorite=1 WHERE id=?1", params![ids[2]]).unwrap();
+        conn.execute("UPDATE assets SET ai_tags='[\"风景\",\"美食\"]', favorite=1, hidden=1 WHERE id=?1", params![ids[3]]).unwrap();
+        // 人物 p1: a,b；p2: a。相簿 al1: a,b,c；al2: a
+        conn.execute("INSERT INTO persons (name) VALUES ('甲')", []).unwrap();
+        conn.execute("INSERT INTO persons (name) VALUES ('乙')", []).unwrap();
+        for (asset, person) in [(ids[0], 1i64), (ids[1], 1), (ids[3], 1), (ids[0], 2)] {
+            conn.execute(
+                "INSERT INTO faces (asset_id, person_id, bbox, confidence) VALUES (?1, ?2, '[]', 0.9)",
+                params![asset, person],
+            ).unwrap();
+        }
+        drop(conn);
+        let al1 = create_album_impl(&state, "相簿一".into()).unwrap().id;
+        let al2 = create_album_impl(&state, "相簿二".into()).unwrap().id;
+        add_to_album_impl(&state, al1, vec![ids[0], ids[1], ids[2]]).unwrap();
+        add_to_album_impl(&state, al2, vec![ids[0]]).unwrap();
+
+        let run = |filter: AssetFilter| -> Vec<i64> {
+            let out = list_assets_impl(&state, AssetFilter { limit: Some(1000), ..filter.clone() }, 1000).unwrap();
+            let mut got: Vec<i64> = out.items.iter().map(|a| a.id).collect();
+            got.sort();
+            // 全选路径与列表同口径
+            let mut all_ids = list_asset_ids_impl(&state, AssetFilter { limit: Some(1000), ..filter.clone() }).unwrap();
+            all_ids.sort();
+            assert_eq!(got, all_ids, "list_asset_ids 与 list_assets 不一致");
+            got
+        };
+        // 单 chip
+        assert_eq!(run(AssetFilter { tag_ids: Some(vec![t1]), ..Default::default() }), vec![ids[0], ids[1], ids[2]]);
+        // 双标签 AND（不是 OR）
+        assert_eq!(run(AssetFilter { tag_ids: Some(vec![t1, t2]), ..Default::default() }), vec![ids[0], ids[1]]);
+        // AI 标签双值 AND + 收藏
+        assert_eq!(
+            run(AssetFilter { ai_tags: Some(vec!["风景".into(), "美食".into()]), favorite: Some(true), ..Default::default() }),
+            vec![ids[0]]
+        );
+        // 人物双值 AND
+        assert_eq!(run(AssetFilter { person_ids: Some(vec![1, 2]), ..Default::default() }), vec![ids[0]]);
+        // 相簿双值 AND
+        assert_eq!(run(AssetFilter { album_ids: Some(vec![al1, al2]), ..Default::default() }), vec![ids[0]]);
+        // 视图单值 + chip 多值叠加（相簿视图内再筛标签）
+        assert_eq!(
+            run(AssetFilter { album_id: Some(al1), tag_ids: Some(vec![t2]), ..Default::default() }),
+            vec![ids[0], ids[1]]
+        );
+        // 全部叠加且隐藏项 d 不泄漏
+        assert_eq!(
+            run(AssetFilter {
+                tag_ids: Some(vec![t1, t2]),
+                ai_tags: Some(vec!["风景".into()]),
+                person_ids: Some(vec![1]),
+                album_ids: Some(vec![al1]),
+                favorite: Some(true),
+                ..Default::default()
+            }),
+            vec![ids[0]]
+        );
+        // 空数组 = 不筛选（前端省略字段，此处防御）
+        assert_eq!(run(AssetFilter { tag_ids: Some(vec![]), ..Default::default() }).len(), 3);
     }
 }
 
