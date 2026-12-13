@@ -1,5 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { formatDuration, thumbUrl, type Asset, type TimeBucket } from "../lib/api";
+import {
+  api,
+  convertFileSrc,
+  formatDate,
+  formatDuration,
+  thumbUrl,
+  type Asset,
+  type TimeBucket,
+} from "../lib/api";
+import { HOVER_DELAY_MS, previewPlacement } from "../lib/hover";
 import { colorMark } from "../lib/color";
 import {
   PrefetchClaimCache,
@@ -90,6 +99,60 @@ export default function VirtualGrid({
   const lastScrollRef = useRef<{ top: number; at: number }>({ top: 0, at: 0 });
   const prefetchCacheRef = useRef(new PrefetchClaimCache(800));
   const prefetchImgsRef = useRef<HTMLImageElement[]>([]);
+  // 悬停大图预览（10c）：单定时器节流，离开/滚动/右键/按下即关闭，
+  // 浮层 pointer-events-none 不干扰选择与右键。
+  const [hover, setHover] = useState<{
+    asset: Asset;
+    left: number;
+    top: number;
+    persons: string[];
+  } | null>(null);
+  const hoverTimerRef = useRef<number | null>(null);
+  const hoverIdRef = useRef<number | null>(null);
+  const personsCacheRef = useRef(new Map<number, string[]>());
+  const [hoverVideoFailed, setHoverVideoFailed] = useState(false);
+  const clearHover = useCallback(() => {
+    if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
+    hoverTimerRef.current = null;
+    hoverIdRef.current = null;
+    setHover(null);
+  }, []);
+  const scheduleHover = useCallback((asset: Asset, el: HTMLElement) => {
+    if (!window.matchMedia?.("(hover: hover)").matches) return;
+    if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
+    hoverIdRef.current = asset.id;
+    const rect = el.getBoundingClientRect();
+    hoverTimerRef.current = window.setTimeout(() => {
+      if (hoverIdRef.current !== asset.id) return;
+      const { left, top } = previewPlacement(
+        rect,
+        { width: window.innerWidth, height: window.innerHeight },
+        { width: 320, height: 372 },
+      );
+      setHoverVideoFailed(false);
+      setHover({ asset, left, top, persons: personsCacheRef.current.get(asset.id) ?? [] });
+      if (!personsCacheRef.current.has(asset.id)) {
+        api
+          .listAssetPersons(asset.id)
+          .then((rows) => {
+            const names = rows
+              .map((r) => r.person_name)
+              .filter((n): n is string => !!n && n.trim().length > 0);
+            personsCacheRef.current.set(asset.id, [...new Set(names)]);
+            setHover((prev) =>
+              prev && prev.asset.id === asset.id
+                ? { ...prev, persons: personsCacheRef.current.get(asset.id) ?? [] }
+                : prev,
+            );
+          })
+          .catch(() => {
+            // 人物信息拉取失败静默：浮层其余信息照常
+            personsCacheRef.current.set(asset.id, []);
+          });
+      }
+    }, HOVER_DELAY_MS);
+  }, []);
+  useEffect(() => clearHover, [clearHover]);
 
   const columns = Math.max(2, Math.floor(containerWidth / targetCell));
   const cell = Math.max(60, (containerWidth - GAP * (columns + 1)) / columns);
@@ -299,6 +362,7 @@ export default function VirtualGrid({
   }, [items, columns, rowHeight]);
 
   const onScroll = useCallback(() => {
+    clearHover();
     const el = containerRef.current;
     if (!el) return;
     const now = performance.now();
@@ -317,7 +381,7 @@ export default function VirtualGrid({
       onLoadMore();
     }
     if (onLoadPrev && canLoadPrevRef.current && el.scrollTop < 400) onLoadPrev();
-  }, [hasMore, loadingMore, onLoadMore, onLoadPrev]);
+  }, [hasMore, loadingMore, onLoadMore, onLoadPrev, clearHover]);
 
   // 时间滚动条：按桶比例定位，拖动/点击跳转。
   // 拖动中数据加载不打断手势：网格保持挂载（App 侧）、跳转去重+节流、
@@ -458,13 +522,24 @@ export default function VirtualGrid({
                   return (
                     <div
                       key={asset.id}
-                      onPointerDown={(e) => onAssetPointerDown?.(asset, e)}
+                      onMouseEnter={(e) => {
+                        if (e.buttons === 0) scheduleHover(asset, e.currentTarget);
+                      }}
+                      onMouseLeave={() => {
+                        if (hoverIdRef.current === asset.id) clearHover();
+                      }}
+                      onPointerDown={(e) => {
+                        clearHover();
+                        onAssetPointerDown?.(asset, e);
+                      }}
                       onClick={(e) => {
+                        clearHover();
                         onFocusIndex?.(row.start + ci);
                         onToggleSelect(asset.id, e.metaKey || e.ctrlKey, e.shiftKey);
                       }}
                       onDoubleClick={() => onOpen(asset)}
                       onContextMenu={(e) => {
+                        clearHover();
                         if (onContextMenu) {
                           e.preventDefault();
                           onContextMenu(asset, e);
@@ -532,6 +607,56 @@ export default function VirtualGrid({
           <p className="py-4 text-center text-xs tabular-nums text-[#86868B]">共 {items.length.toLocaleString()} 项</p>
         )}
       </div>
+
+      {/* 悬停大图预览浮层 */}
+      {hover && (
+        <div
+          className="pointer-events-none fixed z-40 w-[320px] overflow-hidden rounded-2xl bg-white/95 shadow-[0_20px_60px_rgba(0,0,0,0.3)] backdrop-blur-xl"
+          style={{ left: hover.left, top: hover.top }}
+          aria-hidden="true"
+        >
+          <div className="flex aspect-[4/3] items-center justify-center bg-black">
+            {hover.asset.kind === "video" && !hover.asset.missing && !hoverVideoFailed ? (
+              <video
+                src={convertFileSrc(hover.asset.path)}
+                poster={thumbUrl(hover.asset, true) ?? undefined}
+                muted
+                autoPlay
+                loop
+                playsInline
+                className="h-full w-full object-contain"
+                onError={() => setHoverVideoFailed(true)}
+              />
+            ) : thumbUrl(hover.asset, true) ? (
+              <img
+                src={thumbUrl(hover.asset, true) as string}
+                alt=""
+                className="h-full w-full object-contain"
+              />
+            ) : (
+              <span className="text-white/50">
+                {hover.asset.kind === "video" ? <IconVideo size={36} /> : <IconImage size={36} />}
+              </span>
+            )}
+          </div>
+          <div className="space-y-0.5 px-3.5 py-2.5 text-[13px]">
+            <p className="truncate font-medium">{hover.asset.filename}</p>
+            <p className="text-xs tabular-nums text-[#86868B]">
+              {formatDate(hover.asset.taken_at ?? hover.asset.created_at)}
+              {hover.asset.place_name ? ` · ${hover.asset.place_name}` : ""}
+              {hover.asset.kind === "video" ? ` · ${formatDuration(hover.asset.duration)}` : ""}
+              {hover.asset.rating > 0 ? ` · ${hover.asset.rating} 星` : ""}
+              {hover.asset.favorite ? " · 已收藏" : ""}
+            </p>
+            {hover.persons.length > 0 && (
+              <p className="truncate text-xs text-[#86868B]">人物：{hover.persons.join("、")}</p>
+            )}
+            {hover.asset.caption && (
+              <p className="line-clamp-2 text-xs leading-5 text-[#86868B]">{hover.asset.caption}</p>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* 右侧时间滚动条 */}
       {groupByMonth && buckets.length > 1 && (
