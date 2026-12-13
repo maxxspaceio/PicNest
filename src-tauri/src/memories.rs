@@ -100,13 +100,17 @@ pub fn list_memories_impl(state: &AppState) -> Result<MemoriesOut, String> {
         rows.flatten().collect()
     };
     let rows: Vec<Row> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, COALESCE(taken_at, created_at), lat, lon, favorite, rating, width, height \
+        // INDEXED BY 覆盖索引免逐行回表；索引缺失的极旧库回退无提示
+        let hinted = "SELECT id, COALESCE(taken_at, created_at), lat, lon, favorite, rating, width, height \
+                 FROM assets INDEXED BY idx_assets_memories WHERE deleted_at IS NULL AND hidden = 0 \
+                 ORDER BY COALESCE(taken_at, created_at) ASC, id ASC";
+        let plain = "SELECT id, COALESCE(taken_at, created_at), lat, lon, favorite, rating, width, height \
                  FROM assets WHERE deleted_at IS NULL AND hidden = 0 \
-                 ORDER BY COALESCE(taken_at, created_at) ASC, id ASC",
-            )
-            .map_err(|e| e.to_string())?;
+                 ORDER BY COALESCE(taken_at, created_at) ASC, id ASC";
+        let mut stmt = match conn.prepare(hinted) {
+            Ok(stmt) => stmt,
+            Err(_) => conn.prepare(plain).map_err(|e| e.to_string())?,
+        };
         let mapped = stmt
             .query_map([], |r| {
                 let taken: String = r.get(1)?;

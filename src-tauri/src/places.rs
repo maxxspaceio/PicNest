@@ -165,13 +165,17 @@ pub fn list_places_impl(state: &AppState) -> Result<Vec<Place>, String> {
     let conn = db::connect(state).map_err(|e| e.to_string())?;
     backfill_gps(&conn);
     // 隐藏/已删除不计入；封面优先收藏/高评分（与回忆精选同口径）
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, lat, lon FROM assets \
+    // INDEXED BY GPS 部分索引：无 GPS 库直接空扫，不逐行查 lat/lon
+    let hinted = "SELECT id, lat, lon FROM assets INDEXED BY idx_assets_gps \
              WHERE deleted_at IS NULL AND hidden = 0 AND lat IS NOT NULL AND lon IS NOT NULL \
-             ORDER BY favorite DESC, rating DESC, id ASC",
-        )
-        .map_err(|e| e.to_string())?;
+             ORDER BY favorite DESC, rating DESC, id ASC";
+    let plain = "SELECT id, lat, lon FROM assets \
+             WHERE deleted_at IS NULL AND hidden = 0 AND lat IS NOT NULL AND lon IS NOT NULL \
+             ORDER BY favorite DESC, rating DESC, id ASC";
+    let mut stmt = match conn.prepare(hinted) {
+        Ok(stmt) => stmt,
+        Err(_) => conn.prepare(plain).map_err(|e| e.to_string())?,
+    };
     let rows = stmt
         .query_map([], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?))

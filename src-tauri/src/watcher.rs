@@ -125,6 +125,9 @@ fn watcher_loop(state: crate::AppState) {
                 }
             }
         }
+        // 监听已建立、事件在 channel 排队不丢失；对账（30000 条增量
+        // 约 0.5-0.9s CPU）延迟 3 秒，不与首屏查询抢 CPU。
+        std::thread::sleep(Duration::from_secs(3));
         reconcile_and_log(&state);
         let mut next_refresh = Instant::now() + Duration::from_secs(FOLDER_REFRESH_SECS);
         loop {

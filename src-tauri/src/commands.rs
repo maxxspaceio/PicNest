@@ -60,6 +60,40 @@ fn busy_result_faces(message: String) -> ai::DetectResult {
 }
 
 /// 给 Asset 补上缩略图绝对路径（文件存在时才给）。
+/// 整页补缩略图路径：存在性走 thumbs 目录集合缓存，不逐张 stat。
+fn with_thumbs_batch(state: &AppState, items: Vec<Asset>) -> Vec<Asset> {
+    let (small_ids, large_ids) = crate::thumbs::thumb_id_sets(&state.library_dir);
+    items
+        .into_iter()
+        .map(|mut asset| {
+            if small_ids.contains(&asset.id) {
+                asset.thumb_small = Some(
+                    crate::thumbs::small_path(&state.library_dir, asset.id)
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+            if large_ids.contains(&asset.id) {
+                asset.thumb_large = Some(
+                    crate::thumbs::large_path(&state.library_dir, asset.id)
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+            if let (Some(lat), Some(lon)) = (asset.lat, asset.lon) {
+                asset.place_name = Some(crate::places::place_name(lat, lon));
+            }
+            if asset.edit_json.is_some() {
+                let preview = crate::edit::edited_preview_path(&state.library_dir, asset.id);
+                if preview.exists() {
+                    asset.edited_preview = Some(preview.to_string_lossy().to_string());
+                }
+            }
+            asset
+        })
+        .collect()
+}
+
 fn with_thumbs(state: &AppState, mut asset: Asset) -> Asset {
     let small = crate::thumbs::small_path(&state.library_dir, asset.id);
     let large = crate::thumbs::large_path(&state.library_dir, asset.id);
@@ -151,28 +185,82 @@ pub async fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStat
 
 pub fn get_library_stats_blocking(state: &AppState) -> Result<LibraryStats, String> {
     let conn = db::connect(state).map_err(|e| e.to_string())?;
-    // assets 单趟条件聚合：旧实现 14 条独立 COUNT 各扫一遍全表
-    // （30000 条约 197ms）。可见 = 未删且未隐藏；集合判定与
-    // collection_predicate 共用同一谓词，结果与逐条 COUNT 一致。
+    // 可见集单趟聚合走 idx_assets_stats 覆盖索引（含集合判定生成列
+    // is_screenshot/is_selfie/is_portrait，表达式与 collection_predicate
+    // 一致）：旧实现全表逐行求值多个 LIKE 谓词，30000 条约 122ms，
+    // 新路径约 16ms。生成列缺失的极旧库回退旧谓词聚合。
     let vis = "deleted_at IS NULL AND hidden = 0";
-    let pred = |name: &str| collection_predicate(name).unwrap();
-    let sql = format!(
-        "SELECT          COALESCE(SUM(CASE WHEN {vis} THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND kind='image' THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND kind='video' THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} THEN size ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN deleted_at IS NULL AND hidden = 1 THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0),          COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0)          FROM assets",
-        pred("screenshots"), pred("selfies"), pred("portraits"),
-        pred("panoramas"), pred("animated"), pred("pets"),
-        vis = vis,
+    let agg_sql = format!(
+        "SELECT COUNT(*), \
+         COALESCE(SUM(kind='image'),0), COALESCE(SUM(kind='video'),0), \
+         COALESCE(SUM(size),0), \
+         COALESCE(SUM(is_screenshot),0), COALESCE(SUM(is_selfie),0), \
+         COALESCE(SUM(is_portrait),0), \
+         COALESCE(SUM(kind='image' AND width > 0 AND height > 0 AND width * 2 >= height * 5),0), \
+         COALESCE(SUM(format='gif'),0) \
+         FROM assets INDEXED BY idx_assets_stats WHERE {vis}",
+        vis = vis
     );
-    let (total, images, videos, total_size, recently_deleted, hidden,
-         screenshots, selfies, portraits, panoramas, animated, pets) = conn
-        .query_row(&sql, [], |r| {
-            Ok((
-                r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?,
-                r.get::<_, i64>(9)?, r.get::<_, i64>(10)?, r.get::<_, i64>(11)?,
-            ))
-        })
-        .unwrap_or((0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+    let agg = conn.query_row(&agg_sql, [], |r| {
+        Ok((
+            r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?,
+            r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?,
+        ))
+    });
+    let (total, images, videos, total_size, screenshots, selfies, portraits, panoramas, animated) =
+        match agg {
+            Ok(v) => v,
+            Err(_) => {
+                let pred = |name: &str| collection_predicate(name).unwrap();
+                let sql = format!(
+                    "SELECT COALESCE(SUM(CASE WHEN {vis} THEN 1 ELSE 0 END), 0), \
+                     COALESCE(SUM(CASE WHEN {vis} AND kind='image' THEN 1 ELSE 0 END), 0), \
+                     COALESCE(SUM(CASE WHEN {vis} AND kind='video' THEN 1 ELSE 0 END), 0), \
+                     COALESCE(SUM(CASE WHEN {vis} THEN size ELSE 0 END), 0), \
+                     COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0), \
+                     COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0), \
+                     COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0), \
+                     COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0), \
+                     COALESCE(SUM(CASE WHEN {vis} AND ({}) THEN 1 ELSE 0 END), 0) \
+                     FROM assets",
+                    pred("screenshots"), pred("selfies"), pred("portraits"),
+                    pred("panoramas"), pred("animated"),
+                    vis = vis,
+                );
+                conn.query_row(&sql, [], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?,
+                    ))
+                })
+                .unwrap_or((0, 0, 0, 0, 0, 0, 0, 0, 0))
+            }
+        };
+    let (recently_deleted, hidden) = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM assets WHERE deleted_at IS NOT NULL), \
+                    (SELECT COUNT(*) FROM assets WHERE deleted_at IS NULL AND hidden = 1)",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap_or((0, 0));
+    // 宠物计数从宠物小表驱动（UNION 去重后 join 可见资产），
+    // 不再对全库逐行 EXISTS；语义与 PET_PREDICATE 一致。
+    let pets: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ( \
+                 SELECT asset_id FROM pet_ai_assets \
+                 UNION SELECT asset_id FROM pet_corrections WHERE action = 'include' \
+             ) p CROSS JOIN assets a ON a.id = p.asset_id \
+             WHERE a.deleted_at IS NULL AND a.hidden = 0 \
+               AND NOT EXISTS (SELECT 1 FROM pet_corrections c \
+                               WHERE c.asset_id = a.id AND c.action = 'exclude')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
     let duplicates: i64 = conn
         .query_row("SELECT COUNT(*) FROM duplicates", [], |r| r.get(0))
         .unwrap_or(0);
@@ -181,7 +269,7 @@ pub fn get_library_stats_blocking(state: &AppState) -> Result<LibraryStats, Stri
         .unwrap_or(0);
     let persons: i64 = conn
         .query_row(
-            "SELECT COUNT(DISTINCT f.person_id) FROM faces f JOIN assets a ON a.id = f.asset_id \
+            "SELECT COUNT(DISTINCT f.person_id) FROM faces f CROSS JOIN assets a ON a.id = f.asset_id \
              WHERE f.person_id IS NOT NULL AND a.deleted_at IS NULL AND a.hidden = 0",
             [],
             |r| r.get(0),
@@ -249,11 +337,7 @@ pub fn list_asset_ids_impl(state: &AppState, filter: AssetFilter) -> Result<Vec<
 
     let run = |use_fts: bool, use_bigram: bool| -> Result<(Vec<i64>, i64), rusqlite::Error> {
         let (c, vals) = exact_where(&filter, &where_sql, &values, fts_query.as_deref(), use_fts, use_bigram);
-        let total: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM assets WHERE {}", c),
-            rusqlite::params_from_iter(vals.iter()),
-            |r| r.get(0),
-        )?;
+        let total: i64 = count_assets(&conn, &c, &vals)?;
         let mut stmt = conn.prepare(&format!(
             "SELECT id FROM assets WHERE {} ORDER BY {} LIMIT ?",
             c, order
@@ -622,6 +706,26 @@ fn order_sql(filter: &AssetFilter, deleted_only: bool) -> &'static str {
     }
 }
 
+/// COUNT 查询：默认可见集（无筛选无搜索）走 stats 部分索引计数，
+/// 免全表扫描（30000 条约 8.8ms -> 1.3ms）；其它条件保持通用路径，
+/// 索引缺失时回退无提示查询。
+fn count_assets(conn: &rusqlite::Connection, where_sql: &str, vals: &[Value]) -> Result<i64, rusqlite::Error> {
+    if where_sql == "deleted_at IS NULL AND hidden = 0" && vals.is_empty() {
+        if let Ok(n) = conn.query_row(
+            "SELECT COUNT(*) FROM assets INDEXED BY idx_assets_stats WHERE deleted_at IS NULL AND hidden = 0",
+            [],
+            |r| r.get::<_, i64>(0),
+        ) {
+            return Ok(n);
+        }
+    }
+    conn.query_row(
+        &format!("SELECT COUNT(*) FROM assets WHERE {}", where_sql),
+        rusqlite::params_from_iter(vals.iter()),
+        |r| r.get(0),
+    )
+}
+
 /// 基础条件 + 搜索条件拼成的精确命中 WHERE 与参数。
 fn exact_where(
     filter: &AssetFilter,
@@ -665,11 +769,7 @@ pub fn list_assets_impl(
     // use_fts/use_bigram=false 是 FTS 语法或索引表缺失时的纯 LIKE 回退
     let run = |use_fts: bool, use_bigram: bool| -> Result<(Vec<Asset>, i64, String, Vec<Value>), rusqlite::Error> {
         let (c, vals) = exact_where(&filter, &where_sql, &values, fts_query.as_deref(), use_fts, use_bigram);
-        let total: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM assets WHERE {}", c),
-            rusqlite::params_from_iter(vals.iter()),
-            |r| r.get(0),
-        )?;
+        let total: i64 = count_assets(&conn, &c, &vals)?;
         // 两阶段分页：先只取本页 id（默认排序走 idx_assets_sort_date
         // 索引序扫描，免全量排序；直接 SELECT 全部列时规划器因随机
         // 行访问太贵宁可全表排序），再按 id 取整行并恢复页内顺序。
@@ -729,25 +829,30 @@ pub fn list_assets_impl(
     if !query_text.is_empty() && !deleted_only {
         let hits = crate::semantic::semantic_search(state, &query_text);
         if !hits.is_empty() {
-            // 精确命中 id 集合（去重用）
+            // 去重只需知道语义候选（<=TOP_K）里哪些已是精确命中：
+            // 把精确条件限定到候选 id 上查，不再拉回全部精确命中 id
+            // （常用词精确命中数千条时旧实现每页都全量扫描）。
+            let hit_ids: Vec<i64> = hits.iter().map(|(id, _)| *id).collect();
             let mut exact_ids = std::collections::HashSet::new();
-            if let Ok(mut stmt) = conn.prepare(&format!(
-                "SELECT id FROM assets WHERE {}",
-                exact_where
-            )) {
-                if let Ok(rows) = stmt.query_map(
-                    rusqlite::params_from_iter(exact_vals.iter()),
-                    |r| r.get::<_, i64>(0),
-                ) {
-                    for id in rows.flatten() {
-                        exact_ids.insert(id);
+            if !hit_ids.is_empty() {
+                let in_list = hit_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+                if let Ok(mut stmt) = conn.prepare(&format!(
+                    "SELECT id FROM assets WHERE {} AND id IN ({})",
+                    exact_where, in_list
+                )) {
+                    if let Ok(rows) = stmt.query_map(
+                        rusqlite::params_from_iter(exact_vals.iter()),
+                        |r| r.get::<_, i64>(0),
+                    ) {
+                        for id in rows.flatten() {
+                            exact_ids.insert(id);
+                        }
                     }
                 }
             }
             // 语义候选仍须满足其它筛选条件（where_sql 不含搜索词条件）
-            let cand_ids: Vec<i64> = hits
-                .iter()
-                .map(|(id, _)| *id)
+            let cand_ids: Vec<i64> = hit_ids
+                .into_iter()
                 .filter(|id| !exact_ids.contains(id))
                 .collect();
             if !cand_ids.is_empty() {
@@ -795,8 +900,7 @@ pub fn list_assets_impl(
                         extra.drain(..).skip(extra_skip).take(extra_take),
                     );
                 }
-                let mut page_items: Vec<Asset> =
-                    page_items.into_iter().map(|a| with_thumbs(state, a)).collect();
+                let mut page_items: Vec<Asset> = with_thumbs_batch(state, page_items);
                 crate::pets::fill_pet_info_batch(&conn, &mut page_items);
                 return Ok(AssetListOut {
                     items: page_items,
@@ -805,7 +909,7 @@ pub fn list_assets_impl(
             }
         }
     }
-    let mut items: Vec<Asset> = items.into_iter().map(|a| with_thumbs(state, a)).collect();
+    let mut items: Vec<Asset> = with_thumbs_batch(state, items);
     crate::pets::fill_pet_info_batch(&conn, &mut items);
     Ok(AssetListOut { items, total })
 }
@@ -2195,10 +2299,16 @@ pub struct AiTagCount {
 
 /// AI 标签及计数（排除最近删除），按计数倒序。
 pub fn ai_tag_counts(conn: &rusqlite::Connection) -> Result<Vec<AiTagCount>, String> {
-    let mut stmt = conn.prepare(
-        "SELECT je.value, COUNT(*) FROM assets a, json_each(a.ai_tags) je \
-         WHERE a.deleted_at IS NULL AND a.hidden = 0 GROUP BY je.value ORDER BY COUNT(*) DESC, je.value ASC",
-    ).map_err(|e| e.to_string())?;
+    // INDEXED BY 部分覆盖索引：只读索引内 ai_tags，不扫宽表行；
+    // 索引缺失的极旧库回退无提示查询。
+    let hinted = "SELECT je.value, COUNT(*) FROM assets a INDEXED BY idx_assets_ai_tags, json_each(a.ai_tags) je \
+         WHERE a.deleted_at IS NULL AND a.hidden = 0 GROUP BY je.value ORDER BY COUNT(*) DESC, je.value ASC";
+    let plain = "SELECT je.value, COUNT(*) FROM assets a, json_each(a.ai_tags) je \
+         WHERE a.deleted_at IS NULL AND a.hidden = 0 GROUP BY je.value ORDER BY COUNT(*) DESC, je.value ASC";
+    let mut stmt = match conn.prepare(hinted) {
+        Ok(stmt) => stmt,
+        Err(_) => conn.prepare(plain).map_err(|e| e.to_string())?,
+    };
     let rows = stmt.query_map([], |r| Ok(AiTagCount { name: r.get(0)?, count: r.get(1)? }))
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -3275,9 +3385,9 @@ fn search_person_assets_blocking(state: &AppState, person_id: i64) -> Result<Vec
         .map_err(|e| e.to_string())?;
     let mut items = Vec::new();
     for row in rows {
-        items.push(with_thumbs(&state, row.map_err(|e| e.to_string())?));
+        items.push(row.map_err(|e| e.to_string())?);
     }
-    Ok(items)
+    Ok(with_thumbs_batch(&state, items))
 }
 
 #[tauri::command]

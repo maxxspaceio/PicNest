@@ -474,6 +474,54 @@ pub fn scan_folders_ctx(
         }
     };
 
+    // 待处理队列：分类（查库/跳过判定）串行保持语义，process_file
+    // （SHA256+EXIF+pHash 解码）攒批 rayon 并行，结果按候选顺序
+    // 串行应用（计数/警告/入库顺序与串行版一致）。旧实现全串行，
+    // 30000 张 process 段约占导入三成且只用一核。
+    let mut to_process: Vec<(PathBuf, bool)> = Vec::new(); // (path, is_update)
+    let mut process_pool: Option<rayon::ThreadPool> = None;
+    macro_rules! flush_process {
+        () => {{
+            if !to_process.is_empty() {
+                use rayon::prelude::*;
+                if process_pool.is_none() {
+                    process_pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(crate::thumbs::pool_size())
+                        .thread_name(|i| format!("picnest-scan-{}", i))
+                        .build()
+                        .ok();
+                }
+                let queue = std::mem::take(&mut to_process);
+                let results: Vec<Result<(NewAsset, Option<String>), String>> =
+                    match &process_pool {
+                        Some(pool) if queue.len() > 1 => pool.install(|| {
+                            queue.par_iter().map(|(path, _)| process_file(path)).collect()
+                        }),
+                        _ => queue.iter().map(|(path, _)| process_file(path)).collect(),
+                    };
+                for ((_, is_update), result) in queue.iter().zip(results) {
+                    match result {
+                        Ok((asset, warning)) => {
+                            if let Some(w) = warning {
+                                outcome.errors.push(w);
+                            }
+                            if *is_update {
+                                outcome.updated += 1;
+                            } else {
+                                outcome.added += 1;
+                            }
+                            batch.push(asset);
+                            if batch.len() >= 500 {
+                                flush(&mut conn, &mut batch, &mut outcome, &mut thumb_jobs);
+                            }
+                        }
+                        Err(e) => outcome.errors.push(e),
+                    }
+                }
+            }
+        }};
+    }
+
     for path in &candidates {
         if ctx.checkpoint() {
             outcome.cancelled = true;
@@ -481,6 +529,12 @@ pub fn scan_folders_ctx(
         }
         outcome.scanned += 1;
         let path_str = path.to_string_lossy().to_string();
+        // 重叠根目录的重复路径：先把队列处理入库，第二次出现才能
+        // 经 get_existing 看到本轮状态（保持旧语义：计 skipped）
+        if processed_paths.contains(&path_str) {
+            flush_process!();
+            flush(&mut conn, &mut batch, &mut outcome, &mut thumb_jobs);
+        }
         let existing_lookup = if processed_paths.contains(&path_str) {
             db::get_existing(&conn, &path_str)
         } else {
@@ -570,29 +624,14 @@ pub fn scan_folders_ctx(
                     }
                     continue;
                 }
-                // 改动过：重新处理，记为 updated
-                match process_file(path) {
-                    Ok((asset, warning)) => {
-                        if let Some(w) = warning {
-                            outcome.errors.push(w);
-                        }
-                        outcome.updated += 1;
-                        batch.push(asset);
-                    }
-                    Err(e) => outcome.errors.push(e),
-                }
+                // 改动过：入队并行处理，记为 updated
+                to_process.push((path.clone(), true));
             }
-            Ok(None) => match process_file(path) {
-                Ok((asset, warning)) => {
-                    if let Some(w) = warning {
-                        outcome.errors.push(w);
-                    }
-                    outcome.added += 1;
-                    batch.push(asset);
-                }
-                Err(e) => outcome.errors.push(e),
-            },
+            Ok(None) => to_process.push((path.clone(), false)),
             Err(e) => outcome.errors.push(format!("查询 {} 失败: {}", path_str, e)),
+        }
+        if to_process.len() >= 256 {
+            flush_process!();
         }
         if batch.len() >= 500 {
             flush(&mut conn, &mut batch, &mut outcome, &mut thumb_jobs);
@@ -609,6 +648,9 @@ pub fn scan_folders_ctx(
             ctx.report(outcome.scanned, candidates.len() as u64, "导入");
         }
     }
+    // 已分类入队的候选即使取消也处理完（与旧串行版「已扫描的
+    // 已入库保留」一致）；未分类的候选不处理。
+    flush_process!();
     flush(&mut conn, &mut batch, &mut outcome, &mut thumb_jobs);
     // 取消时已扫部分的状态回写也提交（与旧逐行提交语义一致）
     flush_pending(&conn, &mut pending_missing_clear, &mut pending_orientation_checked);

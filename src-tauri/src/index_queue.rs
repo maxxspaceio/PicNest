@@ -287,6 +287,18 @@ pub fn run_queue_once(state: &AppState) -> String {
     }
 }
 
+/// 延迟入队（启动用）：首屏渲染/首屏查询先行，后台索引晚几秒
+/// 再抢 CPU；期间手动入队/导入完成入队照常立即跑（合并为一轮）。
+pub fn enqueue_delayed(state: AppState, delay: std::time::Duration) {
+    std::thread::Builder::new()
+        .name("picnest-index-queue-delay".into())
+        .spawn(move || {
+            std::thread::sleep(delay);
+            enqueue(state);
+        })
+        .ok();
+}
+
 /// 入队：已有 worker 在跑时只标记再跑一轮，不重复开线程。
 /// 传 AppState 克隆（共享进度/任务注册表），不再按 library_dir 新建。
 pub fn enqueue(state: AppState) {

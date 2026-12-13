@@ -176,8 +176,8 @@ const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
-PRAGMA cache_size = -262144;
-PRAGMA mmap_size = 268435456;
+PRAGMA cache_size = -65536;
+PRAGMA mmap_size = 134217728;
 
 CREATE TABLE IF NOT EXISTS assets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -412,12 +412,36 @@ pub fn search_bigram_match(query: &str) -> Option<String> {
     Some(parts.join(" AND "))
 }
 
+/// 当前 schema 版本（PRAGMA user_version）。每次 migrate 新增
+/// 列/索引/触发器必须 +1，否则已有库走快速路径跳过迁移。
+const SCHEMA_VERSION: i64 = 3;
+
 /// 建库（幂等）：建表 + FTS5 + 触发器 + 索引。
+/// 已有库且 user_version 已达当前版本时走快速路径：旧实现每次启动
+/// 全量跑 migrate（多轮 table_info、DROP/CREATE 触发器写 WAL、
+/// FTS 与 assets 双 COUNT），30000 条库实测约 69ms 且每次启动写库；
+/// 快速路径只读 user_version + 表存在性，约 1ms 内。
 pub fn init_db(db_path: &Path) -> SqlResult<()> {
     if let Some(parent) = db_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let conn = Connection::open(db_path)?;
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    if version >= SCHEMA_VERSION {
+        let has_assets: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='assets')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n != 0)
+            .unwrap_or(false);
+        if has_assets {
+            return Ok(());
+        }
+    }
     conn.execute_batch(SCHEMA)?;
     migrate(&conn)?;
     Ok(())
@@ -425,7 +449,7 @@ pub fn init_db(db_path: &Path) -> SqlResult<()> {
 
 /// 旧库迁移（幂等）：assets.deleted_at 列不存在时补上，不动已有数据。
 pub fn migrate(conn: &Connection) -> SqlResult<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(assets)")?;
+    let mut stmt = conn.prepare("PRAGMA table_xinfo(assets)")?;
     let cols: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .filter_map(|r| r.ok())
@@ -496,7 +520,7 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
     }
     // 补列后刷新列清单，has_col 才能看到刚加的 caption/ocr_text 等
     let cols: Vec<String> = {
-        let mut stmt = conn.prepare("PRAGMA table_info(assets)")?;
+        let mut stmt = conn.prepare("PRAGMA table_xinfo(assets)")?;
         let cols = stmt.query_map([], |r| r.get::<_, String>(1))?.filter_map(|r| r.ok()).collect();
         cols
     };
@@ -626,6 +650,84 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
         }
         tx.commit()?;
     }
+    // 集合判定生成列（VIRTUAL + 索引物化）：截屏/自拍/人像谓词含
+    // filename/path/exif 多个 LIKE，库统计每次全表逐行求值
+    // （30000 条约 70-96ms）；生成列表达式与 commands::
+    // collection_predicate 逐字一致，写入时求值一次，统计改走
+    // 覆盖索引 SUM。ALTER 只能加 VIRTUAL 列，索引负责物化。
+    let collection_cols_ready = ["kind", "filename", "path", "format", "exif", "width", "height"]
+        .iter()
+        .all(|c| has_col(c));
+    if collection_cols_ready {
+        for (col, pred) in [
+            ("is_screenshot", "kind='image' AND (lower(filename) LIKE 'screenshot%' OR filename LIKE '截屏%' OR filename LIKE '屏幕截图%' OR lower(path) LIKE '%screenshot%' OR path LIKE '%截屏%' OR (format='png' AND exif NOT LIKE '%\"Make\"%' AND width >= 720 AND height >= 720))"),
+            ("is_selfie", "kind='image' AND (lower(exif) LIKE '%front%' OR exif LIKE '%前置%' OR lower(exif) LIKE '%truedepth%')"),
+            ("is_portrait", "kind='image' AND (lower(exif) LIKE '%portrait%' OR exif LIKE '%人像%')"),
+        ] {
+            if !has_col(col) {
+                conn.execute(
+                    &format!(
+                        "ALTER TABLE assets ADD COLUMN {} INTEGER GENERATED ALWAYS AS (CASE WHEN {} THEN 1 ELSE 0 END) VIRTUAL",
+                        col, pred
+                    ),
+                    [],
+                )?;
+            }
+        }
+    }
+    // 性能索引（新索引需 ANALYZE 后规划器才肯用，见下方）：
+    // - stats 部分覆盖索引：库统计单趟聚合 + 默认分页 COUNT。
+    //   部分索引（WHERE 可见）而非 (hidden,deleted_at) 前导：后者会
+    //   被规划器误选去跑分页 id 查询并加临时排序；统计查询用
+    //   INDEXED BY 明确指定（规划器对低基数 hidden 等值估算失真）。
+    // - ai_tags 部分覆盖索引：AI 标签计数只读索引内 ai_tags 文本
+    // - month 表达式部分索引：时间桶 GROUP BY 走索引序免临时 B 树
+    // - gps 未查部分索引：backfill_gps 每次启动/刷新只查未查子集
+    let perf_indexes: Vec<(&str, String)> = {
+        let mut v: Vec<(&str, String)> = Vec::new();
+        if collection_cols_ready && has_col("hidden") {
+            v.push((
+                "idx_assets_stats",
+                "CREATE INDEX IF NOT EXISTS idx_assets_stats ON assets(kind, size, format, width, height, is_screenshot, is_selfie, is_portrait) WHERE deleted_at IS NULL AND hidden = 0".to_string(),
+            ));
+        }
+        if has_col("ai_tags") && has_col("hidden") {
+            v.push((
+                "idx_assets_ai_tags",
+                "CREATE INDEX IF NOT EXISTS idx_assets_ai_tags ON assets(ai_tags) WHERE deleted_at IS NULL AND hidden = 0".to_string(),
+            ));
+        }
+        if has_col("taken_at") && has_col("created_at") && has_col("hidden") {
+            v.push((
+                "idx_assets_month",
+                "CREATE INDEX IF NOT EXISTS idx_assets_month ON assets(substr(COALESCE(taken_at, created_at), 1, 7)) WHERE deleted_at IS NULL AND hidden = 0".to_string(),
+            ));
+        }
+        if has_col("taken_at") && has_col("created_at") && has_col("lat") {
+            v.push((
+                "idx_assets_memories",
+                "CREATE INDEX IF NOT EXISTS idx_assets_memories ON assets(COALESCE(taken_at, created_at), id, lat, lon, favorite, rating, width, height) WHERE deleted_at IS NULL AND hidden = 0".to_string(),
+            ));
+            v.push((
+                "idx_assets_gps",
+                "CREATE INDEX IF NOT EXISTS idx_assets_gps ON assets(favorite DESC, rating DESC, id, lat, lon) WHERE deleted_at IS NULL AND hidden = 0 AND lat IS NOT NULL AND lon IS NOT NULL".to_string(),
+            ));
+        }
+        if has_col("gps_checked") && has_col("kind") {
+            v.push((
+                "idx_assets_gps_unchecked",
+                "CREATE INDEX IF NOT EXISTS idx_assets_gps_unchecked ON assets(id) WHERE gps_checked = 0 AND kind = 'image' AND deleted_at IS NULL".to_string(),
+            ));
+        }
+        v
+    };
+    let mut created_perf_index = false;
+    for (name, sql) in &perf_indexes {
+        if !table_exists(name) {
+            created_perf_index = true;
+        }
+        conn.execute(sql, [])?;
+    }
     // 排序索引需要统计信息才会被规划器选用：无 ANALYZE 时规划器
     // 高估 idx_assets_hidden 选择性，宁可全表排序（30000 条中页
     // 实测 35.6ms vs 走索引 0.7ms）。仅当 stat1 缺排序索引记录时
@@ -639,7 +741,7 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
         )
         .map(|n| n > 0)
         .unwrap_or(false);
-    if !has_sort_stat {
+    if !has_sort_stat || created_perf_index {
         let _ = conn.execute_batch("ANALYZE");
     }
     // 旧库 FTS 回填：外部内容 FTS 只靠触发器同步新写入，已有行需 rebuild
@@ -648,15 +750,17 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
     if asset_count != fts_count {
         let _ = conn.execute("INSERT INTO assets_fts(assets_fts) VALUES('rebuild')", []);
     }
+    conn.execute_batch(&format!("PRAGMA user_version = {}", SCHEMA_VERSION))?;
     Ok(())
 }
 
 /// 每次命令调用新建一个连接（WAL 下多连接安全；Connection 本身不是 Sync）。
-/// 连接级 PRAGMA：cache_size -262144 = 256MB 页缓存上限（按需分配，
-/// 非预分配；默认仅 2MB，30000 条库搜索/分页反复读页），mmap 256MB。
+/// 连接级 PRAGMA：cache_size -65536 = 64MB 页缓存上限（按需分配，
+/// 非预分配；默认仅 2MB。旧值 256MB/连接在多连接并发时 RSS 叠加，
+/// 30000 条库热索引远小于 64MB，分页/搜索实测无回退），mmap 128MB。
 const CONN_PRAGMAS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; \
     PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; \
-    PRAGMA cache_size = -262144; PRAGMA mmap_size = 268435456;";
+    PRAGMA cache_size = -65536; PRAGMA mmap_size = 134217728;";
 
 pub fn connect(state: &AppState) -> SqlResult<Connection> {
     let conn = Connection::open(&state.db_path)?;
@@ -1026,7 +1130,63 @@ mod tests {
         assert!(!plan_text.contains("TEMP B-TREE"), "plan: {}", plan_text);
         // 连接级页缓存已放大
         let cache: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
-        assert_eq!(cache, -262144);
+        assert_eq!(cache, -65536);
+    }
+
+    #[test]
+    fn collection_generated_columns_match_predicates_and_init_fast_path() {
+        let (mut conn, path) = temp_db("gen-cols");
+        let mut mk = |i: i64, filename: &str, format: &str, exif: &str, w: i64, h: i64| {
+            let mut a = sample_asset(i);
+            a.path = format!("/photos/{}", filename);
+            a.filename = filename.to_string();
+            a.format = format.to_string();
+            a.exif_json = exif.to_string();
+            a.width = w;
+            a.height = h;
+            a
+        };
+        let assets = vec![
+            mk(1, "Screenshot_2026.png", "png", "{}", 1080, 2400),
+            mk(2, "截屏2026.png", "png", "{}", 800, 600),
+            mk(3, "IMG_0001.png", "png", "{}", 1920, 1080), // png 无 Make 大图 -> 截屏
+            mk(4, "IMG_0002.png", "png", "{\"Make\":\"Canon\"}", 1920, 1080),
+            mk(5, "IMG_0003.jpg", "jpg", "{\"Lens\":\"front camera\"}", 100, 100),
+            mk(6, "IMG_0004.jpg", "jpg", "{\"Mode\":\"portrait\"}", 100, 100),
+            mk(7, "IMG_0005.jpg", "jpg", "{\"Make\":\"Canon\"}", 100, 100),
+        ];
+        insert_assets_batch(&mut conn, &assets).unwrap();
+        let rows: Vec<(i64, i64, i64)> = {
+            let mut stmt = conn
+                .prepare("SELECT is_screenshot, is_selfie, is_portrait FROM assets ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            rows,
+            vec![
+                (1, 0, 0), (1, 0, 0), (1, 0, 0), (0, 0, 0),
+                (0, 1, 0), (0, 0, 1), (0, 0, 0),
+            ]
+        );
+        // user_version 已写入；再次 init_db 走快速路径且不丢数据
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        drop(conn);
+        init_db(&path).unwrap();
+        let conn = connect_path(&path).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 7);
+        // 性能索引存在
+        for idx in ["idx_assets_stats", "idx_assets_ai_tags", "idx_assets_month", "idx_assets_gps_unchecked"] {
+            let n: i64 = conn
+                .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = ?1", params![idx], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "missing index {}", idx);
+        }
     }
 
     #[test]

@@ -353,30 +353,38 @@ export default function App() {
     [loadWindow],
   );
 
+  // 侧栏次要计数（AI 标签/地点/回忆）：30000 条库后端合计约 160ms，
+  // 不进首屏关键路径，空闲时再拉；操作后 refreshAll 会一并刷新。
+  const refreshSecondary = useCallback(async () => {
+    const [at, pl, me] = await Promise.all([
+      api.listAiTags().catch(() => [] as AiTagCount[]),
+      api.listPlaces().catch(() => null),
+      api.listMemories().catch(() => null),
+    ]);
+    setAiTags(at);
+    if (pl) setPlacesCount(pl.length);
+    if (me) setMemoriesCount(me.memories.length);
+  }, []);
+
   const refreshAll = useCallback(async () => {
     try {
-      const [s, t, sf, fo, at, al, pl, me] = await Promise.all([
+      const [s, t, sf, fo, al] = await Promise.all([
         api.getLibraryStats(),
         api.listTags(),
         api.listSmartFolders(),
         api.getFolders(),
-        api.listAiTags().catch(() => [] as AiTagCount[]),
         api.listAlbums().catch(() => [] as Album[]),
-        api.listPlaces().catch(() => null),
-        api.listMemories().catch(() => null),
       ]);
-      if (pl) setPlacesCount(pl.length);
-      if (me) setMemoriesCount(me.memories.length);
       setAlbums(al);
       setStats(s);
       setTags(t);
-      setAiTags(at);
       setSmartFolders(sf);
       setFolders(fo);
     } catch (e) {
       setError(`加载库信息失败：${String(e)}`);
     }
-  }, []);
+    void refreshSecondary();
+  }, [refreshSecondary]);
 
   // initial load + reload when view / filters change（回顶部）
   useEffect(() => {
@@ -388,8 +396,20 @@ export default function App() {
     void loadPage(0, false);
   }, [loadPage]);
 
+  // 首屏：网格 loadPage 先行，侧栏统计等首帧后空闲再拉，
+  // 避免 8 路后端查询与首屏分页抢 CPU（30000 条库统计约 122ms）。
   useEffect(() => {
-    refreshAll();
+    const ric = (window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    }).requestIdleCallback;
+    if (ric) {
+      const id = ric(() => void refreshAll(), { timeout: 800 });
+      return () =>
+        (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(() => void refreshAll(), 50);
+    return () => window.clearTimeout(timer);
   }, [refreshAll]);
 
   useEffect(() => {

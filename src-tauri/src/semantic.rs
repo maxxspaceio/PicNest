@@ -644,17 +644,37 @@ let text_emb = match with_engine(state, |engine| encode_text_cached(engine, quer
 Ok(v) => v,
 Err(e) => { eprintln!("[semantic] encode_text: {}", e); return Vec::new(); }
 };
+// 点积多累加器展开（ILP/自动向量化友好）；先阈值过滤再部分选择
+// top-k，避免对全部 30000 条全排序（旧实现排序占向量段约三成）。
+let dot = |emb: &[f32]| -> f32 {
+let mut acc = [0f32; 4];
+let mut chunks = emb.chunks_exact(4);
+let mut qchunks = text_emb.chunks_exact(4);
+for (a, b) in (&mut chunks).zip(&mut qchunks) {
+acc[0] += a[0] * b[0];
+acc[1] += a[1] * b[1];
+acc[2] += a[2] * b[2];
+acc[3] += a[3] * b[3];
+}
+let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+for (a, b) in chunks.remainder().iter().zip(qchunks.remainder().iter()) {
+sum += a * b;
+}
+sum
+};
 let mut scored: Vec<(i64, f32)> = embeddings
 .iter()
 .filter(|(_, emb)| emb.len() == text_emb.len())
-.map(|(id, emb)| {
-let dot: f32 = emb.iter().zip(text_emb.iter()).map(|(a, b)| a * b).sum();
-(*id, dot)
-})
+.map(|(id, emb)| (*id, dot(emb)))
+.filter(|(_, score)| *score >= SEMANTIC_MIN_SCORE)
 .collect();
-scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-scored.retain(|(_, s)| *s >= SEMANTIC_MIN_SCORE);
+if scored.len() > SEMANTIC_TOP_K {
+scored.select_nth_unstable_by(SEMANTIC_TOP_K - 1, |a, b| {
+b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+});
 scored.truncate(SEMANTIC_TOP_K);
+}
+scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 scored
 }
 

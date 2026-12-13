@@ -184,8 +184,9 @@ pub fn run() {
             // 文件监听失败不崩溃：watcher 内部自行吞错并重试。
             // 传 AppState 克隆（共享进度/任务注册表），不再各建一份。
             watcher::start_watcher(state.clone());
-            // 启动后自动补跑未完成的索引（模型未下载的任务会跳过并说明）
-            index_queue::enqueue(state.clone());
+            // 启动后自动补跑未完成的索引（模型未下载的任务会跳过并说明）；
+            // 延迟 4 秒让首屏先渲染，不与首屏查询抢 CPU。
+            index_queue::enqueue_delayed(state.clone(), std::time::Duration::from_secs(4));
             app.manage(state);
             Ok(())
         })
