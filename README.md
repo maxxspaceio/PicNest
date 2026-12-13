@@ -37,6 +37,13 @@ Eagle 风格的开源照片 / 视频管理桌面应用：本地优先、不复�
 - [x] 库导入导出 / 备份恢复：导出 `library.db` + `metadata.json`
 - [x] 自定义 AI 标签词表（见上）
 
+### UI/UX（loop 第3阶段，已实现）
+- [x] 搜索建议：输入出人物/地点/手动标签/AI 标签/相簿/收藏/类型/评分/时间预设建议（键盘 ↑↓+回车，Esc 关闭）；组合筛选 chips 可叠加可移除（后端多值 AND），与搜索/语义/集合视图正确组合，无结果给清除引导
+- [x] 拖放归类：网格照片（多选集）指针拖拽到侧栏相簿/标签（落点高亮、撤销 toast）；文件夹/图片视频拖进窗口导入（分类确认后走统一导入路径）。拖出到资源管理器无可靠 Tauri API，不做
+- [x] 悬停预览：网格悬停约 0.5s 大图浮层（日期/地点/人物/说明），视频悬停静音预览，失败回封面
+- [x] 空库三步引导与各集合空状态规则说明；深色模式（浅/深/跟随系统，持久化）；窗口大小/位置/最大化与侧栏宽度记忆；焦点可见与主要控件 aria-label
+- [x] 正式图标：主色 `#4F46E5`，照片卡+巢单视觉中心，SVG 源在 `assets/icon.svg`，全尺寸 PNG/ICO/ICNS
+
 ## 诚实说明：AI 模型状态
 
 - **ort（ONNX Runtime）已真实接入**（`src-tauri/src/ai.rs`：`ort::init()` → `Session` → `run` → `try_extract_tensor`），不是假随机分类。
@@ -59,7 +66,7 @@ picnest-app/
   src-tauri/
     src/                  Rust 后端：lib.rs main.rs db.rs scanner.rs thumbs.rs
                           hash.rs video.rs ai.rs xmp.rs backup.rs watcher.rs commands.rs
-    Cargo.toml  tauri.conf.json  build.rs  icons/（占位图标，正式版需替换）
+    Cargo.toml  tauri.conf.json  build.rs  icons/（正式图标，源 assets/icon.svg）
   tests/fixtures/         验证素材：65 张测试图 + 4 个测试视频（共 69 个文件）
   src-tauri/tests/verify_flow.rs   端到端集成测试
   CONTRACT.md             前后端契约（命令名 / JSON 字段唯一定义）
@@ -116,7 +123,7 @@ cd .. && pnpm install && pnpm build
 
 - **CLIP / 人脸模型推理未端到端实测**（模型文件未下载；下载 URL 未实际验证）。首次在 Windows 上下载模型后请先对少量图片跑分类/人脸，确认无误再全量跑。
 - **Tauri 打包（`pnpm tauri build` 生成安装包）未跑**；Windows 安装包未验证。请 Maxx 在 Windows 上跑一次 `pnpm tauri build`。
-- **Windows 本机未实测**（以上验证均在 Linux VM 上）；图标为 PIL 生成的占位图标（靛蓝底白 P），正式品牌图标需替换。
+- **Windows 本机未实测**（以上验证均在 Linux VM 上）；图标已换正式版（#4F46E5 照片卡+巢，见 assets/）。
 - 视频去重的中间帧 pHash 已算出但未单独建表；人脸输出解析为启发式，未用真实模型验证。
 - `pnpm --version` 在本机显示异常（12.26.0，实为 npm 版本号串位），不影响构建；以 `pnpm build` 通过为准。
 - `target/`（约 4.8GB）与 `node_modules/`（81MB）不在源码 zip 中，需自行构建。
