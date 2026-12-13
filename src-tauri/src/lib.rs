@@ -225,6 +225,7 @@ pub fn run() {
             commands::list_time_buckets,
             commands::get_asset,
             commands::import_folders,
+            commands::classify_import_paths,
             commands::get_scan_progress,
             commands::list_tags,
             commands::create_tag,

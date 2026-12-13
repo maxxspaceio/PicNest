@@ -51,6 +51,7 @@ export default function VirtualGrid({
   scrollResetToken = 0,
   emptyText = "没有找到素材，试试导入文件夹或调整筛选。",
   emptyAction,
+  onAssetPointerDown,
   badgeText,
 }: {
   items: Asset[];
@@ -74,6 +75,8 @@ export default function VirtualGrid({
   scrollResetToken?: number;
   emptyText?: string;
   emptyAction?: { label: string; onClick: () => void };
+  /** 拖放归类起点（指针拖拽，见 lib/drag.ts 说明）。 */
+  onAssetPointerDown?: (asset: Asset, e: React.PointerEvent) => void;
   badgeText?: (asset: Asset) => string | null;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -455,6 +458,7 @@ export default function VirtualGrid({
                   return (
                     <div
                       key={asset.id}
+                      onPointerDown={(e) => onAssetPointerDown?.(asset, e)}
                       onClick={(e) => {
                         onFocusIndex?.(row.start + ci);
                         onToggleSelect(asset.id, e.metaKey || e.ctrlKey, e.shiftKey);

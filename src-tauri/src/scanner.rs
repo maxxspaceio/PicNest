@@ -336,6 +336,11 @@ pub fn scan_folders_ctx(
     // 导入、watcher 却把该文件夹当已导入继续自动收录）
     let mut newly_registered: Vec<String> = Vec::new();
     for root in paths {
+        // 拖放导入可传单文件：只有目录注册为库文件夹（被 watcher 监听），
+        // 单个图片/视频文件只入库、不注册，避免 folders 表混入文件路径。
+        if !Path::new(root).is_dir() {
+            continue;
+        }
         if let Ok(1) = conn.execute(
             "INSERT OR IGNORE INTO folders (path) VALUES (?1)",
             rusqlite::params![root],
@@ -357,7 +362,13 @@ pub fn scan_folders_ctx(
     for root in paths {
         let root_path = Path::new(root);
         if !root_path.exists() {
-            outcome.errors.push(format!("文件夹不存在: {}", root));
+            outcome.errors.push(format!("路径不存在: {}", root));
+            continue;
+        }
+        if root_path.is_file() && !is_supported(root_path) {
+            outcome
+                .errors
+                .push(format!("不支持的文件类型（只接受图片/视频文件或文件夹）: {}", root));
             continue;
         }
         for entry in WalkDir::new(root_path).follow_links(false) {
@@ -1230,4 +1241,44 @@ mod tests {
         handle.finish("已取消");
     }
 
+    #[test]
+    fn drag_drop_import_single_files_and_unsupported() {
+        // 拖放导入：单图片文件入库但不注册库文件夹；不支持类型报错；
+        // 目录照常注册+递归；混合传入互不影响。
+        let base = std::env::temp_dir()
+            .join(format!("picnest-drag-import-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        make_png(&src.join("in-dir.png"), 200, 30, 30);
+        let single = base.join("single.png");
+        make_png(&single, 30, 200, 30);
+        let doc = base.join("notes.txt");
+        std::fs::write(&doc, b"hello").unwrap();
+        db::init_db(&lib.join("library.db")).unwrap();
+        let state = AppState::new(lib.clone());
+
+        let outcome = scan_folders(&state, &[
+            single.to_string_lossy().to_string(),
+            doc.to_string_lossy().to_string(),
+            src.to_string_lossy().to_string(),
+            base.join("missing-dir").to_string_lossy().to_string(),
+        ]);
+        assert_eq!(outcome.added, 2, "{:?}", outcome);
+        assert_eq!(outcome.errors.len(), 2, "{:?}", outcome.errors);
+        assert!(outcome.errors.iter().any(|e| e.contains("不支持的文件类型")), "{:?}", outcome.errors);
+        assert!(outcome.errors.iter().any(|e| e.contains("路径不存在")), "{:?}", outcome.errors);
+        // folders 表只有目录，没有单文件
+        let conn = db::connect(&state).unwrap();
+        let mut stmt = conn.prepare("SELECT path FROM folders").unwrap();
+        let folders: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        assert_eq!(folders, vec![src.to_string_lossy().to_string()]);
+        // 单文件重复导入走增量跳过，不重复入库
+        let again = scan_folders(&state, &[single.to_string_lossy().to_string()]);
+        assert_eq!(again.added, 0);
+        assert_eq!(again.skipped, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

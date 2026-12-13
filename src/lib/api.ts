@@ -356,6 +356,8 @@ export const api = {
   getAsset: (id: number) => invoke<Asset>("get_asset", { id }),
   importFolders: (paths: string[]) =>
     invoke<ImportResult>("import_folders", { paths }),
+  classifyImportPaths: (paths: string[]) =>
+    invoke<{ accepted: string[]; rejected: string[] }>("classify_import_paths", { paths }),
   getScanProgress: () => invoke<ScanProgress>("get_scan_progress"),
 
   listTags: () => invoke<Tag[]>("list_tags"),

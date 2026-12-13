@@ -1038,6 +1038,35 @@ pub struct ImportResult {
     pub errors: Vec<String>,
 }
 
+/// 拖放导入前的路径分类（10b）：目录与图片/视频文件可导入，
+/// 其余逐条给出拒绝原因，前端确认弹窗展示后再走 import_folders。
+#[derive(Serialize)]
+pub struct ImportPathClass {
+    pub accepted: Vec<String>,
+    pub rejected: Vec<String>,
+}
+
+pub fn classify_import_paths_impl(paths: &[String]) -> ImportPathClass {
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
+    for path in paths {
+        let p = std::path::Path::new(path);
+        if p.is_dir() || (p.is_file() && scanner::is_supported(p)) {
+            accepted.push(path.clone());
+        } else if !p.exists() {
+            rejected.push(format!("路径不存在: {}", path));
+        } else {
+            rejected.push(format!("不支持的文件类型（只接受图片/视频文件或文件夹）: {}", path));
+        }
+    }
+    ImportPathClass { accepted, rejected }
+}
+
+#[tauri::command]
+pub fn classify_import_paths(paths: Vec<String>) -> ImportPathClass {
+    classify_import_paths_impl(&paths)
+}
+
 #[tauri::command]
 pub async fn import_folders(
     state: State<'_, AppState>,
@@ -4177,6 +4206,32 @@ mod chips_filter_tests {
         );
         // 空数组 = 不筛选（前端省略字段，此处防御）
         assert_eq!(run(AssetFilter { tag_ids: Some(vec![]), ..Default::default() }).len(), 3);
+    }
+}
+
+
+#[cfg(test)]
+mod import_classify_tests {
+    use super::*;
+
+    #[test]
+    fn classify_accepts_dirs_and_media_rejects_rest() {
+        let base = std::env::temp_dir().join(format!("picnest-classify-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("photos.vacation")).unwrap();
+        std::fs::write(base.join("a.JPG"), b"x").unwrap();
+        std::fs::write(base.join("b.mp4"), b"x").unwrap();
+        std::fs::write(base.join("c.txt"), b"x").unwrap();
+        let paths: Vec<String> = ["photos.vacation", "a.JPG", "b.mp4", "c.txt", "nope"]
+            .iter()
+            .map(|n| base.join(n).to_string_lossy().to_string())
+            .collect();
+        let out = classify_import_paths_impl(&paths);
+        assert_eq!(out.accepted.len(), 3, "{:?}", out.rejected);
+        assert_eq!(out.rejected.len(), 2);
+        assert!(out.rejected.iter().any(|e| e.contains("不支持的文件类型")));
+        assert!(out.rejected.iter().any(|e| e.contains("路径不存在")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

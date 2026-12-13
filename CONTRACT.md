@@ -147,3 +147,8 @@ interface ScanProgress { phase:string; done:number; total:number; added:number; 
 ## 组合筛选 chips（loop 第3阶段 10a 追加）
 - AssetFilter 增加多值字段 `tag_ids?: number[]`、`ai_tags?: string[]`、`album_ids?: number[]`、`person_ids?: number[]`：每个值各成一条条件、彼此 AND，与单值 `tag_id/ai_tag/album_id/person_id`（视图）及 query/收藏/评分/颜色/日期并存时同样 AND；空数组=不筛选；每类最多取前 64 个值。隐藏/已删除排除规则不变，`list_assets`/`list_asset_ids`/`list_time_buckets` 同口径。
 - 地点 chip 前端以 Place.asset_ids 与现有 `ids` 取交集实现（无新后端字段）。
+
+## 拖放（loop 第3阶段 10b 追加）
+- `classify_import_paths(paths: string[]) -> { accepted: string[], rejected: string[] }`：目录与图片/视频文件可导入，其余逐条拒绝原因；前端拖入窗口后先分类、确认弹窗展示，再走 `import_folders`。
+- `import_folders` 可传单文件：只有目录注册进 folders 表（watcher 监听），单个图片/视频文件只入库不注册；不支持的单文件类型逐条报错。
+- 窗口 `dragDropEnabled: true`（文件拖入必需）；网格→侧栏归类因此用指针拖拽自实现（HTML5 DnD 在 Windows WebView2 下与 dragDropEnabled 互斥）。拖出到资源管理器无可靠 Tauri API，不做。

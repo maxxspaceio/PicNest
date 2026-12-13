@@ -4,6 +4,7 @@ import {
   api,
   convertFileSrc,
   formatSize,
+  thumbUrl,
   type AiTagCount,
   type Album,
   type Asset,
@@ -48,6 +49,13 @@ import { COLOR_MARKS } from "./lib/color";
 import { buildAssetFilter, viewDescriptor } from "./lib/filter";
 import { RequestSequencer, clampWindowOffset, refreshWindow } from "./lib/grid";
 import { gridKeyScope } from "./lib/keyboard";
+import {
+  dragIdsFor,
+  dragThresholdExceeded,
+  dropTargetKey,
+  parseDropTarget,
+  type DropTarget,
+} from "./lib/drag";
 import {
   UndoStack,
   fieldMap,
@@ -212,6 +220,25 @@ export default function App() {
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [slideshow, setSlideshow] = useState<{ assets: Asset[]; index: number } | null>(null);
   const [toast, setToast] = useState<UndoEntry | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const showNotice = useCallback((msg: string) => {
+    setNotice(msg);
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => setNotice(null), 4000);
+  }, []);
+  // 拖放归类（指针拖拽）：ghost 位置走 DOM 直写不触发整树渲染，
+  // 只有落点高亮变化才 setState。
+  const [dragCount, setDragCount] = useState(0);
+  const [dropHighlight, setDropHighlight] = useState<string | null>(null);
+  const dragGhostRef = useRef<HTMLDivElement>(null);
+  const dragStateRef = useRef<{
+    ids: number[]; startX: number; startY: number; active: boolean;
+    target: DropTarget | null; thumb: string | null;
+  } | null>(null);
+  const suppressClickRef = useRef(false);
+  const [fileDragOver, setFileDragOver] = useState(false);
+  const [pendingImport, setPendingImport] = useState<{ accepted: string[]; rejected: string[] } | null>(null);
   const undoStackRef = useRef(new UndoStack<UndoEntry>(20));
   const toastTimerRef = useRef<number | null>(null);
   const columnsRef = useRef(6);
@@ -553,6 +580,24 @@ export default function App() {
     return loadWindow(start, limit, "prepend");
   }, [loadWindow, loadingPrev]);
 
+  /** 导入确认后的统一执行路径：对话框导入与拖放导入共用。 */
+  const runImport = async (paths: string[]) => {
+    setImporting(true);
+    try {
+      const r = await api.importFolders(paths);
+      await refreshAll();
+      // 导入后回顶部看新素材
+      setScrollResetToken((t) => t + 1);
+      await loadPage(0, false);
+      if (r.errors.length > 0) setError(`导入部分失败：${r.errors.join("; ")}`);
+      else showNotice(`导入完成：新增 ${r.added} 项，更新 ${r.updated} 项，跳过 ${r.skipped} 项`);
+    } catch (e) {
+      setError(`导入失败：${String(e)}`);
+    } finally {
+      setImporting(false);
+    }
+  };
+
   const importFolders = async () => {
     try {
       const picked = await openDialog({
@@ -562,17 +607,9 @@ export default function App() {
       });
       if (!picked) return;
       const paths = Array.isArray(picked) ? picked : [picked];
-      setImporting(true);
-      const r = await api.importFolders(paths);
-      await refreshAll();
-      // 导入后回顶部看新素材
-      setScrollResetToken((t) => t + 1);
-      await loadPage(0, false);
-      if (r.errors.length > 0) setError(`导入部分失败：${r.errors.join("; ")}`);
+      await runImport(paths);
     } catch (e) {
       setError(`导入失败：${String(e)}`);
-    } finally {
-      setImporting(false);
     }
   };
 
@@ -793,6 +830,147 @@ export default function App() {
     await loadWindow(offset, limit, "replace", seq);
   }, [refreshAll, loadWindow]);
   refreshRef.current = refreshGrid;
+
+  /** 拖放到侧栏相簿/标签：与右键菜单同一撤销口径（只撤销真正新增的）。 */
+  const handleDropOnTarget = async (target: DropTarget, ids: number[]) => {
+    try {
+      if (target.type === "album") {
+        const album = albums.find((a) => a.id === target.albumId);
+        if (!album) return;
+        const priorMembers = await snapshotPriorAlbumMembers(snapshotDeps, ids, album.id);
+        await api.addToAlbum(album.id, ids);
+        const added = newlyAdded(ids, priorMembers);
+        await refreshGrid();
+        if (added.length === 0) {
+          showNotice(`所选 ${ids.length} 项已在相簿「${album.name}」中`);
+        } else {
+          pushUndo(`已将 ${added.length} 项加入相簿「${album.name}」`, async () => {
+            await api.removeFromAlbum(album.id, added);
+            await refreshGrid();
+          });
+        }
+      } else {
+        const tag = tags.find((t) => t.id === target.tagId);
+        if (!tag) return;
+        const priorByTag = await snapshotPriorTagMembership(snapshotDeps, ids, [tag.id]);
+        await api.batchTag(ids, [tag.id]);
+        const pairs = tagPairsToRemove(ids, [tag.id], priorByTag);
+        await refreshGrid();
+        if (pairs.length === 0) {
+          showNotice(`所选 ${ids.length} 项已有标签「${tag.name}」`);
+        } else {
+          pushUndo(`已为 ${pairs.length} 项打标签「${tag.name}」`, async () => {
+            for (const pair of pairs) {
+              await api.removeTagFromAsset(pair.assetId, pair.tagId);
+            }
+            await refreshGrid();
+          });
+        }
+      }
+    } catch (err) {
+      setError(`拖放归类失败：${String(err)}`);
+    }
+  };
+  const dropHandlerRef = useRef(handleDropOnTarget);
+  dropHandlerRef.current = handleDropOnTarget;
+
+  /**
+   * 网格指针拖拽起点：移动超阈值才进入拖拽（不干扰点击选择/双击打开），
+   * 拖拽中 elementFromPoint 命中侧栏 [data-drop-target] 高亮，松手落点归类。
+   */
+  const onAssetPointerDown = (asset: Asset, e: React.PointerEvent) => {
+    if (e.button !== 0 || viewerIndex !== null || menu) return;
+    if (document.querySelector('[role="dialog"]')) return;
+    const ids = dragIdsFor(asset.id, selectedIds);
+    dragStateRef.current = {
+      ids, startX: e.clientX, startY: e.clientY, active: false,
+      target: null, thumb: thumbUrl(asset),
+    };
+    const onMove = (ev: PointerEvent) => {
+      const st = dragStateRef.current;
+      if (!st) return;
+      if (!st.active) {
+        if (!dragThresholdExceeded(st.startX, st.startY, ev.clientX, ev.clientY)) return;
+        st.active = true;
+        suppressClickRef.current = true;
+        setDragCount(st.ids.length);
+        document.body.style.userSelect = "none";
+        document.body.style.cursor = "grabbing";
+      }
+      const ghost = dragGhostRef.current;
+      if (ghost) {
+        ghost.style.transform = `translate(${ev.clientX + 14}px, ${ev.clientY + 14}px)`;
+      }
+      const el = document.elementFromPoint(ev.clientX, ev.clientY);
+      const host = el?.closest?.("[data-drop-target]") as HTMLElement | null;
+      const target = parseDropTarget(host?.dataset.dropTarget);
+      st.target = target;
+      const key = target ? dropTargetKey(target) : null;
+      setDropHighlight((prev) => (prev === key ? prev : key));
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      const st = dragStateRef.current;
+      dragStateRef.current = null;
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+      setDragCount(0);
+      setDropHighlight(null);
+      if (st?.active) {
+        // 拖拽结束的 click 不应切换选择；若 click 落在侧栏则超时清除标记
+        window.setTimeout(() => { suppressClickRef.current = false; }, 350);
+        if (st.target) void dropHandlerRef.current(st.target, st.ids);
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
+  // 文件/文件夹拖入窗口导入（Tauri drag-drop 事件；权限 core:event:allow-listen
+  // 已在 core:default 内，无需新增 capability）。浏览器/mock 环境静默跳过。
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    (async () => {
+      try {
+        const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+        const fn = await getCurrentWebview().onDragDropEvent((event) => {
+          if (event.payload.type === "enter" || event.payload.type === "over") {
+            setFileDragOver(true);
+          } else if (event.payload.type === "leave") {
+            setFileDragOver(false);
+          } else if (event.payload.type === "drop") {
+            setFileDragOver(false);
+            const paths = event.payload.paths;
+            if (paths.length === 0) return;
+            void (async () => {
+              try {
+                const classified = await api.classifyImportPaths(paths);
+                if (classified.accepted.length === 0) {
+                  setError(`无法导入：${classified.rejected.join("; ")}`);
+                } else {
+                  setPendingImport(classified);
+                }
+              } catch (err) {
+                setError(`拖放导入分类失败：${String(err)}`);
+              }
+            })();
+          }
+        });
+        if (cancelled) fn();
+        else unlisten = fn;
+      } catch {
+        // 非 Tauri 环境（浏览器预览/截图 mock）：无文件拖入
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   /** 右键菜单：作用于选中集（右键项在选中集内）或单项。 */
   const openAssetMenu = (asset: Asset, e: React.MouseEvent) => {
@@ -1114,7 +1292,7 @@ export default function App() {
             {tags.map((t) => {
               const active = view.type === "tag" && view.tagId === t.id;
               return (
-                <div key={t.id} className={`group flex h-[30px] items-center rounded-lg pr-1 transition duration-150 ${active ? "bg-black/[0.08]" : "hover:bg-black/[0.04]"}`}
+                <div key={t.id} data-drop-target={`tag:${t.id}`} className={`group flex h-[30px] items-center rounded-lg pr-1 transition duration-150 ${dropHighlight === `tag:${t.id}` ? "bg-[#007AFF]/15 shadow-[inset_0_0_0_1.5px_#007AFF]" : active ? "bg-black/[0.08]" : "hover:bg-black/[0.04]"}`}
                   onContextMenu={(e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, items: [
                     { label: "打开", onClick: () => setView({ type: "tag", tagId: t.id, name: t.name }) },
                     { label: "-" },
@@ -1209,7 +1387,7 @@ export default function App() {
             {albums.map((a) => {
               const active = view.type === "album" && view.albumId === a.id;
               return (
-                <div key={a.id} className={`group flex h-[30px] items-center rounded-lg pr-1 transition duration-150 ${active ? "bg-black/[0.08]" : "hover:bg-black/[0.04]"}`}
+                <div key={a.id} data-drop-target={`album:${a.id}`} className={`group flex h-[30px] items-center rounded-lg pr-1 transition duration-150 ${dropHighlight === `album:${a.id}` ? "bg-[#007AFF]/15 shadow-[inset_0_0_0_1.5px_#007AFF]" : active ? "bg-black/[0.08]" : "hover:bg-black/[0.04]"}`}
                   onContextMenu={(e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, items: [
                     { label: "打开", onClick: () => setView({ type: "album", albumId: a.id, name: a.name }) },
                     { label: "重命名…", onClick: () => { setRenameAlbumTarget(a); setRenameAlbumName(a.name); } },
@@ -1640,7 +1818,10 @@ export default function App() {
               ) : loading && items.length === 0 ? (
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : (
-                <VirtualGrid items={items} selectedIds={selectedIds} onToggleSelect={toggleSelect} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} onLoadPrev={loadPrev} hasMore={windowStart + items.length < total} groupByMonth={groupByMonth} timeBuckets={timeBuckets} onJumpToOffset={jumpToOffset} scrollResetToken={scrollResetToken} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : a.is_pet && a.pet_label ? a.pet_label : null)}
+                <VirtualGrid items={items} selectedIds={selectedIds} onAssetPointerDown={onAssetPointerDown} onToggleSelect={(id, additive, shift) => {
+                    if (suppressClickRef.current) { suppressClickRef.current = false; return; }
+                    toggleSelect(id, additive, shift);
+                  }} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} onLoadPrev={loadPrev} hasMore={windowStart + items.length < total} groupByMonth={groupByMonth} timeBuckets={timeBuckets} onJumpToOffset={jumpToOffset} scrollResetToken={scrollResetToken} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : a.is_pet && a.pet_label ? a.pet_label : null)}
                   emptyAction={
                     query || chips.length > 0
                       ? {
@@ -1718,6 +1899,61 @@ export default function App() {
           )}
         </main>
       </div>
+      {dragCount > 0 && (
+        <div
+          ref={dragGhostRef}
+          className="pointer-events-none fixed left-0 top-0 z-[70] flex items-center gap-2 rounded-xl bg-[#1D1D1F]/90 py-1.5 pl-1.5 pr-3 text-[13px] text-white shadow-[0_8px_32px_rgba(0,0,0,0.3)] backdrop-blur-xl"
+          aria-hidden="true"
+        >
+          {dragStateRef.current?.thumb && (
+            <img src={dragStateRef.current.thumb} alt="" className="h-9 w-9 rounded-lg object-cover" />
+          )}
+          <span>{dragCount} 项 · 拖到相簿或标签</span>
+        </div>
+      )}
+      {fileDragOver && (
+        <div className="pointer-events-none fixed inset-0 z-[65] flex items-center justify-center bg-[#007AFF]/10 backdrop-blur-[1px]">
+          <div className="flex flex-col items-center gap-2 rounded-3xl border-2 border-dashed border-[#007AFF] bg-white/90 px-10 py-8 text-center shadow-[0_20px_60px_rgba(0,0,0,0.2)]">
+            <IconImport size={28} className="text-[#007AFF]" />
+            <p className="text-[15px] font-semibold">松开导入</p>
+            <p className="text-[13px] text-[#86868B]">文件夹将加入库文件夹并监听；图片/视频文件直接入库</p>
+          </div>
+        </div>
+      )}
+      {notice && !toast && (
+        <div className="fixed bottom-20 left-1/2 z-[55] -translate-x-1/2 rounded-full bg-[#1D1D1F]/90 px-4 py-2 text-[13px] text-white shadow-[0_8px_32px_rgba(0,0,0,0.3)] backdrop-blur-xl" role="status">
+          {notice}
+        </div>
+      )}
+      <ConfirmDialog
+        open={pendingImport !== null}
+        title="导入拖入的内容"
+        message={
+          <>
+            <p>将导入 <b>{pendingImport?.accepted.length}</b> 项（文件夹加入库文件夹并监听，单文件直接入库，原文件不移动）：</p>
+            <ul className="mt-2 max-h-32 overflow-y-auto rounded-[10px] bg-[#F5F5F7] p-2.5 text-xs leading-5 text-[#86868B]">
+              {pendingImport?.accepted.slice(0, 8).map((path) => (
+                <li key={path} className="truncate" title={path}>{path}</li>
+              ))}
+              {(pendingImport?.accepted.length ?? 0) > 8 && (
+                <li>…等共 {pendingImport?.accepted.length} 项</li>
+              )}
+            </ul>
+            {(pendingImport?.rejected.length ?? 0) > 0 && (
+              <p className="mt-2 text-xs leading-5 text-[#B42318]">
+                以下 {pendingImport?.rejected.length} 项将被跳过：{pendingImport?.rejected.join("; ")}
+              </p>
+            )}
+          </>
+        }
+        confirmLabel="导入"
+        onCancel={() => setPendingImport(null)}
+        onConfirm={() => {
+          const paths = pendingImport?.accepted ?? [];
+          setPendingImport(null);
+          if (paths.length) void runImport(paths);
+        }}
+      />
       {toast && (
         <div className="fixed bottom-20 left-1/2 z-[55] flex -translate-x-1/2 items-center gap-3 rounded-full bg-[#1D1D1F]/90 py-2 pl-4 pr-2 text-[13px] text-white shadow-[0_8px_32px_rgba(0,0,0,0.3)] backdrop-blur-xl">
           <span>{toast.label}</span>
