@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { editCacheKey } from "./edit";
 
 /** Re-exported so views can build thumbnail URLs from absolute paths. */
 export { convertFileSrc };
@@ -33,7 +34,27 @@ export interface Asset {
   semantic_score: number | null; // 语义补充结果相似度，精确命中为 null
   hidden: boolean;
   caption: string | null;
+  edit_json: string | null; // 非破坏编辑参数 JSON；null=未编辑
+  edited_preview: string | null; // 查看器编辑预览图绝对路径
 }
+
+export interface CropRect { x: number; y: number; w: number; h: number }
+
+/** 非破坏编辑参数（后端 edit::EditParams，camelCase）。 */
+export interface EditParams {
+  rotate: number; // 0|90|180|270 顺时针
+  flipH: boolean;
+  flipV: boolean;
+  crop: CropRect | null; // 归一化坐标
+  straighten: number; // -15..15 度
+  exposure: number; // -2..2 EV
+  contrast: number; // -1..1
+  saturation: number; // -1..1
+  temperature: number; // -1 冷..1 暖
+  filter: string; // none|vivid|warm|cool|mono|fade|dramatic
+}
+
+export interface BatchEditResult { updated: number; errors: string[] }
 
 export interface Tag {
   id: number;
@@ -399,6 +420,10 @@ export const api = {
   getTaskProgress: () => invoke<TaskProgress[]>("get_task_progress"),
   /** 取消长任务：kind 同 TaskProgress.kind，或 "index_queue" 取消整个自动索引轮次。返回是否有任务被取消。 */
   cancelTask: (kind: string) => invoke<boolean>("cancel_task", { kind }),
+  setAssetEdit: (id: number, edit: EditParams | null) =>
+    invoke<boolean>("set_asset_edit", { id, edit }),
+  batchSetAssetEdit: (ids: number[], edit: EditParams | null) =>
+    invoke<BatchEditResult>("batch_set_asset_edit", { ids, edit }),
 };
 
 // ---------- Helpers ----------
@@ -437,7 +462,11 @@ export function saveAiLabelsLocal(labels: string[]) {
 /** Thumbnail URL for grid / preview; falls back to the original file path. */
 export function thumbUrl(asset: Asset, large = false): string | null {
   const p = large ? asset.thumb_large ?? asset.thumb_small : asset.thumb_small;
-  if (p) return convertFileSrc(p);
+  if (p) {
+    const url = convertFileSrc(p);
+    // 编辑后缩略图同路径重渲染：带参数哈希破 WebView 缓存
+    return asset.edit_json ? `${url}?v=${editCacheKey(asset.edit_json)}` : url;
+  }
   return convertFileSrc(asset.path);
 }
 

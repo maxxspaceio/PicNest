@@ -2,7 +2,8 @@ import React, { useEffect, useState } from "react";
 import { api, formatDate, formatDuration, formatUtcDate, formatSize, thumbUrl, type Asset, type AssetPerson, type Person, type Tag } from "../lib/api";
 import { COLOR_MARKS } from "../lib/color";
 import { Badge, Button, ConfirmDialog, Stars } from "./ui";
-import { IconHeart, IconX } from "./icons";
+import { IconHeart, IconSliders, IconX } from "./icons";
+import EditDialog from "./EditDialog";
 
 const COLOR_OPTIONS: { value: string | null; label: string; hex: string }[] = [
   { value: null, label: "无", hex: "#FFFFFF" },
@@ -29,6 +30,8 @@ export default function DetailPanel({
 }) {
   const [busy, setBusy] = useState(false);
   const [xmpOpen, setXmpOpen] = useState(false);
+  const [editOpen, setEditOpen] = useState(false);
+  const [restoreOpen, setRestoreOpen] = useState(false);
   const [assetPersons, setAssetPersons] = useState<AssetPerson[]>([]);
   const [allPersons, setAllPersons] = useState<Person[]>([]);
   const [removeTarget, setRemoveTarget] = useState<AssetPerson | null>(null);
@@ -160,6 +163,16 @@ export default function DetailPanel({
           >
             <IconHeart size={13} filled={asset.favorite} />{asset.favorite ? "已收藏" : "收藏"}
           </Button>
+          {asset.kind === "image" && (
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => setEditOpen(true)}>
+              <IconSliders size={13} />{asset.edit_json ? "编辑（已编辑）" : "编辑"}
+            </Button>
+          )}
+          {asset.kind === "image" && asset.edit_json && (
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => setRestoreOpen(true)}>
+              还原原图
+            </Button>
+          )}
           <Button
             size="sm"
             variant="outline"
@@ -376,6 +389,26 @@ export default function DetailPanel({
             } catch (e) {
               onError(`写 XMP 失败：${String(e)}`);
             } finally { setBusy(false); }
+          }}
+        />
+        {editOpen && asset.kind === "image" && (
+          <EditDialog asset={asset} onClose={() => setEditOpen(false)} onSaved={() => void refresh()} onError={onError} />
+        )}
+        <ConfirmDialog
+          open={restoreOpen}
+          title="还原原图"
+          message={<>确定清除「{asset.filename}」的全部编辑调整吗？原图文件从未被修改，还原后缩略图与查看器恢复原样。</>}
+          confirmLabel="还原原图"
+          busy={busy}
+          onCancel={() => setRestoreOpen(false)}
+          onConfirm={async () => {
+            setBusy(true);
+            try {
+              await api.setAssetEdit(asset.id, null);
+              setRestoreOpen(false);
+              await refresh();
+            } catch (e) { onError(`还原原图失败：${String(e)}`); }
+            finally { setBusy(false); }
           }}
         />
       </div>

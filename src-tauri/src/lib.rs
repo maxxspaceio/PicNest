@@ -7,6 +7,7 @@ pub mod ai;
 pub mod backup;
 pub mod commands;
 pub mod db;
+pub mod edit;
 pub mod hash;
 pub mod index_queue;
 pub mod ocr;
@@ -56,6 +57,18 @@ pub fn model_fingerprint(path: &std::path::Path) -> ModelFingerprint {
         })
         .unwrap_or((0, 0));
     (path.to_path_buf(), len, mtime_nanos)
+}
+
+/// 长任务/大查询统一走 spawn_blocking（各功能模块 command 共用，
+/// 与 commands::blocking 同语义）：async command 只做参数搬运。
+pub async fn spawn_blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("后台任务执行失败: {}", e))?
 }
 
 /// 毒锁容忍的 Mutex 锁定：推理 panic 不应让引擎缓存永久砖化。
@@ -241,6 +254,8 @@ pub fn run() {
             commands::set_index_queue_paused,
             commands::get_task_progress,
             commands::cancel_task,
+            edit::set_asset_edit,
+            edit::batch_set_asset_edit,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PicNest application");

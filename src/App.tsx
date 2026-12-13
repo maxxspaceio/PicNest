@@ -1585,6 +1585,7 @@ export default function App() {
           onDelete={(a) => setViewerDeleteTarget(a)}
           onInfo={(a) => { setViewerIndex(null); void openDetail(a); }}
           onError={onError}
+          onEdited={() => void refreshGrid()}
         />
       )}
       <ConfirmDialog

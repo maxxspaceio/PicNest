@@ -40,6 +40,10 @@ pub struct Asset {
     pub semantic_score: Option<f32>,
     pub hidden: bool,
     pub caption: Option<String>,
+    /// 非破坏编辑参数 JSON（edit::EditParams）；None = 未编辑/已还原
+    pub edit_json: Option<String>,
+    /// 查看器编辑预览图绝对路径（with_thumbs 补全）；无编辑为 None
+    pub edited_preview: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -191,7 +195,8 @@ CREATE TABLE IF NOT EXISTS assets (
     caption TEXT,
     date_edited INTEGER NOT NULL DEFAULT 0,
     faces_checked INTEGER NOT NULL DEFAULT 0,
-    orientation_checked INTEGER NOT NULL DEFAULT 0
+    orientation_checked INTEGER NOT NULL DEFAULT 0,
+    edit_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -413,6 +418,9 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
     // 显示尺寸/横躺缩略图后置 1，避免每次增量扫描都读 EXIF。
     if !cols.iter().any(|c| c == "orientation_checked") {
         conn.execute("ALTER TABLE assets ADD COLUMN orientation_checked INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    if !cols.iter().any(|c| c == "edit_json") {
+        conn.execute("ALTER TABLE assets ADD COLUMN edit_json TEXT", [])?;
     }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_assets_hidden ON assets(hidden)",
@@ -654,11 +662,13 @@ pub fn asset_from_row(row: &rusqlite::Row) -> rusqlite::Result<Asset> {
         semantic_score: None,
         hidden: row.get::<_, i64>("hidden").unwrap_or(0) != 0,
         caption: row.get("caption").unwrap_or(None),
+        edit_json: row.get("edit_json").unwrap_or(None),
+        edited_preview: None,
     })
 }
 
 pub const ASSET_COLUMNS: &str = "id, path, filename, format, kind, size, width, height, \
-    duration, taken_at, created_at, rating, favorite, color, sha256, phash, ai_tags, exif, missing, deleted_at, ocr_text, hidden, caption";
+    duration, taken_at, created_at, rating, favorite, color, sha256, phash, ai_tags, exif, missing, deleted_at, ocr_text, hidden, caption, edit_json";
 
 /// 批量 upsert：每 500 条一个事务提交。返回每条记录的 asset id（与输入顺序一致）。
 pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlResult<Vec<i64>> {

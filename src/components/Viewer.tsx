@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api, convertFileSrc, formatDate, formatDuration, thumbUrl, type Asset } from "../lib/api";
 import { viewerGlobalIndex, viewerHasNext, viewerHasPrev } from "../lib/grid";
-import { IconHeart, IconPlay, IconTrash, IconX } from "./icons";
+import { IconHeart, IconPlay, IconSliders, IconTrash, IconX } from "./icons";
+import EditDialog from "./EditDialog";
+import { editCacheKey } from "../lib/edit";
 
 /**
  * 全屏查看器：图片滚轮缩放（以光标为中心）/拖拽平移/双击适应-100%；
@@ -22,6 +24,7 @@ export default function Viewer({
   onDelete,
   onInfo,
   onError,
+  onEdited,
 }: {
   items: Asset[];
   index: number;
@@ -39,6 +42,8 @@ export default function Viewer({
   onDelete: (a: Asset) => void;
   onInfo: (a: Asset) => void;
   onError: (msg: string) => void;
+  /** 编辑保存后刷新网格（查看器保持打开、位置不变） */
+  onEdited?: () => void;
 }) {
   const asset = items[index];
   const [scale, setScale] = useState(1);
@@ -50,6 +55,7 @@ export default function Viewer({
   const [cur, setCur] = useState(0);
   const [dur, setDur] = useState(0);
   const [rate, setRate] = useState(1);
+  const [editOpen, setEditOpen] = useState(false);
   const [muted, setMuted] = useState(() => localStorage.getItem("picnest.videoMuted") === "1");
   const stageRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
@@ -253,6 +259,17 @@ export default function Viewer({
         >
           <IconHeart size={17} filled={asset.favorite} />
         </button>
+        {asset.kind === "image" && (
+          <button
+            type="button"
+            title={asset.edit_json ? "编辑（已编辑，可还原）" : "编辑"}
+            aria-label="编辑"
+            onClick={() => setEditOpen(true)}
+            className={`flex h-8 w-8 items-center justify-center rounded-full transition hover:bg-white/10 ${asset.edit_json ? "text-[#64B5FF]" : "text-white/80"}`}
+          >
+            <IconSliders size={16} />
+          </button>
+        )}
         <button
           type="button"
           title="信息"
@@ -358,7 +375,7 @@ export default function Viewer({
           <img
             key={asset.id}
             ref={imgRef}
-            src={convertFileSrc(asset.path)}
+            src={asset.edited_preview ? `${convertFileSrc(asset.edited_preview)}?v=${editCacheKey(asset.edit_json)}` : convertFileSrc(asset.path)}
             alt={asset.filename}
             draggable={false}
             onError={() => setImgFailed(true)}
@@ -466,6 +483,14 @@ export default function Viewer({
           );
         })}
       </div>
+      {editOpen && asset.kind === "image" && (
+        <EditDialog
+          asset={asset}
+          onClose={() => setEditOpen(false)}
+          onSaved={() => onEdited?.()}
+          onError={onError}
+        />
+      )}
     </div>
   );
 }

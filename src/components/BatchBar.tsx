@@ -13,6 +13,7 @@ import {
   type SnapshotDeps,
 } from "../lib/undo";
 import { Button, ConfirmDialog, Dialog, Input } from "./ui";
+import EditDialog from "./EditDialog";
 
 const snapshotDeps: SnapshotDeps = {
   listAssetIds: api.listAssetIds,
@@ -74,6 +75,7 @@ export default function BatchBar({
   const [removeAlbumOpen, setRemoveAlbumOpen] = useState(false);
   const [dateOpen, setDateOpen] = useState(false);
   const [dateInput, setDateInput] = useState("");
+  const [editOpen, setEditOpen] = useState(false);
 
   const loadedMap = () => new Map((loadedItems ?? []).map((a) => [a.id, a]));
 
@@ -142,6 +144,9 @@ export default function BatchBar({
         )}
         <Button size="sm" variant="outline" onClick={() => setDateOpen(true)} disabled={busy}>
           改日期
+        </Button>
+        <Button size="sm" variant="outline" onClick={() => setEditOpen(true)} disabled={busy}>
+          批量编辑
         </Button>
         <Button
           size="sm"
@@ -437,6 +442,15 @@ export default function BatchBar({
           setMoveDest(null);
         })}
       />
+      {editOpen && (
+        <EditDialog
+          asset={(loadedItems ?? []).find((a) => ids.includes(a.id) && a.kind === "image") ?? null}
+          ids={ids}
+          onClose={() => setEditOpen(false)}
+          onSaved={() => { setEditOpen(false); onDone(); }}
+          onError={onError}
+        />
+      )}
       <ConfirmDialog
         open={xmpOpen}
         title="写回 XMP"

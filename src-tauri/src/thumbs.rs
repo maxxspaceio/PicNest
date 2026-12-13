@@ -62,6 +62,29 @@ fn generate_thumb_inner(library_dir: &Path, asset_id: i64, path: &Path, kind: &s
         crate::orientation::decode_oriented(path)?
     };
 
+    // 非破坏编辑：重扫/补缩略图时按库中 edit_json 渲染，编辑不因
+    // 重扫丢失；同时刷新查看器编辑预览（原图外部变更后预览不 stale）。
+    let img = if kind == "image" {
+        match stored_edit(library_dir, asset_id) {
+            Some(params) => {
+                let edited = crate::edit::apply_edit(img, &params);
+                let preview = crate::edit::edited_preview_path(library_dir, asset_id);
+                if let Some(parent) = preview.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let (ew, eh) = (edited.width(), edited.height());
+                let _ = edited
+                    .thumbnail(2048.min(ew), 2048.min(eh))
+                    .to_rgb8()
+                    .save(&preview);
+                edited
+            }
+            None => img,
+        }
+    } else {
+        img
+    };
+
     // image crate 的 thumbnail() 会把小图放大到目标尺寸（256x192 源图
     // large 档被放大成 1024x768，编码成本占导入约 84%），故目标尺寸
     // cap 到源图尺寸：只缩小、不放大。查看器主图用原图、large 缺失时
@@ -83,6 +106,20 @@ fn generate_thumb_inner(library_dir: &Path, asset_id: i64, path: &Path, kind: &s
             .map_err(|e| format!("保存 large 缩略图失败: {}", e))?;
     }
     Ok(())
+}
+
+/// 读库中该素材的编辑参数（无库/无编辑/解析失败均返回 None，
+/// 缩略图按原图生成，不因编辑数据问题阻断导入）。
+fn stored_edit(library_dir: &Path, asset_id: i64) -> Option<crate::edit::EditParams> {
+    let conn = crate::db::connect_path(&library_dir.join("library.db")).ok()?;
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT edit_json FROM assets WHERE id = ?1",
+            rusqlite::params![asset_id],
+            |r| r.get(0),
+        )
+        .ok()?;
+    crate::edit::EditParams::from_json(json.as_deref())
 }
 
 /// 批量生成缩略图（rayon 并行）。返回 (成功 asset id 列表, 失败列表)。

@@ -111,3 +111,9 @@ interface ScanProgress { phase:string; done:number; total:number; added:number; 
 - `cancel_task(kind) -> boolean`：协作式取消（kind 同上，或 "index_queue" 取消整个自动索引轮次）。已处理项保留落库，未处理项不标记已索引，可断点续跑；下载取消保留 .download 断点；扫描取消注销本次新注册文件夹且不标 missing。返回是否有运行中任务被取消。
 - 同类任务互斥：手动任务与自动索引同类不双跑（手动点击返回「已在运行」提示，队列等待手动任务结束）。不同类可并发，模型 Session 全进程缓存复用（指纹变化/下载完成失效重载）。
 - 自动索引触发：启动、导入完成、watcher 新文件/对账、模型下载完成、设置页手动入队；暂停/取消在单张粒度生效。IndexQueueStatus 增加 `current_kind`。
+
+## 非破坏编辑（批次C-1 追加）
+- Asset 增加 `edit_json: string|null`（编辑参数 JSON）、`edited_preview: string|null`（查看器编辑预览图路径，2048px 上限）。
+- `set_asset_edit(id, edit: EditParams|null) -> boolean`：edit=null 或恒等参数=还原原图；先按参数重渲染缩略图两档+编辑预览成功才落库，原图永不动。
+- `batch_set_asset_edit(ids, edit) -> { updated, errors }`：同一调整批量应用（视频逐项报错跳过）。
+- EditParams（camelCase）：`{ rotate:0|90|180|270, flipH, flipV, crop:{x,y,w,h}|null（归一化）, straighten:-15..15, exposure:-2..2, contrast/saturation/temperature:-1..1, filter:none|vivid|warm|cool|mono|fade|dramatic }`。管线：旋转/翻转->水平校正（内切裁剪）->裁剪->色彩；重扫缩略图按 edit_json 渲染不丢失。

@@ -69,6 +69,12 @@ fn with_thumbs(state: &AppState, mut asset: Asset) -> Asset {
     if large.exists() {
         asset.thumb_large = Some(large.to_string_lossy().to_string());
     }
+    if asset.edit_json.is_some() {
+        let preview = crate::edit::edited_preview_path(&state.library_dir, asset.id);
+        if preview.exists() {
+            asset.edited_preview = Some(preview.to_string_lossy().to_string());
+        }
+    }
     asset
 }
 
@@ -1806,6 +1812,7 @@ pub fn permanent_delete_assets_ctx(
                 Ok(_) => {
                     let _ = std::fs::remove_file(crate::thumbs::small_path(library_dir, *id));
                     let _ = std::fs::remove_file(crate::thumbs::large_path(library_dir, *id));
+                    let _ = std::fs::remove_file(crate::edit::edited_preview_path(library_dir, *id));
                     deleted += 1;
                 }
                 Err(e) => errors.push(format!("{}: 删除记录失败 ({})", asset.path, e)),
