@@ -122,3 +122,7 @@ interface ScanProgress { phase:string; done:number; total:number; added:number; 
 - Asset 增加 `lat/lon: number|null`（EXIF GPS 十进制度）、`place_name: string|null`（离线粗粒度命名）。
 - `list_places() -> Place[]`：`{ key, name, lat, lon, count, cover_asset_id, cover_thumb_small, asset_ids }`，30km 半径贪心聚类，隐藏/已删除不计入；首次调用回填旧库 GPS（gps_checked 标记，不重复读文件）。命名为内置约 70 城坐标表最近城市匹配（80km 内），不联网逆地理。
 - AssetFilter 增加 `ids?: number[]`（限定 id 集合，地点/回忆点进网格；隐藏排除规则不变）。
+
+## 回忆/旅行（批次C-3 追加）
+- `list_memories() -> { memories: Memory[], hidden_count }`：Memory=`{key,title,kind:trip|memory,start_at,end_at,count,cover_asset_id,cover_thumb_small,place_name,asset_ids}`。分段：时间间隔>72h 或地点跳变>150km 且间隔>12h 切分，每段>=3 项；有 GPS（过半）且跨度>=20h 为旅行；无 GPS 按时间簇。封面：收藏>评分>分辨率。隐藏/已删除不计入。
+- `hide_memory(key) -> boolean` / `unhide_all_memories() -> number`：隐藏按稳定 key（起始日+地点簇）持久化于 hidden_memories 表。

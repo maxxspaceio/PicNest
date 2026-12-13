@@ -265,6 +265,11 @@ CREATE TABLE IF NOT EXISTS album_assets (
     PRIMARY KEY (album_id, asset_id)
 );
 
+CREATE TABLE IF NOT EXISTS hidden_memories (
+    key TEXT PRIMARY KEY,
+    hidden_at TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS folders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     path TEXT NOT NULL UNIQUE
@@ -441,6 +446,9 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
     if !cols.iter().any(|c| c == "gps_checked") {
         conn.execute("ALTER TABLE assets ADD COLUMN gps_checked INTEGER NOT NULL DEFAULT 0", [])?;
     }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS hidden_memories (key TEXT PRIMARY KEY, hidden_at TEXT NOT NULL DEFAULT '');",
+    )?;
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_assets_hidden ON assets(hidden)",
         [],

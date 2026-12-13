@@ -10,6 +10,7 @@ pub mod db;
 pub mod edit;
 pub mod hash;
 pub mod index_queue;
+pub mod memories;
 pub mod ocr;
 pub mod orientation;
 pub mod places;
@@ -258,6 +259,9 @@ pub fn run() {
             edit::set_asset_edit,
             edit::batch_set_asset_edit,
             places::list_places,
+            memories::list_memories,
+            memories::hide_memory,
+            memories::unhide_all_memories,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PicNest application");

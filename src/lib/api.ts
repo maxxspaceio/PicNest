@@ -41,6 +41,19 @@ export interface Asset {
   place_name: string | null; // 离线粗粒度地点名（内置城市表）
 }
 
+export interface Memory {
+  key: string;
+  title: string;
+  kind: string; // trip | memory
+  start_at: string;
+  end_at: string;
+  count: number;
+  cover_asset_id: number | null;
+  cover_thumb_small: string | null;
+  place_name: string | null;
+  asset_ids: number[];
+}
+
 export interface Place {
   key: string;
   name: string;
@@ -440,6 +453,10 @@ export const api = {
   batchSetAssetEdit: (ids: number[], edit: EditParams | null) =>
     invoke<BatchEditResult>("batch_set_asset_edit", { ids, edit }),
   listPlaces: () => invoke<Place[]>("list_places"),
+  listMemories: () =>
+    invoke<{ memories: Memory[]; hidden_count: number }>("list_memories"),
+  hideMemory: (key: string) => invoke<boolean>("hide_memory", { key }),
+  unhideAllMemories: () => invoke<number>("unhide_all_memories"),
 };
 
 // ---------- Helpers ----------
