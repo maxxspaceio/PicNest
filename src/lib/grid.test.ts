@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  PrefetchClaimCache,
   RequestSequencer,
+  loadMoreThresholdPx,
+  nextScrollDirection,
+  thumbPrefetchRange,
+  viewerPreloadIndices,
   bucketOffsets,
   clampWindowOffset,
   monthLabel,
@@ -108,5 +113,47 @@ describe("颜色标记定义", () => {
     expect(colorMark("pink")).toBeNull();
     expect(isColorMarkValue("blue")).toBe(true);
     expect(isColorMarkValue("")).toBe(false);
+  });
+});
+
+describe("滚动方向 / 缩略图预取窗口", () => {
+  it("方向判定，未动时保持上次方向", () => {
+    expect(nextScrollDirection(0, 100, 0)).toBe(1);
+    expect(nextScrollDirection(100, 50, 1)).toBe(-1);
+    expect(nextScrollDirection(50, 50, -1)).toBe(-1);
+  });
+  it("向下预取前方多、后方少；向上镜像；边界钳制", () => {
+    const base = { firstRendered: 100, lastRendered: 160, total: 1000, columns: 10 };
+    expect(thumbPrefetchRange({ ...base, direction: 1 })).toEqual({ start: 80, end: 240 });
+    expect(thumbPrefetchRange({ ...base, direction: -1 })).toEqual({ start: 20, end: 180 });
+    expect(thumbPrefetchRange({ ...base, direction: 0 })).toEqual({ start: 80, end: 240 });
+    expect(
+      thumbPrefetchRange({ firstRendered: 0, lastRendered: 60, total: 70, columns: 10, direction: 1 }),
+    ).toEqual({ start: 0, end: 70 });
+  });
+  it("loadMore 阈值：至少 1.5 视口，快速滚动提前且有上限", () => {
+    expect(loadMoreThresholdPx(800, 0)).toBe(1200);
+    expect(loadMoreThresholdPx(800, 5)).toBe(2000);
+    expect(loadMoreThresholdPx(800, 100)).toBe(3200);
+    expect(loadMoreThresholdPx(400, 0)).toBe(800);
+  });
+});
+
+describe("查看器相邻预加载 / 预取去重缓存", () => {
+  it("前后各 2 张，方向一侧优先，越界剔除", () => {
+    expect(viewerPreloadIndices(5, 20, 1)).toEqual([6, 4, 7, 3]);
+    expect(viewerPreloadIndices(5, 20, -1)).toEqual([4, 6, 3, 7]);
+    expect(viewerPreloadIndices(0, 20, 1)).toEqual([1, 2]);
+    expect(viewerPreloadIndices(19, 20, 1)).toEqual([18, 17]);
+    expect(viewerPreloadIndices(0, 1, 1)).toEqual([]);
+  });
+  it("claim 去重，超上限 FIFO 淘汰后可重新 claim", () => {
+    const cache = new PrefetchClaimCache(3);
+    expect(cache.claim(["a", "b", "a", ""])).toEqual(["a", "b"]);
+    expect(cache.claim(["b", "c"])).toEqual(["c"]);
+    expect(cache.claim(["d"])).toEqual(["d"]); // 淘汰 a
+    expect(cache.size).toBe(3);
+    expect(cache.claim(["a"])).toEqual(["a"]);
+    expect(cache.claim(["d"])).toEqual([]);
   });
 });

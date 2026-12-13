@@ -1,7 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatDuration, thumbUrl, type Asset, type TimeBucket } from "../lib/api";
 import { colorMark } from "../lib/color";
-import { bucketOffsets as computeBucketOffsets, monthLabel, monthOf, pickTimeBucket, prependCount } from "../lib/grid";
+import {
+  PrefetchClaimCache,
+  bucketOffsets as computeBucketOffsets,
+  loadMoreThresholdPx,
+  monthLabel,
+  monthOf,
+  nextScrollDirection,
+  pickTimeBucket,
+  prependCount,
+  thumbPrefetchRange,
+  type ScrollDirection,
+} from "../lib/grid";
 import { IconCheck, IconHeart, IconImage, IconPlay, IconVideo } from "./icons";
 
 const GAP = 3; // Apple Photos style tight grid
@@ -68,6 +79,12 @@ export default function VirtualGrid({
   const [viewportHeight, setViewportHeight] = useState(600);
   const [containerWidth, setContainerWidth] = useState(900);
   const [railBubble, setRailBubble] = useState<{ label: string; top: number } | null>(null);
+  // 滚动方向/速度（ref，不触发渲染）：缩略图预取与 loadMore 提前量用
+  const scrollDirRef = useRef<ScrollDirection>(0);
+  const scrollVelRef = useRef(0);
+  const lastScrollRef = useRef<{ top: number; at: number }>({ top: 0, at: 0 });
+  const prefetchCacheRef = useRef(new PrefetchClaimCache(800));
+  const prefetchImgsRef = useRef<HTMLImageElement[]>([]);
 
   const columns = Math.max(2, Math.floor(containerWidth / targetCell));
   const cell = Math.max(60, (containerWidth - GAP * (columns + 1)) / columns);
@@ -170,6 +187,69 @@ export default function VirtualGrid({
     return null;
   }, [groupByMonth, findRow, scrollTop, rows]);
 
+  // 缩略图预取：可见区+overscan 由渲染加载（高优先级），空闲时按滚动
+  // 方向低优先级预取前方若干行，滚到时直接命中浏览器缓存解码。
+  const renderedRange = useMemo(() => {
+    let first = items.length;
+    let last = 0;
+    for (let i = startRow; i < endRow && i < rows.length; i++) {
+      const row = rows[i];
+      if (row.kind === "assets") {
+        first = Math.min(first, row.start);
+        last = Math.max(last, row.start + row.count);
+      }
+    }
+    return first <= last ? { first, last } : { first: 0, last: 0 };
+  }, [rows, startRow, endRow, items.length]);
+  useEffect(() => {
+    const { start, end } = thumbPrefetchRange({
+      firstRendered: renderedRange.first,
+      lastRendered: renderedRange.last,
+      total: items.length,
+      columns,
+      direction: scrollDirRef.current,
+    });
+    const candidates = [
+      ...items.slice(start, renderedRange.first),
+      ...items.slice(renderedRange.last, end),
+    ];
+    if (candidates.length === 0) return;
+    let cancelled = false;
+    const run = () => {
+      if (cancelled) return;
+      const urls = prefetchCacheRef.current.claim(
+        candidates.map((a) => thumbUrl(a)).filter((u): u is string => !!u),
+      );
+      for (const url of urls) {
+        const img = new Image();
+        img.decoding = "async";
+        (img as HTMLImageElement & { fetchPriority?: string }).fetchPriority = "low";
+        img.src = url;
+        prefetchImgsRef.current.push(img);
+      }
+      // 只保留最近一批引用防 GC 取消在途加载，旧的交给浏览器缓存
+      if (prefetchImgsRef.current.length > 160) {
+        prefetchImgsRef.current.splice(0, prefetchImgsRef.current.length - 160);
+      }
+    };
+    const ric = (window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    }).requestIdleCallback;
+    if (ric) {
+      const id = ric(run, { timeout: 300 });
+      return () => {
+        cancelled = true;
+        (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback?.(id);
+      };
+    }
+    const timer = window.setTimeout(run, 60);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [items, columns, renderedRange]);
+
   // 键盘焦点滚动到可见区
   useEffect(() => {
     if (focusedId == null) return;
@@ -216,9 +296,19 @@ export default function VirtualGrid({
   const onScroll = useCallback(() => {
     const el = containerRef.current;
     if (!el) return;
+    const now = performance.now();
+    const last = lastScrollRef.current;
+    scrollDirRef.current = nextScrollDirection(last.top, el.scrollTop, scrollDirRef.current);
+    if (now > last.at) {
+      // 指数平滑速度（px/ms），供 loadMore 提前量
+      const inst = Math.abs(el.scrollTop - last.top) / (now - last.at);
+      scrollVelRef.current = scrollVelRef.current * 0.7 + inst * 0.3;
+    }
+    lastScrollRef.current = { top: el.scrollTop, at: now };
     setScrollTop(el.scrollTop);
     if (el.scrollTop > 600) canLoadPrevRef.current = true;
-    if (hasMore && !loadingMore && el.scrollHeight - el.scrollTop - el.clientHeight < 800) {
+    const threshold = loadMoreThresholdPx(el.clientHeight, scrollVelRef.current);
+    if (hasMore && !loadingMore && el.scrollHeight - el.scrollTop - el.clientHeight < threshold) {
       onLoadMore();
     }
     if (onLoadPrev && canLoadPrevRef.current && el.scrollTop < 400) onLoadPrev();
@@ -371,7 +461,7 @@ export default function VirtualGrid({
                       title={`${asset.filename}\n${asset.path}`}
                     >
                       {url ? (
-                        <img src={url} alt={asset.filename} loading="lazy" draggable={false} className="h-full w-full object-cover transition duration-150 group-hover:brightness-[0.92]" />
+                        <img src={url} alt={asset.filename} loading="lazy" decoding="async" draggable={false} className="h-full w-full object-cover transition duration-150 group-hover:brightness-[0.92]" />
                       ) : (
                         <div className="flex h-full items-center justify-center text-black/20">
                           {asset.kind === "video" ? <IconVideo size={28} /> : <IconImage size={28} />}

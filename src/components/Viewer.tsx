@@ -1,9 +1,24 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api, convertFileSrc, formatDate, formatDuration, thumbUrl, type Asset } from "../lib/api";
-import { viewerGlobalIndex, viewerHasNext, viewerHasPrev } from "../lib/grid";
+import {
+  PrefetchClaimCache,
+  viewerGlobalIndex,
+  viewerHasNext,
+  viewerHasPrev,
+  viewerPreloadIndices,
+  type ScrollDirection,
+} from "../lib/grid";
 import { IconHeart, IconPlay, IconSliders, IconTrash, IconX } from "./icons";
 import EditDialog from "./EditDialog";
 import { editCacheKey } from "../lib/edit";
+
+/** 查看器主图 URL（与舞台 img 同源同缓存键，预加载才命中同一缓存条目）。 */
+function viewerImageUrl(asset: Asset): string | null {
+  if (asset.kind === "video") return thumbUrl(asset, true); // 视频只预取封面大图，不预拉视频流
+  return asset.edited_preview
+    ? `${convertFileSrc(asset.edited_preview)}?v=${editCacheKey(asset.edit_json)}`
+    : convertFileSrc(asset.path);
+}
 
 /**
  * 全屏查看器：图片滚轮缩放（以光标为中心）/拖拽平移/双击适应-100%；
@@ -90,6 +105,32 @@ export default function Viewer({
       ?.querySelector(`[data-idx="${index}"]`)
       ?.scrollIntoView({ block: "nearest", inline: "center" });
   }, [index]);
+
+  // 相邻张预加载：前后各 2 张（翻页方向一侧优先），含编辑预览图；
+  // claim 去重 + 保留 Image 引用防 GC 取消，翻到时直接命中缓存解码。
+  const navDirRef = useRef<ScrollDirection>(0);
+  const prevIndexRef = useRef(index);
+  const preloadCacheRef = useRef(new PrefetchClaimCache(64));
+  const preloadImgsRef = useRef<HTMLImageElement[]>([]);
+  useEffect(() => {
+    if (index > prevIndexRef.current) navDirRef.current = 1;
+    else if (index < prevIndexRef.current) navDirRef.current = -1;
+    prevIndexRef.current = index;
+    const urls = viewerPreloadIndices(index, items.length, navDirRef.current, 2)
+      .map((i) => viewerImageUrl(items[i]))
+      .filter((u): u is string => !!u);
+    for (const url of preloadCacheRef.current.claim(urls)) {
+      const img = new Image();
+      img.decoding = "async";
+      (img as HTMLImageElement & { fetchPriority?: string }).fetchPriority = "low";
+      img.src = url;
+      void img.decode().catch(() => {});
+      preloadImgsRef.current.push(img);
+    }
+    if (preloadImgsRef.current.length > 16) {
+      preloadImgsRef.current.splice(0, preloadImgsRef.current.length - 16);
+    }
+  }, [index, items]);
 
   // 接近已加载末尾时预加载下一页，保证 → 能跨分页继续
   useEffect(() => {
@@ -375,7 +416,7 @@ export default function Viewer({
           <img
             key={asset.id}
             ref={imgRef}
-            src={asset.edited_preview ? `${convertFileSrc(asset.edited_preview)}?v=${editCacheKey(asset.edit_json)}` : convertFileSrc(asset.path)}
+            src={viewerImageUrl(asset) ?? undefined}
             alt={asset.filename}
             draggable={false}
             onError={() => setImgFailed(true)}
