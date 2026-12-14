@@ -22,7 +22,7 @@ export function Button({ variant = "default", size = "md", className = "", ...pr
   };
   return (
     <button
-      className={`inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full font-normal transition duration-150 ease-out disabled:pointer-events-none disabled:opacity-40 ${variants[variant]} ${sizes[size]} ${className}`}
+      className={`inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full font-normal transition duration-150 ease-out disabled:cursor-not-allowed disabled:opacity-40 ${variants[variant]} ${sizes[size]} ${className}`}
       {...props}
     />
   );
@@ -60,7 +60,7 @@ export function Badge({ children, color = "slate", onRemove, className = "" }: {
       <span className={`h-1.5 w-1.5 rounded-full ${TAG_DOTS[color] ?? TAG_DOTS.slate}`} />
       {children}
       {onRemove && (
-        <button type="button" onClick={onRemove} className="-mr-1 rounded-full p-0.5 text-[#86868B] hover:text-[#1D1D1F]" aria-label="移除标签">
+        <button type="button" onClick={onRemove} className="-my-1 -mr-1.5 flex h-6 w-6 items-center justify-center rounded-full text-[#86868B] hover:text-[#1D1D1F]" aria-label="移除标签" title="移除标签">
           <IconX size={11} />
         </button>
       )}
@@ -68,32 +68,85 @@ export function Badge({ children, color = "slate", onRemove, className = "" }: {
   );
 }
 
-export function Dialog({ open, onClose, title, children }: {
+// 弹窗栈：嵌套弹窗（如编辑器内的放弃确认）时只有最上层响应 Esc/Tab
+const dialogStack: symbol[] = [];
+
+export function Dialog({ open, onClose, title, children, closable = true }: {
   open: boolean; onClose: () => void; title: string; children: React.ReactNode;
+  /** busy 等状态下禁止 Esc/遮罩/× 关闭，避免操作在后台继续而状态不明 */
+  closable?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const closableRef = useRef(closable);
+  closableRef.current = closable;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     if (!open) return;
+    const token = Symbol("dialog");
+    dialogStack.push(token);
+    const isTop = () => dialogStack[dialogStack.length - 1] === token;
+    const prevFocus = document.activeElement as HTMLElement | null;
+    // 打开时把焦点移入弹窗（已有 autoFocus/默认焦点设置的组件会随后覆盖）
+    const id = window.setTimeout(() => {
+      const root = ref.current;
+      if (!root || root.contains(document.activeElement)) return;
+      const first = root.querySelector<HTMLElement>(
+        "input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])",
+      );
+      (first ?? root).focus();
+    }, 0);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (!isTop()) return;
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        if (closableRef.current) onCloseRef.current();
+        return;
+      }
+      if (e.key === "Tab") {
+        // 焦点陷阱：Tab 不跑到弹窗背后的界面
+        const root = ref.current;
+        if (!root) return;
+        const items = Array.from(root.querySelectorAll<HTMLElement>(
+          "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex='-1'])",
+        )).filter((el) => el.offsetParent !== null || el === document.activeElement);
+        if (items.length === 0) { e.preventDefault(); return; }
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (e.shiftKey && (document.activeElement === first || !root.contains(document.activeElement))) {
+          e.preventDefault(); last.focus();
+        } else if (!e.shiftKey && (document.activeElement === last || !root.contains(document.activeElement))) {
+          e.preventDefault(); first.focus();
+        }
+        return;
+      }
       // 回车不触发弹窗内的破坏性操作（取消按钮为默认焦点时回车只会取消）
       if (e.key === "Enter" && (e.target as HTMLElement)?.tagName !== "INPUT" && (e.target as HTMLElement)?.tagName !== "TEXTAREA") {
         const el = e.target as HTMLElement;
         if (el?.dataset?.destructive === "true") e.preventDefault();
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      const i = dialogStack.indexOf(token);
+      if (i >= 0) dialogStack.splice(i, 1);
+      window.clearTimeout(id);
+      window.removeEventListener("keydown", onKey, true);
+      // 关闭后把焦点还给打开弹窗的元素
+      if (prevFocus && document.contains(prevFocus)) prevFocus.focus();
+    };
+  }, [open ]);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-[2px]" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div ref={ref} role="dialog" aria-modal="true" className="w-full max-w-md rounded-2xl bg-white/95 p-5 shadow-[0_20px_60px_rgba(0,0,0,0.25)] backdrop-blur-xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-[2px]" onClick={(e) => { if (e.target === e.currentTarget && closable) onClose(); }}>
+      <div ref={ref} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} className="mx-4 max-h-[calc(100vh-2rem)] w-full max-w-md overflow-y-auto rounded-2xl bg-white/95 p-5 shadow-[0_20px_60px_rgba(0,0,0,0.25)] backdrop-blur-xl">
         <div className="mb-3 flex items-center justify-between">
           <h2 className="text-[15px] font-semibold tracking-tight text-[#1D1D1F]">{title}</h2>
-          <button onClick={onClose} className="flex h-6 w-6 items-center justify-center rounded-full bg-black/[0.06] text-[#86868B] transition hover:text-[#1D1D1F]" aria-label="关闭">
-            <IconX size={12} />
-          </button>
+          {closable && (
+            <button onClick={onClose} className="-mr-1 flex h-7 w-7 items-center justify-center rounded-full bg-black/[0.06] text-[#86868B] transition hover:text-[#1D1D1F]" aria-label="关闭" title="关闭（Esc）">
+              <IconX size={12} />
+            </button>
+          )}
         </div>
         {children}
       </div>
@@ -111,7 +164,8 @@ export function Stars({ value, onChange, size = "md" }: {
         <button
           key={n} type="button" disabled={!onChange}
           onClick={() => onChange?.(n === value ? 0 : n)}
-          className={`leading-none transition duration-150 ${n <= value ? "text-[#FF9500]" : "text-black/15"} ${onChange ? "cursor-pointer hover:scale-110" : "cursor-default"}`}
+          className={`flex items-center justify-center p-1 leading-none transition duration-150 ${n <= value ? "text-[#FF9500]" : "text-black/15"} ${onChange ? "cursor-pointer hover:scale-110" : "cursor-default"}`}
+          aria-label={`${n} 星`} aria-pressed={n === value}
           title={`${n} 星（再点一次取消）`}
         >
           <IconStar size={px} filled={n <= value} />
@@ -131,10 +185,11 @@ export function Spinner({ label }: { label?: string }) {
 }
 
 export function ErrorBar({ message, onDismiss }: { message: string; onDismiss: () => void }) {
+  // 悬浮于内容与弹窗之上：弹窗内操作失败也能看见，且不顶动布局
   return (
-    <div className="flex items-center justify-between gap-3 border-b border-black/[0.08] bg-[#FFF2F2] px-4 py-2 text-[13px] text-[#B42318]">
-      <span>{message}</span>
-      <button onClick={onDismiss} className="shrink-0 rounded-full p-1 hover:bg-black/[0.06]" aria-label="关闭错误提示">
+    <div role="alert" className="fixed left-1/2 top-12 z-[70] flex max-w-[min(720px,calc(100vw-2rem))] -translate-x-1/2 items-start justify-between gap-3 rounded-xl border border-black/[0.08] bg-[#FFF2F2] px-4 py-2.5 text-[13px] leading-relaxed text-[#B42318] shadow-[0_12px_40px_rgba(0,0,0,0.18)]">
+      <span className="min-w-0 break-words">{message}</span>
+      <button onClick={onDismiss} className="-mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full hover:bg-black/[0.06]" aria-label="关闭错误提示" title="关闭">
         <IconX size={13} />
       </button>
     </div>
@@ -167,7 +222,7 @@ export function ConfirmDialog({
   }, [open ]);
   if (!open) return null;
   return (
-    <Dialog open={open} onClose={onCancel} title={title}>
+    <Dialog open={open} onClose={onCancel} title={title} closable={!busy}>
       <div className="text-[13px] leading-relaxed text-[#1D1D1F]">{message}</div>
       <div className="mt-5 flex justify-end gap-2">
         <button
@@ -186,7 +241,7 @@ export function ConfirmDialog({
           data-destructive={destructive ? "true" : undefined}
           onClick={onConfirm}
         >
-          {confirmLabel}
+          {busy ? "处理中…" : confirmLabel}
         </Button>
       </div>
     </Dialog>

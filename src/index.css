@@ -1,7 +1,12 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
-:root{--brand:#007aff;--brand-hover:#0066d6;--ink:#1d1d1f;--secondary:#86868b;--hairline:rgba(0,0,0,.08)}
+:root{--brand:#007aff;--brand-hover:#0066d6;--ink:#1d1d1f;--secondary:#6e6e73;--hairline:rgba(0,0,0,.08)}
+/* 次要文字 token #86868B 在浅底上约 3.3:1，11–12px 小字不达标；
+   浅色统一加深到 #6E6E73（约 4.9:1），深色映射见下方 .dark 段。 */
+.text-\[\#86868B\]{color:#6e6e73}
+.placeholder\:text-\[\#86868B\]::placeholder{color:#86868b}
+.dark{color-scheme:dark}
 html,body,#root{height:100%;margin:0}
 body{font-family:-apple-system,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;font-size:13px;background:#fff;color:#1d1d1f;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
 *::-webkit-scrollbar{width:8px;height:8px}
