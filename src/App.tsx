@@ -119,6 +119,7 @@ export default function App() {
   const [stats, setStats] = useState<LibraryStats | null>(null);
   const [tags, setTags] = useState<Tag[]>([]);
   const [aiTags, setAiTags] = useState<AiTagCount[]>([]);
+  const [aiTagsExpanded, setAiTagsExpanded] = useState(false);
   const [smartFolders, setSmartFolders] = useState<SmartFolder[]>([]);
   const [albums, setAlbums] = useState<Album[]>([]);
   const [newAlbumName, setNewAlbumName] = useState("");
@@ -1502,7 +1503,7 @@ export default function App() {
             <p className="px-2.5 py-1 text-xs leading-5 text-[#86868B]">暂无 AI 标签，去「设置」运行 AI 分类后会显示在这里。</p>
           ) : (
             <nav className="space-y-px">
-              {aiTags.map((at) =>
+              {(aiTagsExpanded ? aiTags : aiTags.slice(0, 8)).map((at) =>
                 navItem(
                   <IconSparkles size={15} className="text-[#AF52DE]" />,
                   at.name,
@@ -1510,6 +1511,11 @@ export default function App() {
                   () => setView({ type: "ai_tag", name: at.name }),
                   at.count,
                 ),
+              )}
+              {aiTags.length > 8 && (
+                <button type="button" onClick={() => setAiTagsExpanded((v) => !v)} className="flex h-[30px] w-full items-center rounded-lg px-2.5 text-left text-[13px] text-[#007AFF] transition hover:bg-black/[0.04]">
+                  {aiTagsExpanded ? "收起" : `展开全部 ${aiTags.length} 个 AI 标签`}
+                </button>
               )}
             </nav>
           )}

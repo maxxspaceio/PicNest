@@ -19,6 +19,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
   const [semanticMsg, setSemanticMsg] = useState<string | null>(null);
   const [clearSemanticOpen, setClearSemanticOpen] = useState(false);
   const [queue, setQueue] = useState<IndexQueueStatus | null>(null);
+  const [backupMsg, setBackupMsg] = useState<string | null>(null);
   const [tasks, setTasks] = useState<TaskProgress[]>([]);
 
   useEffect(() => {
@@ -164,7 +165,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
             </div>
             <div className="flex min-h-[44px] items-center justify-between gap-3 border-b border-black/[0.06] py-2 last:border-0">
               <dt>ffmpeg（视频元数据 / 首帧缩略图）</dt>
-              <dd>{ai?.ffmpeg_available ? <Badge color="green">可用</Badge> : <Badge color="orange">不可用</Badge>}</dd>
+              <dd className="flex items-center gap-2">{ai?.ffmpeg_available ? <Badge color="green">可用</Badge> : <><Badge color="orange">不可用</Badge><span className="text-xs text-[#86868B]">安装 ffmpeg 并加入 PATH 后重启应用；无它时视频时长/封面可能缺失，不影响图片</span></>}</dd>
             </div>
           </dl>
           <p className="mt-3 border-t border-black/[0.06] pt-3 text-xs leading-relaxed text-[#86868B]">
@@ -176,7 +177,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
           {taskOf("download") && <p className="mt-2">{taskLine("download", "bytes", false)}</p>}
           {!ai?.clip_available && (
             <p className="mt-2 rounded-lg bg-[#FFF7E8] p-2.5 text-xs leading-relaxed text-[#8A5A00]">
-              未下载 Chinese-CLIP 模型时，自动分类为“启发式分类，非 CLIP”（按 EXIF / 文件名 / 尺寸 / 长宽比推断），结果仅供参考；下载后为中文标签真 zero-shot 分类，并同时启用语义搜索。
+              未下载 Chinese-CLIP 模型时，自动分类只能按拍摄信息、文件名和尺寸粗略推断，结果仅供参考；下载后按画面内容做中文标签分类，并同时启用语义搜索。
             </p>
           )}
           {!ai?.face_available && (
@@ -196,8 +197,8 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                   const r = await api.classifyAssets(null);
                   setClassifyMsg(
                     r.fallback
-                      ? `启发式分类，非 CLIP：已分类 ${r.classified} 项。${r.message}`
-                      : `Chinese-CLIP zero-shot 分类完成：${r.classified} 项。${r.message}`,
+                      ? `粗略分类（未用 AI 模型）：已分类 ${r.classified} 项。${r.message}`
+                      : `AI 分类完成：${r.classified} 项。${r.message}`,
                   );
                 } catch (e) {
                   onError(`分类失败：${String(e)}`);
@@ -206,7 +207,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                 }
               }}
             >
-              对全部素材运行自动分类
+              {taskOf("classify") ? "分类运行中…" : "对全部素材运行自动分类"}
             </Button>
             <Button
               size="sm"
@@ -229,7 +230,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
               }}
               title={ai?.face_available ? "" : "需先下载人脸模型"}
             >
-              运行人脸检测
+              {taskOf("faces") ? "人脸检测运行中…" : "运行人脸检测"}
             </Button>
           </div>
           {(taskOf("classify") || taskOf("faces")) && (
@@ -328,7 +329,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                 }
               }}
             >
-              运行 OCR 索引
+              {taskOf("ocr") ? "OCR 索引运行中…" : "运行 OCR 索引"}
             </Button>
             <Button size="sm" variant="outline" disabled={busy || !ocr || ocr.indexed === 0} onClick={() => setClearOcrOpen(true)}>
               清除 OCR 索引
@@ -366,16 +367,11 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
         <section className="rounded-[10px] bg-white px-4 py-1">
           <dl className="text-[13px]">
             <div className="flex min-h-[44px] items-center justify-between gap-3 border-b border-black/[0.06] py-2 last:border-0">
-              <dt>Chinese-CLIP 模型（ViT-B/16 量化版，约 190.8MB）</dt>
+              <dt>Chinese-CLIP 模型（与上方「AI 模型」为同一个，只需下载一次）</dt>
               <dd className="flex items-center gap-2">
                 {semantic?.model_available ? <Badge color="green">已下载</Badge> : <Badge color="orange">未下载</Badge>}
                 {!semantic?.model_available && (
-                  <Button size="sm" disabled={downloading !== null} onClick={() => download("cnclip")}>
-                    {downloading === "cnclip" ? "下载中…" : "下载"}
-                  </Button>
-                )}
-                {downloading === "cnclip" && (
-                  <Button size="sm" variant="outline" onClick={() => cancel("download")}>取消</Button>
+                  <span className="text-xs text-[#86868B]">在上方「AI 模型」区下载</span>
                 )}
               </dd>
             </div>
@@ -392,7 +388,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
               size="sm"
               variant="outline"
               disabled={busy || !semantic?.model_available}
-              title={semantic?.model_available ? "" : "需先下载语义模型"}
+              title={semantic?.model_available ? "" : "需先在上方 AI 模型区下载 Chinese-CLIP"}
               onClick={async () => {
                 setBusy(true);
                 setSemanticMsg(null);
@@ -407,7 +403,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                 }
               }}
             >
-              运行语义索引
+              {taskOf("semantic") ? "语义索引运行中…" : "运行语义索引"}
             </Button>
             <Button size="sm" variant="outline" disabled={busy || !semantic || semantic.indexed === 0} onClick={() => setClearSemanticOpen(true)}>
               清除语义索引
@@ -443,7 +439,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
         <div><h3 className="mb-1.5 px-1 text-xs font-medium uppercase tracking-[0.04em] text-[#86868B]">自定义 AI 标签词表</h3>
         <section className="rounded-[10px] bg-white p-4">
           <p className="mb-3 text-xs leading-relaxed text-[#86868B]">
-            分类时使用的候选标签。保存在本地 localStorage（picnest.ai_labels），并同步写入后端 models/ai_labels.json。
+            分类时使用的候选标签，保存在本机并同步给分类引擎。改动后重新运行自动分类即可生效。
           </p>
           <div className="mb-3 flex flex-wrap gap-1.5">
             {labels.map((l) => (
@@ -494,8 +490,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
             </dl>
           )}
           <p className="border-t border-black/[0.06] py-3 text-xs leading-relaxed text-[#86868B]">
-            缩略图缓存：thumbs/small（256px，网格）与 thumbs/large（1024px，预览）两档，约 3–6GB / 3万张；
-            可配置缓存上限 + LRU 清理（后端实现后在此处提供清理入口）。
+            缩略图缓存分网格小图与预览大图两档，3 万张约占 3–6GB。缓存可安全删除，之后浏览时会自动重新生成（原图不受影响）。
           </p>
           <div className="flex flex-wrap gap-2 border-t border-black/[0.06] py-3">
             <Button
@@ -504,12 +499,13 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
               onClick={async () => {
                 try {
                   const path = await saveDialog({
-                    title: "备份库（生成文件夹，含 library.db 与元数据）",
+                    title: "备份库（生成文件夹，用于恢复）",
                     defaultPath: "picnest-backup",
                   });
                   if (!path) return;
                   const r = await api.backupLibrary(path);
                   if (!r.ok) onError(`备份失败：${r.message}`);
+                  else setBackupMsg(`备份完成：${path}（含数据库与元数据，可用于恢复）`);
                 } catch (e) {
                   onError(`备份失败：${String(e)}`);
                 }
@@ -523,12 +519,13 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
               onClick={async () => {
                 try {
                   const path = await saveDialog({
-                    title: "导出库（library.db + 元数据 JSON）",
+                    title: "导出库（数据库 + 元数据 JSON，用于迁移）",
                     defaultPath: "picnest-export",
                   });
                   if (!path) return;
                   const r = await api.exportLibrary(path);
                   if (!r.ok) onError(`导出失败：${r.message}`);
+                  else setBackupMsg(`导出完成：${path}（数据库 + 元数据 JSON，便于迁移或二次处理）`);
                 } catch (e) {
                   onError(`导出失败：${String(e)}`);
                 }
@@ -538,6 +535,8 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
             </Button>
             {taskLine("export")}
           </div>
+          <p className="pb-3 text-xs leading-relaxed text-[#86868B]">备份库用于日后恢复（数据库+元数据打包）；导出库多一份可读的元数据 JSON，便于迁移到其他工具。两者都不复制照片原文件。</p>
+          {backupMsg && <p className="mb-3 rounded-lg bg-[#E8F5E9] p-2.5 text-xs text-[#1D1D1F]">{backupMsg}</p>}
         </section></div>
       </div>
     </div>
