@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, type Album, type Asset, type Tag } from "../lib/api";
 import {
@@ -82,6 +82,18 @@ export default function BatchBar({
   const [dateInput, setDateInput] = useState("");
   const [editOpen, setEditOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) setMoreOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setMoreOpen(false); };
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => { window.removeEventListener("pointerdown", onDown); window.removeEventListener("keydown", onKey); };
+  }, [moreOpen]);
 
   const loadedMap = () => new Map((loadedItems ?? []).map((a) => [a.id, a]));
 
@@ -99,106 +111,104 @@ export default function BatchBar({
 
   return (
     <>
-      <div className="absolute bottom-5 left-1/2 z-20 flex max-h-[45%] w-max max-w-[calc(100%-2rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-1 overflow-y-auto rounded-[26px] border border-black/[0.06] bg-white/85 py-1.5 pl-4 pr-2 shadow-[0_8px_32px_rgba(0,0,0,0.16)] backdrop-blur-xl [&>button]:shrink-0">
-        <span className="mr-1 shrink-0 text-[13px] tabular-nums text-[#86868B]">已选 {count} 项</span>
-        <Button size="sm" onClick={() => setTagOpen(true)} disabled={busy}>
+      <div className="absolute bottom-5 left-1/2 z-20 flex w-max max-w-[calc(100%-2rem)] -translate-x-1/2 items-center justify-center gap-1 rounded-full border border-black/[0.06] bg-white/85 py-1.5 pl-4 pr-2 shadow-[0_8px_32px_rgba(0,0,0,0.16)] backdrop-blur-xl [&>button]:shrink-0">
+        <span className="shrink-0 text-[13px] tabular-nums text-[#86868B]">已选 {count} 项</span>
+        <button onClick={onClear} title="清除选择（Esc）" className="mr-1 shrink-0 rounded-full px-2 py-1 text-[13px] text-[#86868B] transition hover:bg-black/[0.05] hover:text-[#1D1D1F]">清除选择</button>
+        <span className="mx-0.5 h-5 w-px shrink-0 bg-black/[0.08]" aria-hidden="true" />
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          title="将选中项全部设为收藏（可撤销）"
+          onClick={() =>
+            run(async () => {
+              const targetIds = [...ids];
+              const prior = fieldMap(
+                await snapshotAssetFields(snapshotDeps, targetIds, loadedMap(), ["favorite"]),
+                "favorite",
+              );
+              for (const id of targetIds) await api.setFavorite(id, true);
+              onUndoable?.(`已收藏 ${targetIds.length} 项`, async () => {
+                for (const [value, groupIds] of groupRestorePlan(restorePlan(targetIds, prior, true))) {
+                  for (const id of groupIds) await api.setFavorite(id, value);
+                }
+              });
+            })
+          }
+        >
+          收藏
+        </Button>
+        <Button size="sm" variant="outline" onClick={() => setTagOpen(true)} disabled={busy}>
           打标签
         </Button>
         <Button size="sm" variant="outline" onClick={() => setAlbumOpen(true)} disabled={busy}>
           加入相簿
         </Button>
-        {albumContext && (
-          <Button size="sm" variant="outline" onClick={() => setRemoveAlbumOpen(true)} disabled={busy}>
-            从相簿移除
-          </Button>
-        )}
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy}
-          onClick={async () => {
-            const dest = await openDialog({ directory: true, multiple: false, title: "选择目标文件夹" });
-            if (!dest || Array.isArray(dest)) return;
-            let inLibrary = true;
-            try {
-              inLibrary = isWithinLibrary(dest, await api.getFolders());
-            } catch {
-              inLibrary = true;
-            }
-            setMoveDestInLibrary(inLibrary);
-            setAddDestToLibrary(true);
-            setMoveDest(dest);
-          }}
-        >
-          移动
-        </Button>
-        <Button size="sm" variant="outline" onClick={() => setRenameOpen(true)} disabled={busy}>
-          重命名
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy}
-          onClick={() => setXmpOpen(true)}
-        >
-          写回 XMP
-        </Button>
-        {personContext && (
-          <Button size="sm" variant="outline" onClick={() => setRemovePersonOpen(true)} disabled={busy}>
-            从此人物移除
-          </Button>
-        )}
-        <Button size="sm" variant="outline" onClick={() => setDateOpen(true)} disabled={busy}>
-          改日期
-        </Button>
-        <Button size="sm" variant="outline" onClick={() => setEditOpen(true)} disabled={busy}>
-          批量编辑
-        </Button>
         <Button size="sm" variant="outline" onClick={() => setExportOpen(true)} disabled={busy}>
           导出
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy}
-          title={petsContext ? "移出误判（重跑 AI 判定不会回加）" : "手动加入宠物集合"}
-          onClick={() => run(async () => { await api.setPetMembership(ids, !petsContext); })}
-        >
-          {petsContext ? "移出宠物" : "加入宠物"}
         </Button>
         {onSlideshow && (
           <Button size="sm" variant="outline" onClick={() => onSlideshow(ids)} disabled={busy}>
             幻灯片
           </Button>
         )}
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy}
-          onClick={() =>
-            run(async () => {
-              const targetIds = [...ids];
-              const toHidden = !hiddenContext;
-              // 先快照操作前隐藏状态，撤销只恢复真正改变的项
-              const prior = fieldMap(
-                await snapshotAssetFields(snapshotDeps, targetIds, loadedMap(), ["hidden"]),
-                "hidden",
-              );
-              await api.setHidden(targetIds, toHidden);
-              onUndoable?.(hiddenContext ? `已取消隐藏 ${targetIds.length} 项` : `已隐藏 ${targetIds.length} 项`, async () => {
-                for (const [value, groupIds] of groupRestorePlan(restorePlan(targetIds, prior, toHidden))) {
-                  await api.setHidden(groupIds, value);
-                }
-              });
-            })
-          }
-        >
-          {hiddenContext ? "取消隐藏" : "隐藏"}
-        </Button>
+        <div ref={moreRef} className="relative shrink-0">
+          <Button size="sm" variant="outline" disabled={busy} aria-haspopup="menu" aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
+            更多
+          </Button>
+          {moreOpen && (
+            <div role="menu" className="absolute bottom-[calc(100%+8px)] right-0 z-30 w-52 overflow-hidden rounded-xl border border-black/[0.06] bg-white/95 py-1 shadow-[0_16px_48px_rgba(0,0,0,0.22)] backdrop-blur-xl">
+              {([
+                { label: "批量编辑", run: () => setEditOpen(true) },
+                { label: "改拍摄日期", run: () => setDateOpen(true) },
+                { label: hiddenContext ? "取消隐藏" : "隐藏", run: () => run(async () => {
+                    const targetIds = [...ids];
+                    const toHidden = !hiddenContext;
+                    const prior = fieldMap(
+                      await snapshotAssetFields(snapshotDeps, targetIds, loadedMap(), ["hidden"]),
+                      "hidden",
+                    );
+                    await api.setHidden(targetIds, toHidden);
+                    onUndoable?.(hiddenContext ? `已取消隐藏 ${targetIds.length} 项` : `已隐藏 ${targetIds.length} 项`, async () => {
+                      for (const [value, groupIds] of groupRestorePlan(restorePlan(targetIds, prior, toHidden))) {
+                        await api.setHidden(groupIds, value);
+                      }
+                    });
+                  }) },
+                { label: petsContext ? "移出宠物" : "加入宠物", run: () => run(async () => { await api.setPetMembership(ids, !petsContext); }) },
+                ...(albumContext ? [{ label: "从相簿移除", run: () => setRemoveAlbumOpen(true) }] : []),
+                ...(personContext ? [{ label: "从此人物移除", run: () => setRemovePersonOpen(true) }] : []),
+              ] as { label: string; run: () => void }[]).map((item) => (
+                <button key={item.label} role="menuitem" className="block w-full px-3.5 py-1.5 text-left text-[13px] transition hover:bg-black/[0.05]" onClick={() => { setMoreOpen(false); item.run(); }}>
+                  {item.label}
+                </button>
+              ))}
+              <div className="my-1 border-t border-black/[0.06]" />
+              <p className="px-3.5 pb-0.5 pt-1 text-[11px] text-[#86868B]">真实文件操作</p>
+              {([
+                { label: "移动到文件夹…", run: async () => {
+                    const dest = await openDialog({ directory: true, multiple: false, title: "选择目标文件夹" });
+                    if (!dest || Array.isArray(dest)) return;
+                    let inLibrary = true;
+                    try { inLibrary = isWithinLibrary(dest, await api.getFolders()); } catch { inLibrary = true; }
+                    setMoveDestInLibrary(inLibrary);
+                    setAddDestToLibrary(true);
+                    setMoveDest(dest);
+                  } },
+                { label: "批量重命名…", run: () => setRenameOpen(true) },
+                { label: "写回 XMP sidecar", run: () => setXmpOpen(true) },
+              ] as { label: string; run: () => void }[]).map((item) => (
+                <button key={item.label} role="menuitem" className="block w-full px-3.5 py-1.5 text-left text-[13px] transition hover:bg-black/[0.05]" onClick={() => { setMoreOpen(false); item.run(); }}>
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        <span className="mx-0.5 h-5 w-px shrink-0 bg-black/[0.08]" aria-hidden="true" />
         <Button size="sm" variant="destructive" onClick={() => setDeleteOpen(true)} disabled={busy}>
           删除
         </Button>
-        <button onClick={onClear} className="ml-1 shrink-0 rounded-full px-2.5 py-1 text-[13px] text-[#86868B] transition hover:bg-black/[0.05] hover:text-[#1D1D1F]">取消</button>
       </div>
 
       <Dialog open={tagOpen} onClose={() => setTagOpen(false)} title="批量打标签">
