@@ -79,7 +79,7 @@ pub fn ai_status(state: &AppState) -> db::AiStatus {
     let (cnclip, vocab) = crate::semantic::cnclip_paths(state);
     let face_det = face_det_model_path(state);
     let face_rec = face_rec_model_path(state);
-    let ffmpeg_available = std::process::Command::new("ffprobe")
+    let ffmpeg_available = crate::proc::command("ffprobe")
         .arg("-version")
         .output()
         .map(|o| o.status.success())

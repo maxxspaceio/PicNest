@@ -18,6 +18,7 @@ pub mod ocr;
 pub mod orientation;
 pub mod persons_extra;
 pub mod places;
+pub mod proc;
 pub mod semantic;
 pub mod tasks;
 pub mod scanner;

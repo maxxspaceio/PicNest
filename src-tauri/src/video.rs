@@ -5,7 +5,6 @@
 
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Clone, Debug, Default)]
 pub struct VideoMeta {
@@ -34,7 +33,7 @@ struct FfprobeFormat {
 
 /// ffprobe 取视频元数据；失败返回 Err(原因字符串)。
 pub fn probe(path: &Path) -> Result<VideoMeta, String> {
-    let out = Command::new("ffprobe")
+    let out = crate::proc::command("ffprobe")
         .args([
             "-v", "quiet",
             "-print_format", "json",
@@ -77,7 +76,7 @@ pub fn extract_frame(path: &Path, seconds: f64, out: &Path) -> Result<(), String
     if let Some(parent) = out.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let status = Command::new("ffmpeg")
+    let status = crate::proc::command("ffmpeg")
         .args([
             "-y", "-v", "error",
             "-ss", &format!("{}", seconds),

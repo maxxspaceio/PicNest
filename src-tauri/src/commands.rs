@@ -3709,17 +3709,17 @@ fn open_in_folder_blocking(state: &AppState, id: i64) -> Result<bool, String> {
     }
     let parent = path.parent().unwrap_or(Path::new("/"));
     #[cfg(target_os = "windows")]
-    let result = std::process::Command::new("explorer")
+    let result = crate::proc::command("explorer")
         .arg("/select,")
         .arg(&path)
         .status();
     #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open")
+    let result = crate::proc::command("open")
         .arg("-R")
         .arg(&path)
         .status();
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open").arg(parent).status();
+    let result = crate::proc::command("xdg-open").arg(parent).status();
     Ok(result.map(|s| s.success()).unwrap_or(false))
 }
 
@@ -3739,14 +3739,14 @@ fn open_file_blocking(state: &AppState, id: i64) -> Result<bool, String> {
     }
     #[cfg(target_os = "windows")]
     // 不经 cmd shell，避免文件名含 & 等特殊字符被再解析执行
-    let result = std::process::Command::new("rundll32")
+    let result = crate::proc::command("rundll32")
         .arg("url.dll,FileProtocolHandler")
         .arg(&path)
         .status();
     #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(&path).status();
+    let result = crate::proc::command("open").arg(&path).status();
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open").arg(&path).status();
+    let result = crate::proc::command("xdg-open").arg(&path).status();
     Ok(result.map(|s| s.success()).unwrap_or(false))
 }
 
