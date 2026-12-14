@@ -771,6 +771,7 @@ Ok(n as i64)
 
 struct EmbeddingCache {
 fingerprint: (i64, i64, i64), // (count, max_asset_id, sum_asset_id)
+include_hidden: bool,
 items: std::sync::Arc<Vec<(i64, Vec<f32>)>>,
 }
 
@@ -786,7 +787,7 @@ if let Ok(mut guard) = EMBEDDING_CACHE.lock() {
 /// 指纹用 (count, max, sum asset_id) 索引列聚合，不扫 blob 长度；
 /// 同 id 向量原地更新的路径（语义索引/clear）都会 invalidate 缓存，
 /// sha 变化清向量/软删/恢复改变 count，故指纹足够判变。
-fn load_embeddings(state: &AppState) -> std::sync::Arc<Vec<(i64, Vec<f32>)>> {
+fn load_embeddings(state: &AppState, include_hidden: bool) -> std::sync::Arc<Vec<(i64, Vec<f32>)>> {
 let empty = || std::sync::Arc::new(Vec::new());
 let conn = match db::connect(state) {
 Ok(c) => c,
@@ -794,8 +795,8 @@ Err(_) => return empty(),
 };
 let fingerprint: (i64, i64, i64) = conn
 .query_row(
-"SELECT COUNT(*), COALESCE(MAX(e.asset_id),0), COALESCE(SUM(e.asset_id),0) \
-FROM embeddings e JOIN assets a ON a.id = e.asset_id WHERE a.deleted_at IS NULL",
+&format!("SELECT COUNT(*), COALESCE(MAX(e.asset_id),0), COALESCE(SUM(e.asset_id),0) \
+FROM embeddings e JOIN assets a ON a.id = e.asset_id WHERE a.deleted_at IS NULL AND a.hidden = {}", if include_hidden {1} else {0}),
 [],
 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
 )
@@ -805,14 +806,14 @@ return empty();
 }
 if let Ok(guard) = EMBEDDING_CACHE.lock() {
 if let Some(cache) = guard.as_ref() {
-if cache.fingerprint == fingerprint {
+if cache.fingerprint == fingerprint && cache.include_hidden == include_hidden {
 return std::sync::Arc::clone(&cache.items);
 }
 }
 }
 let mut items: Vec<(i64, Vec<f32>)> = Vec::new();
 if let Ok(mut stmt) = conn.prepare(
-"SELECT e.asset_id, e.vec FROM embeddings e JOIN assets a ON a.id = e.asset_id WHERE a.deleted_at IS NULL",
+&format!("SELECT e.asset_id, e.vec FROM embeddings e JOIN assets a ON a.id = e.asset_id WHERE a.deleted_at IS NULL AND a.hidden = {}", if include_hidden {1} else {0}),
 ) {
 if let Ok(rows) = stmt.query_map([], |r| {
 Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
@@ -826,6 +827,7 @@ let items = std::sync::Arc::new(items);
 if let Ok(mut guard) = EMBEDDING_CACHE.lock() {
 *guard = Some(EmbeddingCache {
 fingerprint,
+include_hidden,
 items: std::sync::Arc::clone(&items),
 });
 }
@@ -842,6 +844,7 @@ pub fn semantic_search(
 state: &AppState,
 query: &str,
 show_all: bool,
+include_hidden: bool,
 ) -> (Vec<(i64, f32)>, Vec<(i64, f32)>) {
 let query = query.trim();
 if query.is_empty() {
@@ -853,7 +856,7 @@ let (model, vocab) = cnclip_paths(state);
 if !model.exists() || !vocab.exists() {
 return (Vec::new(), Vec::new());
 }
-let embeddings = load_embeddings(state);
+let embeddings = load_embeddings(state, include_hidden);
 if embeddings.is_empty() {
 return (Vec::new(), Vec::new());
 }
@@ -985,11 +988,11 @@ rusqlite::params![id, embedding_to_blob(&[0.1f32, 0.2, 0.3])]).unwrap();
 }
 invalidate_embedding_cache();
 // 无模型：语义搜索直接返回空，且不预加载向量进缓存
-assert!(semantic_search(&state, "海边", false).0.is_empty());
+assert!(semantic_search(&state, "海边", false, false).0.is_empty());
 assert!(EMBEDDING_CACHE.lock().unwrap().is_none(), "no model must not preload embeddings");
 // Arc 共享：两次加载同一份向量，不克隆
-let a = load_embeddings(&state);
-let b = load_embeddings(&state);
+let a = load_embeddings(&state, false);
+let b = load_embeddings(&state, false);
 assert_eq!(a.len(), 3);
 assert!(std::sync::Arc::ptr_eq(&a, &b), "cache hit must share Arc");
 invalidate_embedding_cache();
@@ -1041,7 +1044,7 @@ for (query, expect) in [
 ("一份文档", "document.png"),
 ("森林里的树", "forest.png"),
 ] {
-let (hits, _hidden) = semantic_search(&state, query, false);
+let (hits, _hidden) = semantic_search(&state, query, false, false);
 assert!(!hits.is_empty(), "query {} 无结果（阈值 {}）", query, SEMANTIC_MIN_SCORE);
 let conn = db::connect(&state).unwrap();
 let top_name: String = conn.query_row(

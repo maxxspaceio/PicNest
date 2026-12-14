@@ -397,6 +397,12 @@ pub fn scan_folders_ctx(
                     continue;
                 }
             };
+            // 排除库内部生成目录（缩略图/模型），导入库目录或其父目录不产生反馈资产
+            if entry.path().starts_with(state.library_dir.join("thumbs"))
+                || entry.path().starts_with(state.library_dir.join("models"))
+            {
+                continue;
+            }
             if entry.file_type().is_file() && is_supported(entry.path()) {
                 candidates.push(entry.path().to_path_buf());
             }

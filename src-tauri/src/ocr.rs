@@ -535,7 +535,7 @@ pub fn run_ocr_index_ctx(
     let mut done = 0usize;
     // 批处理：预处理（解码+检测输入）锁外并行，推理逐张持锁，
     // 结果单事务写回。取消在批边界生效，未处理保持 NULL 可续跑；
-    // 已处理（含失败标空串）保留。
+    // 已处理保留；失败不标记，下次可重试。
     for chunk in targets.chunks(8) {
         if ctx.checkpoint() {
             cancelled = true;
@@ -577,8 +577,8 @@ pub fn run_ocr_index_ctx(
                     if errors.len() < 20 {
                         errors.push(format!("{}: {}", path, e));
                     }
-                    // 识别失败也标记为空串，避免每次全量重试同一张坏图
-                    writes.push((*id, String::new()));
+                    // 失败不标记：保持 NULL，文件恢复/模型修复后可重试
+                    // （瞬时失败标记为空串会变成永久无 OCR）
                 }
             }
         }

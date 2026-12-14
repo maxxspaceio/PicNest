@@ -132,13 +132,14 @@ pub fn list_memories_impl(state: &AppState) -> Result<MemoriesOut, String> {
     let seg_input: Vec<(i64, Option<f64>, Option<f64>)> =
         rows.iter().map(|r| (r.ts, r.lat, r.lon)).collect();
     let mut memories: Vec<Memory> = Vec::new();
+    let mut hidden_current = 0i64;
     for (start, end) in segment_ranges(&seg_input) {
         let seg = &rows[start..end];
         if seg.len() < MIN_ITEMS {
             continue;
         }
         // 地点：段内 GPS 质心命名（过半有 GPS 才算有地点，避免单张误导）
-        let gps: Vec<&Row> = seg.iter().filter(|r| r.lat.is_some()).collect();
+        let gps: Vec<&Row> = seg.iter().filter(|r| r.lat.is_some() && r.lon.is_some()).collect();
         let place = if gps.len() * 2 >= seg.len() && !gps.is_empty() {
             let lat = gps.iter().map(|r| r.lat.unwrap()).sum::<f64>() / gps.len() as f64;
             let lon = gps.iter().map(|r| r.lon.unwrap()).sum::<f64>() / gps.len() as f64;
@@ -176,6 +177,7 @@ pub fn list_memories_impl(state: &AppState) -> Result<MemoriesOut, String> {
             None => format!("{}|time", &start_at[0..10.min(start_at.len())]),
         };
         if hidden_keys.contains(&key) {
+            hidden_current += 1;
             continue;
         }
         let cover = seg
@@ -206,7 +208,7 @@ pub fn list_memories_impl(state: &AppState) -> Result<MemoriesOut, String> {
     memories.reverse(); // 最近的在前
     Ok(MemoriesOut {
         memories,
-        hidden_count: hidden_keys.len() as i64,
+        hidden_count: hidden_current,
     })
 }
 

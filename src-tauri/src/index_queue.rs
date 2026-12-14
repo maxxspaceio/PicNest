@@ -44,6 +44,9 @@ pub struct IndexQueueStatus {
 struct QueueInner {
     running: bool,
     rerun_requested: bool,
+    /// 当前 kind 的任务是否由队列自己持有（等待手动任务时为 false，
+    /// 取消队列不得误取消手动任务）
+    owns_current: bool,
     current: String,
     current_kind: String,
     done: u64,
@@ -54,6 +57,7 @@ struct QueueInner {
 static INNER: Mutex<QueueInner> = Mutex::new(QueueInner {
     running: false,
     rerun_requested: false,
+    owns_current: false,
     current: String::new(),
     current_kind: String::new(),
     done: 0,
@@ -76,14 +80,19 @@ pub fn is_paused() -> bool {
 /// 使其在下一张图前停下。无轮次在跑时返回 false。
 pub fn cancel_queue(state: &AppState) -> bool {
     let current_kind = {
-        let inner = INNER.lock().unwrap();
+        let mut inner = INNER.lock().unwrap();
         if !inner.running {
             return false;
         }
-        inner.current_kind.clone()
+        // 用户取消优先于此前排队的 rerun，不立即自动重启
+        inner.rerun_requested = false;
+        if inner.owns_current {
+            inner.current_kind.clone()
+        } else {
+            String::new()
+        }
     };
     CANCELLED.store(true, Ordering::SeqCst);
-    // 暂停中取消也要能停：解除暂停让检查点醒来看到取消
     PAUSED.store(false, Ordering::SeqCst);
     if !current_kind.is_empty() {
         state.tasks.cancel(&current_kind);
@@ -96,7 +105,7 @@ fn pending_sql(kind_name: &str) -> Option<&'static str> {
         "ocr" => Some("SELECT id FROM assets WHERE kind='image' AND deleted_at IS NULL AND hidden=0 AND ocr_text IS NULL ORDER BY id"),
         "semantic" => Some("SELECT a.id FROM assets a LEFT JOIN embeddings e ON e.asset_id = a.id WHERE a.kind='image' AND a.deleted_at IS NULL AND a.hidden=0 AND e.asset_id IS NULL ORDER BY a.id"),
         "faces" => Some("SELECT id FROM assets WHERE kind='image' AND deleted_at IS NULL AND hidden=0 AND faces_checked=0 ORDER BY id"),
-        "classify" => Some("SELECT id FROM assets WHERE deleted_at IS NULL AND hidden=0 AND (ai_tags='[]' OR ai_tags='' OR ai_tags IS NULL) ORDER BY id"),
+        "classify" => Some("SELECT id FROM assets WHERE deleted_at IS NULL AND hidden=0 AND (ai_tags='[]' OR ai_tags='' OR ai_tags IS NULL OR (kind='image' AND ai_tag_source='heuristic')) ORDER BY id"),
         _ => None,
     }
 }
@@ -214,6 +223,7 @@ pub fn run_queue_once(state: &AppState) -> String {
                 let mut inner = INNER.lock().unwrap();
                 inner.current = format!("{}（等待手动任务完成）", kind_label(kind_name));
                 inner.current_kind = kind_name.to_string();
+                inner.owns_current = false;
             }
             std::thread::sleep(std::time::Duration::from_millis(300));
         };
@@ -225,6 +235,7 @@ pub fn run_queue_once(state: &AppState) -> String {
             let mut inner = INNER.lock().unwrap();
             inner.current = kind_label(kind_name).to_string();
             inner.current_kind = kind_name.to_string();
+            inner.owns_current = true;
             inner.done = 0;
             inner.total = ids.len() as u64;
         }
@@ -313,7 +324,7 @@ pub fn enqueue(state: AppState) {
         }
         inner.running = true;
     }
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("picnest-index-queue".into())
         .spawn(move || loop {
             let message = run_queue_once(&state);
@@ -321,6 +332,7 @@ pub fn enqueue(state: AppState) {
             inner.last_message = message;
             inner.current = String::new();
             inner.current_kind = String::new();
+            inner.owns_current = false;
             inner.done = 0;
             inner.total = 0;
             if inner.rerun_requested {
@@ -333,8 +345,13 @@ pub fn enqueue(state: AppState) {
             CANCELLED.store(false, Ordering::SeqCst);
             inner.running = false;
             break;
-        })
-        .ok();
+        });
+    if spawned.is_err() {
+        // 线程启动失败：回滚 running，否则队列永久卡死
+        let mut inner = INNER.lock().unwrap();
+        inner.running = false;
+        inner.last_message = "自动索引启动失败（系统线程不足），可稍后重试".into();
+    }
 }
 
 #[cfg(test)]

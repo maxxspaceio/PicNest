@@ -141,11 +141,11 @@ pub fn backfill_gps(conn: &rusqlite::Connection) -> i64 {
     };
     let mut filled = 0i64;
     for (id, path) in candidates {
-        let gps = if Path::new(&path).exists() {
-            crate::scanner::read_exif(Path::new(&path)).2
-        } else {
-            None
-        };
+        if !Path::new(&path).exists() {
+            // 离线/未连接：不标记已检查，重连后下次回填
+            continue;
+        }
+        let gps = crate::scanner::read_exif(Path::new(&path)).2;
         let (lat, lon) = match gps {
             Some((la, lo)) => {
                 filled += 1;

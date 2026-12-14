@@ -450,9 +450,9 @@ pub fn classify_assets_ctx(
     ctx.report(0, total, "AI 分类");
     let mut cancelled = false;
     // 待写结果：(asset_id, ai_tags_json, 回填向量 blob)
-    let mut writes: Vec<(i64, String, Option<Vec<u8>>)> = Vec::new();
+    let mut writes: Vec<(i64, String, Option<Vec<u8>>, &'static str)> = Vec::new();
     let flush_writes = |conn: &rusqlite::Connection,
-                            writes: &mut Vec<(i64, String, Option<Vec<u8>>)>,
+                            writes: &mut Vec<(i64, String, Option<Vec<u8>>, &'static str)>,
                             classified: &mut i64| {
         if writes.is_empty() {
             return;
@@ -460,15 +460,15 @@ pub fn classify_assets_ctx(
         if let Ok(tx) = conn.unchecked_transaction() {
             let mut ok = 0i64;
             {
-                if let Ok(mut upd) = tx.prepare("UPDATE assets SET ai_tags = ?1 WHERE id = ?2") {
+                if let Ok(mut upd) = tx.prepare("UPDATE assets SET ai_tags = ?1, ai_tag_source = ?3 WHERE id = ?2") {
                     if let Ok(mut ins) = tx.prepare(
                         "INSERT OR IGNORE INTO embeddings (asset_id, vec) VALUES (?2, ?1)",
                     ) {
-                        for (id, json, emb_blob) in writes.iter() {
+                        for (id, json, emb_blob, source) in writes.iter() {
                             if let Some(blob) = emb_blob {
                                 let _ = ins.execute(rusqlite::params![blob, id]);
                             }
-                            if upd.execute(rusqlite::params![json, id]).is_ok() {
+                            if upd.execute(rusqlite::params![json, id, source]).is_ok() {
                                 ok += 1;
                             }
                         }
@@ -528,15 +528,19 @@ pub fn classify_assets_ctx(
                     }
                 }
             }
+            let mut source = "zero_shot";
             if tags.is_empty() {
                 tags = heuristic_labels(asset, &labels);
+                // 启发式结果本轮不再反复入队；模型下载成功时会把
+                // heuristic_final 图片重置为待重分类（见 download_model）
+                source = "heuristic_final";
                 if !tags.is_empty() {
                     heuristic_count += 1;
                 }
             }
             if !tags.is_empty() {
                 let json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
-                writes.push((asset.id, json, backfill));
+                writes.push((asset.id, json, backfill, source));
             }
         }
         done += chunk.len();
@@ -978,7 +982,7 @@ impl ClusterState {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT f.person_id, f.embedding FROM faces f JOIN assets a ON a.id = f.asset_id \
              WHERE f.person_id IS NOT NULL AND f.embedding IS NOT NULL AND f.ignored = 0 \
-             AND a.deleted_at IS NULL",
+             AND a.deleted_at IS NULL AND a.hidden = 0",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
@@ -1172,9 +1176,10 @@ pub fn apply_detections(
         }
         confirmed += 1;
     }
-    // 本次未检出的旧脸删除（人物行保留；空人物在列表查询中被 HAVING 过滤）
+    // 本次未检出的旧脸：已归属人物的保留（人工整理不因漏检/框偏移消失），
+    // 未归属的删除（人物行保留；空人物在列表查询中被 HAVING 过滤）
     for (ei, ex) in existing.iter().enumerate() {
-        if !ex_matched[ei] {
+        if !ex_matched[ei] && ex.2.is_none() {
             let _ = conn.execute("DELETE FROM faces WHERE id = ?1", rusqlite::params![ex.0]);
         }
     }
@@ -1398,8 +1403,10 @@ pub fn detect_faces_ctx(
             }
         };
         total_faces += apply_detections(&conn, asset.id, &dets, &mut clusters);
-        // 只有检测真正成功才标记已检测（无脸也算），整批回写
-        checked_ids.push(asset.id);
+        // 识别模型不可用时不标记已检测：下载 SFace 后自动队列会重跑聚类
+        if rec_available {
+            checked_ids.push(asset.id);
+        }
         }
         if !checked_ids.is_empty() {
             if let Ok(tx) = conn.unchecked_transaction() {
@@ -1647,11 +1654,11 @@ mod tests {
         };
         assert_eq!(person_of(face_zhang), Some(zhang), "已命名人物归属被重检破坏");
         assert_eq!(person_of(face_li), Some(li), "拆分人物归属被重检破坏");
-        // stale 旧脸已删，人物李四仍在
+        // stale 旧脸已归属人物：漏检不删，人工整理保留
         let stale_left: i64 = conn
             .query_row("SELECT COUNT(*) FROM faces WHERE id = ?1", rusqlite::params![face_stale], |r| r.get(0))
             .unwrap();
-        assert_eq!(stale_left, 0);
+        assert_eq!(stale_left, 1);
         // ignored 仍只有一条且未被加回
         let ignored_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM faces WHERE asset_id = ?1 AND ignored = 1", rusqlite::params![asset_id], |r| r.get(0))

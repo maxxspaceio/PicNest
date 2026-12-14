@@ -20,8 +20,8 @@ struct LibraryMetadata {
     note: String,
 }
 
-fn build_metadata(state: &AppState) -> Result<LibraryMetadata, String> {
-    let conn = db::connect(state).map_err(|e| e.to_string())?;
+fn build_metadata_from(db_path: &std::path::Path) -> Result<LibraryMetadata, String> {
+    let conn = db::connect_path(db_path).map_err(|e| e.to_string())?;
     let total: i64 = conn
         .query_row("SELECT COUNT(*) FROM assets WHERE deleted_at IS NULL", [], |r| r.get(0))
         .unwrap_or(0);
@@ -91,6 +91,12 @@ pub fn export_library_ctx(
     if same_file {
         return Err("导出目标就是正在使用的数据库文件，已拒绝以免清空原库，请换一个目录".into());
     }
+    if db_target.exists() || meta_target.exists() {
+        return Err(format!(
+            "目标目录已有备份文件（{}），已拒绝覆盖，请换一个空目录",
+            db_target.display()
+        ));
+    }
     // VACUUM INTO 生成一致性快照（不怕 WAL 未合并/并发写），先写临时文件再改名
     let tmp_target = db_target.with_extension("db.exporting");
     let _ = std::fs::remove_file(&tmp_target);
@@ -105,11 +111,12 @@ pub fn export_library_ctx(
         let _ = std::fs::remove_file(&tmp_target);
         return Err("导出已取消（临时快照已删除，目标未改动）".into());
     }
+    // metadata 从快照本身生成，与快照计数一致（并发写入不串）
+    let meta = build_metadata_from(&tmp_target)?;
     std::fs::rename(&tmp_target, &db_target).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_target);
         format!("保存导出数据库失败: {}", e)
     })?;
-    let meta = build_metadata(state)?;
     let json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
     std::fs::write(&meta_target, json).map_err(|e| format!("写 metadata.json 失败: {}", e))?;
     Ok(format!(

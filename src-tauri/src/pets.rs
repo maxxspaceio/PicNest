@@ -120,13 +120,13 @@ pub fn store_ai_pets(state: &AppState, judged: &[(i64, String, f64)]) -> Result<
     tx.commit().map_err(|e| e.to_string())
 }
 
-/// 重新判定：对已有语义向量的可见图片用宠物提示词打分，
+/// 重新判定：对已有语义向量的图片（含已隐藏，取消隐藏后判定仍在）用宠物提示词打分，
 /// 最高分 >= 阈值入选；AI 标签含猫/狗/宠物的也入选（标签来自
 /// 同一 CN-CLIP 分类或用户词表）。无模型时清空 AI 判定并说明。
 pub fn refresh_pets_impl(state: &AppState) -> Result<PetStatus, String> {
     let sem = crate::semantic::semantic_status(state);
     if !sem.model_available {
-        store_ai_pets(state, &[])?;
+        // 模型不可用时保留既有 AI 判定，不清空
         return pet_status_impl(state);
     }
     let labels: Vec<String> = PET_LABELS.iter().map(|s| s.to_string()).collect();
@@ -139,7 +139,7 @@ pub fn refresh_pets_impl(state: &AppState) -> Result<PetStatus, String> {
         let mut stmt = conn
             .prepare(
                 "SELECT e.asset_id, e.vec FROM embeddings e JOIN assets a ON a.id = e.asset_id \
-                 WHERE a.kind = 'image' AND a.deleted_at IS NULL AND a.hidden = 0",
+                 WHERE a.kind = 'image' AND a.deleted_at IS NULL",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -163,7 +163,7 @@ pub fn refresh_pets_impl(state: &AppState) -> Result<PetStatus, String> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, ai_tags FROM assets WHERE kind = 'image' \
-                 AND deleted_at IS NULL AND hidden = 0 AND ai_tags != '[]'",
+                 AND deleted_at IS NULL AND ai_tags != '[]'",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt

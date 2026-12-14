@@ -62,16 +62,18 @@ pub fn write_sidecar(asset: &Asset, tags: &[Tag], description: &str) -> std::io:
     // 已有其他软件（如 Lightroom）写的 sidecar 不覆盖，只更新 PicNest 自己写的
     if sidecar.exists() {
         let existing = std::fs::read_to_string(&sidecar).unwrap_or_default();
-        if !existing.contains("PicNest") {
+        if !existing.contains("x:xmptk=\"PicNest\"") {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 "已有其他软件的 XMP sidecar，未覆盖",
             ));
         }
     }
-    let tmp = PathBuf::from(format!("{}.xmp.tmp", asset.path));
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = PathBuf::from(format!("{}.xmp.tmp-{}-{}", asset.path, std::process::id(), seq));
     {
-        let mut file = std::fs::File::create(&tmp)?;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         file.write_all(render_xmp(asset, tags, description).as_bytes())?;
     }
     std::fs::rename(&tmp, &sidecar)?;

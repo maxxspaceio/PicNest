@@ -99,7 +99,17 @@ pub fn extract_frame(path: &Path, seconds: f64, out: &Path) -> Result<(), String
 /// 关键帧 pHash：首帧与中间帧各算一个，返回 (首帧 phash, 中间帧 phash)。
 /// 任一帧失败则该项为 None；两帧都失败返回 (None, None)。
 pub fn keyframe_phashes(path: &Path, duration: f64) -> (Option<String>, Option<String>) {
-    let tmp = std::env::temp_dir().join(format!("picnest-frame-{}", std::process::id()));
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!(
+        "picnest-frame-{}-{}-{}",
+        std::process::id(),
+        seq,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     let _ = std::fs::create_dir_all(&tmp);
     let first = tmp.join("first.jpg");
     let mid = tmp.join("mid.jpg");
@@ -110,8 +120,7 @@ pub fn keyframe_phashes(path: &Path, duration: f64) -> (Option<String>, Option<S
     let mid_phash = extract_frame(path, mid_t, &mid)
         .ok()
         .and_then(|_| crate::hash::phash_file(&mid));
-    let _ = std::fs::remove_file(&first);
-    let _ = std::fs::remove_file(&mid);
+    let _ = std::fs::remove_dir_all(&tmp);
     (first_phash, mid_phash)
 }
 
