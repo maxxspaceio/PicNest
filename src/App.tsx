@@ -229,7 +229,7 @@ export default function App() {
   const [deleteSmartTarget, setDeleteSmartTarget] = useState<SmartFolder | null>(null);
   const [hiddenUnlocked, setHiddenUnlocked] = useState(false);
   const [hiddenConfirmOpen, setHiddenConfirmOpen] = useState(false);
-  const [focusedIndex, setFocusedIndex] = useState(0);
+  const [focusedIndex, setFocusedIndex] = useState(-1);
   const [gridCell, setGridCell] = useState(() => {
     const v = Number(localStorage.getItem("picnest.gridCell"));
     return v >= 72 && v <= 360 ? v : 176;
@@ -504,7 +504,7 @@ export default function App() {
   useEffect(() => {
     setSelectedIds(new Set());
     setDetailAsset(null);
-    setFocusedIndex(0);
+    setFocusedIndex(-1);
     offsetRef.current = 0;
     setScrollResetToken((t) => t + 1);
     void loadPage(0, false);
@@ -681,7 +681,7 @@ export default function App() {
   const jumpToOffset = useCallback(
     (offset: number) => {
       setSelectedIds(new Set());
-      setFocusedIndex(0);
+      setFocusedIndex(-1);
       setScrollResetToken((t) => t + 1);
       void loadPage(offset, false);
     },
@@ -776,7 +776,11 @@ export default function App() {
           viewType: view.type,
           smartManageOpen: view.type === "smart" && view.folderId === -1,
         });
-        if (scope !== "grid") return;
+        if (e.key === "Escape" && scope === "grid" && selectedIds.size > 0 && !menu) {
+        setSelectedIds(new Set());
+        return;
+      }
+      if (scope !== "grid") return;
         e.preventDefault();
         void selectAllCurrentView();
       }
@@ -814,17 +818,17 @@ export default function App() {
       const list = itemsRef.current;
       if (list.length === 0) return;
       const cols = Math.max(1, columnsRef.current);
-      const focused = list[Math.min(focusedIndex, list.length - 1)];
+      const focused = focusedIndex >= 0 ? list[Math.min(focusedIndex, list.length - 1)] : undefined;
       const targetIds = selectedIds.size > 0 ? [...selectedIds] : focused ? [focused.id] : [];
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       switch (e.key) {
         case "ArrowRight":
           e.preventDefault();
-          setFocusedIndex((i) => Math.min(list.length - 1, i + 1));
+          setFocusedIndex((i) => (i < 0 ? 0 : Math.min(list.length - 1, i + 1)));
           break;
         case "ArrowLeft":
           e.preventDefault();
-          setFocusedIndex((i) => Math.max(0, i - 1));
+          setFocusedIndex((i) => (i < 0 ? 0 : Math.max(0, i - 1)));
           break;
         case "ArrowDown":
           e.preventDefault();
@@ -1521,6 +1525,7 @@ export default function App() {
                 `${c.label}色标记`,
                 colorChip?.value === c.value,
                 () => {
+                  if (!isGridView) setView({ type: "all" });
                   const chip: Chip = { kind: "color", value: c.value, label: `${c.label}色标记` };
                   setChips((prev) =>
                     colorChip?.value === c.value ? removeChip(prev, chip) : addChip(prev, chip),
@@ -1665,13 +1670,16 @@ export default function App() {
           {view.type !== "settings" && view.type !== "duplicates" && view.type !== "persons" && view.type !== "recently_deleted" && view.type !== "places" && view.type !== "memories" && !(view.type === "smart" && view.folderId === -1) && (
             <header className="relative z-20 border-b border-black/[0.08] bg-white/80 px-5 pb-3 pt-4 backdrop-blur-xl">
               <div className="flex items-center gap-3">
-                <div className="min-w-0 shrink-0">
-                  <h2 className="truncate text-[22px] font-semibold leading-7 tracking-tight">{viewTitle().replace(/^(标签|智能文件夹|AI 标签|相簿)：/, "")}</h2>
+                <div className="min-w-0 shrink">
+                  {/^(标签|智能文件夹|AI 标签|相簿)：/.test(viewTitle()) && (
+                    <p className="text-[11px] leading-3 text-[#86868B]">{viewTitle().split("：")[0]}</p>
+                  )}
+                  <h2 className="truncate text-[22px] font-semibold leading-7 tracking-tight" title={viewTitle()}>{viewTitle().replace(/^(标签|智能文件夹|AI 标签|相簿)：/, "")}</h2>
                   <p className="text-xs tabular-nums text-[#86868B]">{loading ? "正在加载" : `${total.toLocaleString()} 项`}</p>
                 </div>
                 <div className="flex-1" />
                 <form
-                  className="relative w-64 shrink-0"
+                  className="relative w-64 min-w-[150px] shrink"
                   onSubmit={(e) => {
                     e.preventDefault();
                     if (suggestOpen && suggestIndex >= 0 && suggestions[suggestIndex]) {
@@ -1717,7 +1725,7 @@ export default function App() {
                       }
                     }}
                     placeholder="搜索，或输入人物/地点/标签"
-                    className="h-8 w-full rounded-full bg-black/[0.06] pl-8 pr-9 text-[13px] outline-none transition duration-150 placeholder:text-[#86868B] focus:bg-white focus:shadow-[0_0_0_3px_rgba(0,122,255,0.25)]"
+                    className={`h-8 w-full rounded-full bg-black/[0.06] pl-8 text-[13px] outline-none transition duration-150 placeholder:text-[#86868B] focus:bg-white focus:shadow-[0_0_0_3px_rgba(0,122,255,0.25)] ${(queryInput || query) ? "pr-16" : "pr-9"}`}
                   />
                   {suggestOpen && suggestions.length > 0 && (
                     <ul
@@ -1789,7 +1797,7 @@ export default function App() {
                     <span className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${showFilters ? "bg-white" : "bg-[#FF3B30]"}`} />
                   )}
                 </button>
-                <label className="flex shrink-0 items-center gap-1.5 text-xs text-[#86868B]" title="网格密度（也可 Ctrl+滚轮缩放）">
+                <label className="flex shrink-0 items-center gap-1.5 text-xs text-[#86868B] max-[1280px]:hidden" title="网格密度（也可 Ctrl+滚轮缩放）">
                   <span className="text-[10px]">小</span>
                   <input
                     type="range" min={72} max={360} step={4} value={gridCell}
@@ -1799,10 +1807,10 @@ export default function App() {
                   />
                   <span className="text-[13px]">大</span>
                 </label>
-                <button type="button" disabled={items.length === 0} title="幻灯片播放当前已加载素材" onClick={() => setSlideshow({ assets: items, index: Math.min(focusedIndex, items.length - 1) })} className="h-8 shrink-0 rounded-full px-3 text-[13px] text-[#007AFF] transition duration-150 hover:bg-black/[0.05] disabled:opacity-40">
+                <button type="button" disabled={items.length === 0} title="幻灯片播放当前已加载素材" onClick={() => setSlideshow({ assets: items, index: Math.max(0, Math.min(focusedIndex, items.length - 1)) })} className="h-8 shrink-0 rounded-full px-3 text-[13px] text-[#007AFF] transition duration-150 hover:bg-black/[0.05] disabled:opacity-40 max-[1100px]:hidden">
                   幻灯片
                 </button>
-                <button type="button" onClick={selectAllCurrentView} disabled={selectingAll || total === 0} title="全选当前筛选下的全部素材（Ctrl+A）" className="h-8 shrink-0 rounded-full px-3 text-[13px] text-[#007AFF] transition duration-150 hover:bg-black/[0.05] disabled:opacity-40">
+                <button type="button" onClick={selectAllCurrentView} disabled={selectingAll || total === 0} title="全选当前筛选下的全部素材（Ctrl+A）" className="h-8 shrink-0 rounded-full px-3 max-[1024px]:hidden text-[13px] text-[#007AFF] transition duration-150 hover:bg-black/[0.05] disabled:opacity-40">
                   {selectingAll ? "全选中…" : "全选"}
                 </button>
                 <button type="button" onClick={importFolders} disabled={importing} className="flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-[13px] text-[#007AFF] transition duration-150 hover:bg-black/[0.05] disabled:opacity-40">
@@ -1810,7 +1818,7 @@ export default function App() {
                   <span>{importing ? "导入中…" : "导入"}</span>
                 </button>
               </div>
-              {chips.length > 0 && (
+              {(chips.length > 0 || minSizeMB || maxSizeMB || minDuration || maxDuration) && (
                 <div className="mt-2.5 flex flex-wrap items-center gap-1.5" aria-label="已选筛选条件">
                   {chips.map((chip) => (
                     <span
@@ -1822,9 +1830,22 @@ export default function App() {
                       <button
                         type="button"
                         aria-label={`移除筛选 ${chipCategory(chip)} ${chip.label}`}
-                        className="flex h-4 w-4 items-center justify-center rounded-full transition hover:bg-[#007AFF]/20"
+                        className="flex h-5 w-5 items-center justify-center rounded-full transition hover:bg-[#007AFF]/20"
                         onClick={() => setChips((prev) => removeChip(prev, chip))}
                       >
+                        <IconX size={10} />
+                      </button>
+                    </span>
+                  ))}
+                  {([
+                    minSizeMB ? { label: `大小 ≥ ${minSizeMB} MB`, clear: () => setMinSizeMB("") } : null,
+                    maxSizeMB ? { label: `大小 ≤ ${maxSizeMB} MB`, clear: () => setMaxSizeMB("") } : null,
+                    minDuration ? { label: `时长 ≥ ${minDuration} 秒`, clear: () => setMinDuration("") } : null,
+                    maxDuration ? { label: `时长 ≤ ${maxDuration} 秒`, clear: () => setMaxDuration("") } : null,
+                  ].filter(Boolean) as { label: string; clear: () => void }[]).map((f) => (
+                    <span key={f.label} className="inline-flex items-center gap-1 rounded-full bg-[#007AFF]/10 py-[3px] pl-2.5 pr-1 text-xs text-[#007AFF]">
+                      <span className="font-medium">{f.label}</span>
+                      <button type="button" aria-label={`移除筛选 ${f.label}`} className="flex h-5 w-5 items-center justify-center rounded-full transition hover:bg-[#007AFF]/20" onClick={f.clear}>
                         <IconX size={10} />
                       </button>
                     </span>
@@ -1832,7 +1853,7 @@ export default function App() {
                   <button
                     type="button"
                     className="rounded-full px-2 py-[3px] text-xs text-[#86868B] transition hover:bg-black/[0.05] hover:text-[#1D1D1F]"
-                    onClick={() => setChips([])}
+                    onClick={() => { setChips([]); setMinSizeMB(""); setMaxSizeMB(""); setMinDuration(""); setMaxDuration(""); }}
                   >
                     清除全部
                   </button>
@@ -1932,6 +1953,11 @@ export default function App() {
                   <label className="flex flex-col gap-1">时长 ≤ (秒)
                     <Input type="number" min={0} value={maxDuration} onChange={(e) => setMaxDuration(e.target.value)} className="w-24" />
                   </label>
+                  {((dateChip?.from && dateChip?.to && dateChip.from > dateChip.to) ||
+                    (minSizeMB && maxSizeMB && Number(minSizeMB) > Number(maxSizeMB)) ||
+                    (minDuration && maxDuration && Number(minDuration) > Number(maxDuration))) && (
+                    <span className="pb-1.5 text-xs text-[#FF3B30]">区间下限大于上限，结果会为空，请调整。</span>
+                  )}
                   <button type="button" className="pb-1.5 text-[13px] text-[#007AFF] hover:underline" onClick={() => {
                     setChips([]);
                     setMinSizeMB(""); setMaxSizeMB("");
@@ -2064,10 +2090,10 @@ export default function App() {
                     toggleSelect(id, additive, shift);
                   }} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} onLoadPrev={loadPrev} hasMore={windowStart + items.length < total} groupByMonth={groupByMonth} timeBuckets={timeBuckets} onJumpToOffset={jumpToOffset} scrollResetToken={scrollResetToken} loadingMore={loadingMore} totalCount={total} bottomInset={selectedIds.size > 0 ? 96 : 0} badgeText={(a) => (a.semantic_score != null ? "语义" : a.is_pet && a.pet_label ? a.pet_label : null)}
                   emptyAction={
-                    query || chips.length > 0
+                    query || chips.length > 0 || minSizeMB || maxSizeMB || minDuration || maxDuration
                       ? {
                           label: "清除搜索与筛选",
-                          onClick: () => { setQuery(""); setQueryInput(""); setChips([]); },
+                          onClick: () => { setQuery(""); setQueryInput(""); setChips([]); setMinSizeMB(""); setMaxSizeMB(""); setMinDuration(""); setMaxDuration(""); },
                         }
                       : undefined
                   }
