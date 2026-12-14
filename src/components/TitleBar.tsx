@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import logoUrl from "../assets/logo.svg";
+import Logo from "./Logo";
 
 /**
  * 自定义标题栏（窗口 decorations:false）：
@@ -54,7 +54,7 @@ export default function TitleBar() {
       className="flex h-10 shrink-0 select-none items-stretch border-b border-black/[0.08] bg-[#F5F5F7]/90 backdrop-blur-xl"
     >
       <div className="flex items-center gap-2 pl-3">
-        <img src={logoUrl} alt="" className="pointer-events-none h-5 w-5 rounded-[5px]" />
+        <Logo className="pointer-events-none h-5 w-5 rounded-[5px]" />
         <span className="text-[13px] font-semibold tracking-tight">PicNest</span>
       </div>
       <div className="flex-1" />

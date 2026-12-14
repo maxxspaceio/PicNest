@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import logoUrl from "./assets/logo.svg";
+import Logo from "./components/Logo";
 import {
   api,
   convertFileSrc,
@@ -1982,7 +1982,7 @@ export default function App() {
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : stats !== null && stats.total === 0 && view.type === "all" && !query && chips.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center px-8">
-                  <img src={logoUrl} alt="" className="mb-4 h-16 w-16 rounded-[14px]" />
+                  <Logo className="mb-4 h-16 w-16 rounded-[14px]" />
                   <h3 className="text-[22px] font-semibold tracking-tight">欢迎使用 PicNest</h3>
                   <p className="mt-1.5 max-w-md text-center text-[13px] leading-relaxed text-[#86868B]">
                     照片留在原地，PicNest 只建索引。三步开始：
