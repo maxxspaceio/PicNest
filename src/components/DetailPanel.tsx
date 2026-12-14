@@ -310,7 +310,7 @@ export default function DetailPanel({
               {assetPersons.map((ap) => (
                 <div key={ap.face_id} className="rounded-[10px] bg-[#F5F5F7] p-2.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="min-w-0 truncate text-[13px] font-medium">{ap.person_name ?? "未命名人物"}</span>
+                    <span className="min-w-0 truncate text-[13px] font-medium">{ap.person_name ?? (ap.person_id ? "未命名人物" : "未归属人脸")}</span>
                     <span className="shrink-0 text-xs tabular-nums text-[#86868B]">{Math.round(ap.confidence * 100)}%</span>
                   </div>
                   <div className="mt-2 flex items-center gap-1.5">
@@ -330,6 +330,7 @@ export default function DetailPanel({
                         setBusy(true);
                         try {
                           await api.assignFaceToPerson(ap.face_id, Number(reassign[ap.face_id]));
+                          setReassign((m) => ({ ...m, [ap.face_id]: "" }));
                           await loadPersons();
                           await refresh();
                         } catch (e) { onError(`改派失败：${String(e)}`); }
@@ -337,9 +338,11 @@ export default function DetailPanel({
                       }}>
                       改派
                     </Button>
-                    <Button size="sm" variant="outline" disabled={busy} onClick={() => setRemoveTarget(ap)}>
-                      不是他
-                    </Button>
+                    {ap.person_id != null && (
+                      <Button size="sm" variant="outline" disabled={busy} onClick={() => setRemoveTarget(ap)}>
+                        不是他
+                      </Button>
+                    )}
                   </div>
                 </div>
               ))}

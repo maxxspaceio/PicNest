@@ -176,6 +176,7 @@ export interface LibraryStats {
   panoramas: number;
   animated: number;
   pets: number;
+  favorites: number;
 }
 
 export interface AiStatus {
@@ -404,6 +405,9 @@ export const api = {
   findDuplicates: () => invoke<DuplicateGroup[]>("find_duplicates"),
 
   listSmartFolders: () => invoke<SmartFolder[]>("list_smart_folders"),
+  updateSmartFolder: (id: number, name: string, rules: string) =>
+    invoke<boolean>("update_smart_folder", { id, name, rules }),
+  getAssetPaths: (ids: number[]) => invoke<string[]>("get_asset_paths", { ids }),
   createSmartFolder: (name: string, rules: string) =>
     invoke<SmartFolder>("create_smart_folder", { name, rules }),
   deleteSmartFolder: (id: number) =>
@@ -530,6 +534,10 @@ export interface PersonSuggestion {
   similarity: number;
 }
 
+export function safeSetItem(key: string, value: string): void {
+  try { localStorage.setItem(key, value); } catch { /* 存储不可用时静默 */ }
+}
+
 // ---------- Helpers ----------
 
 export const DEFAULT_AI_LABELS = [
@@ -560,7 +568,7 @@ export function loadAiLabels(): string[] {
 }
 
 export function saveAiLabelsLocal(labels: string[]) {
-  localStorage.setItem("picnest.ai_labels", JSON.stringify(labels));
+  safeSetItem("picnest.ai_labels", JSON.stringify(labels));
 }
 
 /** Thumbnail URL for grid / preview; falls back to the original file path. */

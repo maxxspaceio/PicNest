@@ -28,6 +28,23 @@ describe("invoke 参数 camelCase 契约", () => {
     expect(keys.length).toBeGreaterThan(50);
   });
 
+  it("全部 invoke 命令名可扫描（含嵌套泛型）且无重复", () => {
+    const names: string[] = [];
+    let idx = 0;
+    while (true) {
+      const at = wrappers.indexOf("invoke", idx);
+      if (at < 0) break;
+      const m = wrappers.slice(at).match(/"([a-z][a-z0-9_]*)"/);
+      if (m) names.push(m[1]);
+      idx = at + 6;
+    }
+    expect(names.length).toBeGreaterThanOrEqual(88);
+    expect(new Set(names).size).toBe(names.length);
+    for (const n of ["list_assets", "list_memories", "classify_import_paths", "duplicate_recommendation", "merge_duplicates", "update_smart_folder", "get_asset_paths"]) {
+      expect(names).toContain(n);
+    }
+  });
+
   it("invoke 参数键无 snake_case", () => {
     expect(keys.filter((k) => k.includes("_"))).toEqual([]);
   });

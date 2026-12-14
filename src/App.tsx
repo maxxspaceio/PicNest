@@ -3,6 +3,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import Logo from "./components/Logo";
 import {
   api,
+  safeSetItem,
   convertFileSrc,
   formatSize,
   thumbUrl,
@@ -237,7 +238,7 @@ export default function App() {
   });
   const changeGridCell = useCallback((cell: number) => {
     setGridCell(cell);
-    localStorage.setItem("picnest.gridCell", String(cell));
+    safeSetItem("picnest.gridCell", String(cell));
   }, []);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => loadThemeMode());
@@ -255,7 +256,7 @@ export default function App() {
   const changeSidebarWidth = useCallback((w: number) => {
     const clamped = parseSidebarWidth(String(w));
     setSidebarWidth(clamped);
-    localStorage.setItem(SIDEBAR_WIDTH_KEY, String(clamped));
+    safeSetItem(SIDEBAR_WIDTH_KEY, String(clamped));
   }, []);
   const [slideshow, setSlideshow] = useState<{ assets: Asset[]; index: number } | null>(null);
   const [toast, setToast] = useState<UndoEntry | null>(null);
@@ -586,7 +587,7 @@ export default function App() {
               if (maximized) {
                 // 最大化时只记标记，保留之前的窗口化大小/位置供还原
                 const base = prev ?? { width: 1280, height: 800, x: 0, y: 0, maximized: false };
-                localStorage.setItem(
+                safeSetItem(
                   WINDOW_STATE_KEY,
                   JSON.stringify({ ...base, maximized: true }),
                 );
@@ -595,7 +596,7 @@ export default function App() {
               const scale = await win.scaleFactor();
               const size = await win.innerSize();
               const pos = await win.outerPosition();
-              localStorage.setItem(
+              safeSetItem(
                 WINDOW_STATE_KEY,
                 JSON.stringify({
                   width: Math.round(size.width / scale),
@@ -1238,9 +1239,7 @@ export default function App() {
         {
           label: multi ? "复制路径（全部）" : "复制路径",
           onClick: async () => {
-            const paths = multi
-              ? itemsRef.current.filter((a) => ids.includes(a.id)).map((a) => a.path)
-              : [asset.path];
+            const paths = multi ? await api.getAssetPaths(ids) : [asset.path];
             try {
               await navigator.clipboard.writeText(paths.join("\n"));
             } catch (err) {
@@ -1418,10 +1417,12 @@ export default function App() {
               const onUp = (ev: PointerEvent) => {
                 window.removeEventListener("pointermove", onMove);
                 window.removeEventListener("pointerup", onUp);
+                window.removeEventListener("pointercancel", onUp);
                 changeSidebarWidth(startW + ev.clientX - startX);
               };
               window.addEventListener("pointermove", onMove);
               window.addEventListener("pointerup", onUp);
+              window.addEventListener("pointercancel", onUp);
             }}
             onKeyDown={(e) => {
               if (e.key === "ArrowLeft") { e.preventDefault(); changeSidebarWidth(sidebarWidth - 8); }
@@ -1441,7 +1442,7 @@ export default function App() {
             {navItem(<IconGrid />, "全部", view.type === "all", () => setView({ type: "all" }), stats?.total)}
             {navItem(<IconImage />, "图片", view.type === "images", () => setView({ type: "images" }), stats?.images)}
             {navItem(<IconVideo />, "视频", view.type === "videos", () => setView({ type: "videos" }), stats?.videos)}
-            {navItem(<IconHeart />, "收藏", view.type === "favorites", () => setView({ type: "favorites" }))}
+            {navItem(<IconHeart />, "收藏", view.type === "favorites", () => setView({ type: "favorites" }), stats?.favorites)}
             {navItem(<IconUser />, "人物", view.type === "persons" || view.type === "person", () => setView({ type: "persons" }), stats?.persons)}
             {navItem(<IconMapPin />, "地点", view.type === "places", () => setView({ type: "places" }), places.length || undefined)}
             {navItem(<IconSparkleHeart />, "回忆", view.type === "memories", () => setView({ type: "memories" }), memoriesCount)}

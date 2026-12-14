@@ -211,7 +211,7 @@ export default function BatchBar({
         </Button>
       </div>
 
-      <Dialog open={tagOpen} onClose={() => setTagOpen(false)} title="批量打标签">
+      <Dialog open={tagOpen} onClose={() => { setTagOpen(false); setSelectedTagIds([]); }} title="批量打标签">
         <p className="mb-3 text-[13px] text-[#86868B]">将以下标签添加到全部 {count} 个选中项：</p>
         <div className="mb-4 flex flex-wrap gap-2">
           {tags.length === 0 && <span className="text-[13px] text-[#86868B]">暂无标签，请先在左侧栏新建标签。</span>}
@@ -234,7 +234,7 @@ export default function BatchBar({
           })}
         </div>
         <div className="flex justify-end gap-2">
-          <Button variant="outline" onClick={() => setTagOpen(false)}>取消</Button>
+          <Button variant="outline" onClick={() => { setTagOpen(false); setSelectedTagIds([]); }}>取消</Button>
           <Button
             disabled={selectedTagIds.length === 0 || busy}
             onClick={() =>
@@ -326,7 +326,7 @@ export default function BatchBar({
 
       <Dialog open={renameOpen} onClose={() => setRenameOpen(false)} title="批量重命名">
         <p className="mb-2 text-[13px] text-[#86868B]">
-          将重命名选中的 {count} 个真实文件（不是只改库记录）。占位符：{"{n}"} 序号、{"{name}"} 原名、{"{date}"} 拍摄日期。预览：{pattern.replace("{n}", "1").replace("{name}", "原文件名").replace("{date}", "20261210")}
+          将重命名选中的 {count} 个真实文件（不是只改库记录）。占位符：{"{n}"} 序号、{"{name}"} 原名、{"{date}"} 拍摄日期。预览：{pattern.split("{n}").join("1").split("{name}").join("原文件名").split("{date}").join("20261210")}
         </p>
         <Input className="w-full" value={pattern} onChange={(e) => setPattern(e.target.value)} placeholder="{date}_{name}_{n}" />
         <div className="mt-4 flex justify-end gap-2">

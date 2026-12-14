@@ -50,6 +50,7 @@ export default function SmartFoldersView({
   const [folders, setFolders] = useState<SmartFolder[]>([]);
   const [loading, setLoading] = useState(true);
   const [createOpen, setCreateOpen] = useState(false);
+  const [editing, setEditing] = useState<SmartFolder | null>(null);
   const [name, setName] = useState("");
   const [tag, setTag] = useState("");
   const [rating, setRating] = useState("");
@@ -86,6 +87,26 @@ export default function SmartFoldersView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const openCreate = () => {
+    setEditing(null);
+    setName(""); setTag(""); setRating(""); setKind("");
+    setDateFrom(""); setDateTo(""); setAiTag(""); setFavorite("");
+    setCreateOpen(true);
+  };
+  const openEdit = (f: SmartFolder) => {
+    const r = parseRules(f.rules);
+    setEditing(f);
+    setName(f.name);
+    setTag(r.tag_id != null ? String(r.tag_id) : "");
+    setAiTag(r.ai_tag ?? "");
+    setFavorite(r.favorite == null ? "" : String(r.favorite));
+    setRating(r.rating ? String(r.rating) : "");
+    setKind(r.kind ?? "");
+    setDateFrom(r.date_from ?? "");
+    setDateTo(r.date_to ?? "");
+    setCreateOpen(true);
+  };
+
   const create = async () => {
     const rules: SmartRule = {};
     if (tag) rules.tag_id = Number(tag);
@@ -101,7 +122,8 @@ export default function SmartFoldersView({
     }
     setBusy(true);
     try {
-      await api.createSmartFolder(name.trim(), JSON.stringify(rules));
+      if (editing) await api.updateSmartFolder(editing.id, name.trim(), JSON.stringify(rules));
+      else await api.createSmartFolder(name.trim(), JSON.stringify(rules));
       setCreateOpen(false);
       setName("");
       setTag("");
@@ -114,7 +136,7 @@ export default function SmartFoldersView({
       await load(true);
       onChanged?.();
     } catch (e) {
-      onError(`创建智能文件夹失败：${String(e)}`);
+      onError(`${editing ? "保存" : "创建"}智能文件夹失败：${String(e)}`);
     } finally {
       setBusy(false);
     }
@@ -132,7 +154,7 @@ export default function SmartFoldersView({
     <div className="h-full overflow-y-auto bg-[#F5F5F7] px-6 py-5">
       <div className="mb-5 flex items-end justify-between">
         <div><h2 className="text-[22px] font-semibold tracking-tight">智能文件夹</h2><p className="mt-0.5 text-xs tabular-nums text-[#86868B]">{folders.length} 个</p></div>
-        <Button size="sm" onClick={() => setCreateOpen(true)}>新建</Button>
+        <Button size="sm" onClick={openCreate}>新建</Button>
       </div>
       {folders.length === 0 && (
         <p className="text-[13px] text-[#86868B]">
@@ -146,13 +168,22 @@ export default function SmartFoldersView({
             <div key={f.id} className="group cursor-pointer rounded-[10px] bg-white p-4 transition duration-150 hover:shadow-[0_4px_20px_rgba(0,0,0,0.08)]" onClick={() => onOpen(f)}>
               <div className="flex items-start justify-between gap-2">
                 <p className="flex min-w-0 items-center gap-2 text-[15px] font-medium tracking-tight"><span className="shrink-0 text-[#86868B]"><IconFolder size={17} /></span><span className="truncate" title={f.name}>{f.name}</span></p>
-                <button
-                  type="button"
-                  className="shrink-0 rounded-full px-2 py-0.5 text-xs text-[#86868B] opacity-0 transition hover:text-[#FF3B30] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
-                  onClick={(e) => { e.stopPropagation(); setDeleteTarget(f); }}
-                >
-                  删除
-                </button>
+                <span className="flex shrink-0 gap-1">
+                  <button
+                    type="button"
+                    className="rounded-full px-2 py-0.5 text-xs text-[#86868B] opacity-0 transition hover:text-[#007AFF] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+                    onClick={(e) => { e.stopPropagation(); openEdit(f); }}
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    className="rounded-full px-2 py-0.5 text-xs text-[#86868B] opacity-0 transition hover:text-[#FF3B30] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+                    onClick={(e) => { e.stopPropagation(); setDeleteTarget(f); }}
+                  >
+                    删除
+                  </button>
+                </span>
               </div>
               <div className="mt-3 flex flex-wrap gap-1.5">
                 {describeRules(rules, tags).map((d) => (
@@ -189,7 +220,7 @@ export default function SmartFoldersView({
           } finally { setBusy(false); }
         }}
       />
-      <Dialog open={createOpen} onClose={() => setCreateOpen(false)} title="新建智能文件夹">
+      <Dialog open={createOpen} onClose={() => setCreateOpen(false)} title={editing ? "编辑智能文件夹" : "新建智能文件夹"}>
         <div className="space-y-3">
           <div>
             <label className="mb-1 block text-xs font-medium text-[#86868B]">名称</label>
@@ -263,7 +294,7 @@ export default function SmartFoldersView({
         <div className="mt-4 flex justify-end gap-2">
           <Button variant="outline" onClick={() => setCreateOpen(false)}>取消</Button>
           <Button disabled={!name.trim() || busy} onClick={create}>
-            创建
+            {busy ? '处理中…' : editing ? '保存' : '创建'}
           </Button>
         </div>
       </Dialog>

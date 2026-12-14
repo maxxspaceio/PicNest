@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { api, convertFileSrc, formatDate, formatDuration, thumbUrl, type Asset, type Tag } from "../lib/api";
+import { api, convertFileSrc, safeSetItem, formatDate, formatDuration, thumbUrl, type Asset, type Tag } from "../lib/api";
 import {
   PrefetchClaimCache,
   viewerGlobalIndex,
@@ -590,7 +590,7 @@ export default function Viewer({
             onClick={() => {
               const next = !muted;
               setMuted(next);
-              localStorage.setItem("picnest.videoMuted", next ? "1" : "0");
+              safeSetItem("picnest.videoMuted", next ? "1" : "0");
               if (videoRef.current) videoRef.current.muted = next;
             }}
             aria-pressed={muted}
