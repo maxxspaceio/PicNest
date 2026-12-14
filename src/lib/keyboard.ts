@@ -45,3 +45,15 @@ export function gridKeyScope(opts: {
   if (NON_GRID_VIEWS.has(opts.viewType)) return "global";
   return "grid";
 }
+
+/** 查看器 Esc 分层：有模态弹窗时不处理（弹窗自己关）；信息面板开着先关面板；否则退出查看器。 */
+export type ViewerEscapeAction = "ignore" | "close-info" | "close-viewer";
+export function viewerEscapeAction(opts: { infoOpen: boolean; modalOpen: boolean }): ViewerEscapeAction {
+  if (opts.modalOpen) return "ignore";
+  return opts.infoOpen ? "close-info" : "close-viewer";
+}
+
+/** 信息按钮开关：开↔关，不影响查看器本身。 */
+export function toggleInfoOpen(open: boolean): boolean {
+  return !open;
+}

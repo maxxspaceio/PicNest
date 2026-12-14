@@ -44,3 +44,22 @@ describe("gridKeyScope", () => {
     expect(gridKeyScope({ ...base, viewType: "settings", dialogOpen: true })).toBe("ignore");
   });
 });
+
+import { toggleInfoOpen, viewerEscapeAction } from "./keyboard";
+
+describe("viewerEscapeAction", () => {
+  it("信息面板开着时 Esc 先关面板，不退出预览", () => {
+    expect(viewerEscapeAction({ infoOpen: true, modalOpen: false })).toBe("close-info");
+  });
+  it("面板关闭时 Esc 退出查看器", () => {
+    expect(viewerEscapeAction({ infoOpen: false, modalOpen: false })).toBe("close-viewer");
+  });
+  it("模态弹窗打开时 Esc 交给弹窗", () => {
+    expect(viewerEscapeAction({ infoOpen: true, modalOpen: true })).toBe("ignore");
+    expect(viewerEscapeAction({ infoOpen: false, modalOpen: true })).toBe("ignore");
+  });
+  it("信息开关切换", () => {
+    expect(toggleInfoOpen(false)).toBe(true);
+    expect(toggleInfoOpen(true)).toBe(false);
+  });
+});

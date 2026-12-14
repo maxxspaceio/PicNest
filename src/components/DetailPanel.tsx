@@ -19,6 +19,7 @@ export default function DetailPanel({
   onChanged,
   onError,
   onAiTagClick,
+  variant = "panel",
 }: {
   asset: Asset;
   tags: Tag[];
@@ -28,6 +29,8 @@ export default function DetailPanel({
   onChanged: (updated: Asset) => void;
   onError: (msg: string) => void;
   onAiTagClick?: (name: string) => void;
+  /** panel=网格右侧栏；viewer=查看器内嵌信息面板（深色毛玻璃、不重复显示预览图） */
+  variant?: "panel" | "viewer";
 }) {
   const [busy, setBusy] = useState(false);
   const [xmpOpen, setXmpOpen] = useState(false);
@@ -96,12 +99,17 @@ export default function DetailPanel({
   const exifEntries = Object.entries(asset.exif ?? {});
 
   return (
-    <aside className="flex h-full w-[320px] shrink-0 flex-col overflow-y-auto border-l border-black/[0.08] bg-white">
-      <div className="sticky top-0 z-10 flex items-center justify-between border-b border-black/[0.08] bg-white/80 px-4 py-3 backdrop-blur-xl">
+    <aside className={variant === "viewer"
+      ? "viewer-info flex h-full w-[320px] shrink-0 flex-col overflow-y-auto border-l border-white/10 bg-[#1c1c1e]/85 text-[#f5f5f7] backdrop-blur-2xl"
+      : "flex h-full w-[320px] shrink-0 flex-col overflow-y-auto border-l border-black/[0.08] bg-white"}>
+      <div className={variant === "viewer"
+        ? "sticky top-0 z-10 flex items-center justify-between border-b border-white/10 bg-[#1c1c1e]/70 px-4 py-3 backdrop-blur-xl"
+        : "sticky top-0 z-10 flex items-center justify-between border-b border-black/[0.08] bg-white/80 px-4 py-3 backdrop-blur-xl"}>
         <h2 className="truncate text-[13px] font-semibold">信息</h2>
         <button onClick={onClose} className="flex h-6 w-6 items-center justify-center rounded-full bg-black/[0.06] text-[#86868B] transition hover:text-[#1D1D1F]" aria-label="关闭详情"><IconX size={12} /></button>
       </div>
 
+      {variant !== "viewer" && (
       <div className="bg-[#F5F5F7] px-4 py-4">
         {largeUrl ? (
           <img src={largeUrl} alt={asset.filename} className="max-h-[300px] w-full rounded-lg object-contain" />
@@ -109,6 +117,7 @@ export default function DetailPanel({
           <div className="flex h-40 items-center justify-center text-[13px] text-[#86868B]">无预览</div>
         )}
       </div>
+      )}
 
       <div className="space-y-5 p-4 text-[13px]">
         <div>
@@ -156,7 +165,7 @@ export default function DetailPanel({
           <p className="mt-1 text-xs text-[#86868B]">只改库记录，不动原文件 EXIF；改后重扫不会被覆盖。</p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             size="sm"
             variant={asset.favorite ? "default" : "outline"}

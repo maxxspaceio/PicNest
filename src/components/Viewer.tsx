@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { api, convertFileSrc, formatDate, formatDuration, thumbUrl, type Asset } from "../lib/api";
+import { api, convertFileSrc, formatDate, formatDuration, thumbUrl, type Asset, type Tag } from "../lib/api";
 import {
   PrefetchClaimCache,
   viewerGlobalIndex,
@@ -10,6 +10,8 @@ import {
 } from "../lib/grid";
 import { IconHeart, IconPlay, IconSliders, IconTrash, IconX } from "./icons";
 import EditDialog from "./EditDialog";
+import DetailPanel from "./DetailPanel";
+import { isEditableTarget, toggleInfoOpen, viewerEscapeAction } from "../lib/keyboard";
 import { editCacheKey } from "../lib/edit";
 
 /** 查看器主图 URL（与舞台 img 同源同缓存键，预加载才命中同一缓存条目）。 */
@@ -37,7 +39,9 @@ export default function Viewer({
   onClose,
   onToggleFavorite,
   onDelete,
-  onInfo,
+  tags,
+  onAssetChanged,
+  onAiTagClick,
   onError,
   onEdited,
 }: {
@@ -55,7 +59,10 @@ export default function Viewer({
   onClose: () => void;
   onToggleFavorite: (a: Asset) => void;
   onDelete: (a: Asset) => void;
-  onInfo: (a: Asset) => void;
+  /** 信息面板（预览内滑出，复用 DetailPanel）所需 */
+  tags: Tag[];
+  onAssetChanged: (updated: Asset) => void;
+  onAiTagClick?: (name: string) => void;
   onError: (msg: string) => void;
   /** 编辑保存后刷新网格（查看器保持打开、位置不变） */
   onEdited?: () => void;
@@ -71,6 +78,8 @@ export default function Viewer({
   const [dur, setDur] = useState(0);
   const [rate, setRate] = useState(1);
   const [editOpen, setEditOpen] = useState(false);
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [infoAsset, setInfoAsset] = useState<Asset | null>(null);
   const [muted, setMuted] = useState(() => localStorage.getItem("picnest.videoMuted") === "1");
   const stageRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
@@ -98,6 +107,16 @@ export default function Viewer({
       resetView();
     }
   }, [assetId, resetView]);
+
+  // 信息面板打开时拉取完整记录（EXIF/OCR 等网格副本可能不全），切换照片自动更新
+  useEffect(() => {
+    if (!infoOpen || assetId === undefined) return;
+    let cancelled = false;
+    api.getAsset(assetId)
+      .then((full) => { if (!cancelled) setInfoAsset(full); })
+      .catch(() => { if (!cancelled) setInfoAsset(null); });
+    return () => { cancelled = true; };
+  }, [infoOpen, assetId]);
 
   // 胶片条滚动到当前项（只随下标变化，不随分页追加）
   useEffect(() => {
@@ -203,13 +222,24 @@ export default function Viewer({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const el = e.target as HTMLElement;
-      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) return;
-      if (document.querySelector('[role="dialog"]')) return;
+      if (isEditableTarget(e.target)) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === "Escape") {
+        // 分层：模态弹窗（编辑/确认等）自己处理；信息面板开着先关面板；否则退出预览。
+        // 注意查看器自身 role=dialog，不能用 [role=dialog] 判断弹窗。
+        const action = viewerEscapeAction({
+          infoOpen,
+          modalOpen: !!document.querySelector('[aria-modal="true"]'),
+        });
+        if (action === "ignore") return;
         e.preventDefault();
-        onClose();
+        if (action === "close-info") setInfoOpen(false);
+        else onClose();
+        return;
+      }
+      if (document.querySelector('[aria-modal="true"]')) return;
+      if (e.key.toLowerCase() === "i") {
+        setInfoOpen((o) => toggleInfoOpen(o));
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
         go(1);
@@ -225,7 +255,7 @@ export default function Viewer({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [go, onClose, togglePlay, asset, onToggleFavorite]);
+  }, [go, onClose, togglePlay, asset, onToggleFavorite, infoOpen]);
 
   if (!asset) return null;
 
@@ -313,9 +343,10 @@ export default function Viewer({
         )}
         <button
           type="button"
-          title="信息"
-          onClick={() => onInfo(asset)}
-          className="flex h-8 w-8 items-center justify-center rounded-full text-[15px] italic text-white/80 transition hover:bg-white/10"
+          title="信息 (I)"
+          onClick={() => setInfoOpen((o) => toggleInfoOpen(o))}
+          aria-pressed={infoOpen}
+          className={`flex h-8 w-8 items-center justify-center rounded-full text-[15px] italic transition hover:bg-white/10 ${infoOpen ? "bg-white/20 text-white" : "text-white/80"}`}
           aria-label="信息"
         >
           i
@@ -340,10 +371,11 @@ export default function Viewer({
         </button>
       </div>
 
-      {/* 舞台 */}
+      {/* 舞台 + 信息面板（占位滑出，舞台自适应收窄，图片不被遮挡） */}
+      <div className="flex min-h-0 flex-1">
       <div
         ref={stageRef}
-        className="relative min-h-0 flex-1 overflow-hidden"
+        className="relative min-h-0 min-w-0 flex-1 overflow-hidden"
         onWheel={onWheel}
         onDoubleClick={onDoubleClick}
         onMouseDown={(e) => {
@@ -444,6 +476,29 @@ export default function Viewer({
         >
           ›
         </button>
+      </div>
+
+      <div
+        className="shrink-0 overflow-hidden transition-[width] duration-300 ease-out"
+        style={{ width: infoOpen ? 320 : 0 }}
+        aria-hidden={!infoOpen}
+      >
+        {infoOpen && (
+          <DetailPanel
+            variant="viewer"
+            asset={infoAsset && infoAsset.id === asset.id ? { ...infoAsset, favorite: asset.favorite, edit_json: asset.edit_json, edited_preview: asset.edited_preview } : asset}
+            tags={tags}
+            assetTagIds={[]}
+            onClose={() => setInfoOpen(false)}
+            onChanged={(updated) => {
+              setInfoAsset(updated);
+              onAssetChanged(updated);
+            }}
+            onError={onError}
+            onAiTagClick={onAiTagClick}
+          />
+        )}
+      </div>
       </div>
 
       {/* 视频控制条 */}

@@ -2357,7 +2357,12 @@ export default function App() {
           onClose={() => setViewerIndex(null)}
           onToggleFavorite={toggleFavorite}
           onDelete={(a) => setViewerDeleteTarget(a)}
-          onInfo={(a) => { setViewerIndex(null); void openDetail(a); }}
+          tags={tags}
+          onAssetChanged={(updated) => {
+            setItems((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+            if (detailAsset?.id === updated.id) setDetailAsset(updated);
+          }}
+          onAiTagClick={(name) => { setViewerIndex(null); setView({ type: "ai_tag", name }); }}
           onError={onError}
           onEdited={() => void refreshGrid()}
         />
