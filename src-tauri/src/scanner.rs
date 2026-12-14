@@ -166,33 +166,47 @@ pub fn process_file(path: &Path) -> Result<(NewAsset, Option<String>), String> {
     let (width, height, duration, taken_at, phash, exif_json, warning, gps) = if kind == "image" {
         // 入库宽高为显示尺寸：普通格式 orientation 5..=8 时互换；
         // HEIC/HEIF 由 heifer 返回 irot/imir 后的显示尺寸，不再互换。
-        let (w, h) = crate::orientation::image_display_dimensions(path).unwrap_or((0, 0));
+        // 尺寸走回退链（内容嗅探 -> 魔数手动解析），改扩展名/算术编码
+        // 等合法文件不再误报损坏。
+        let dims = crate::orientation::image_dimensions_detailed(path);
+        let (w, h) = dims.unwrap_or((0, 0));
         let (taken, exif_map, gps) = read_exif(path);
         let exif_json =
             serde_json::to_string(&exif_map).unwrap_or_else(|_| "{}".to_string());
         let phash = crate::hash::phash_file(path);
-        // 解码失败/超限明确标识：仍入库（查看器降级占位+系统查看器入口），
-        // 警告进扫描 errors，不静默当正常图。
-        let warning = if w == 0 || h == 0 {
-            Some(format!(
-                "{}: 无法读取图片尺寸（文件损坏或格式不受支持），已入库，可用系统查看器打开",
+        // 失败/超限明确标识：仍入库（查看器降级占位+系统查看器入口），
+        // 警告进扫描 errors，不静默当正常图。文案区分格式不受支持与
+        // 文件损坏；尺寸可读但解码失败（如算术编码 JPEG）不报损坏。
+        let warning = match dims {
+            Err(crate::imgprobe::ProbeError::Unsupported) => Some(format!(
+                "{}: 格式不受支持（文件头不是可识别的图片格式），已入库，可用系统查看器打开",
                 path.display()
-            ))
-        } else if crate::orientation::exceeds_decode_limit(w, h) {
-            Some(format!(
+            )),
+            Err(crate::imgprobe::ProbeError::Corrupt) => Some(format!(
+                "{}: 文件损坏或不完整，无法读取图片尺寸，已入库，可用系统查看器打开",
+                path.display()
+            )),
+            Ok(_) if crate::orientation::exceeds_decode_limit(w, h) => Some(format!(
                 "{}: 图片像素数超限 ({}x{} > {} 像素)，不生成缩略图/pHash，已降级占位，可用系统查看器打开",
                 path.display(),
                 w,
                 h,
                 crate::orientation::MAX_DECODE_PIXELS
-            ))
-        } else if phash.is_none() && crate::orientation::is_heif_file(path) {
-            Some(format!(
-                "{}: HEIC/HEIF 解码失败，不生成缩略图/pHash，已降级占位，可用系统查看器打开",
-                path.display()
-            ))
-        } else {
-            None
+            )),
+            Ok(_) if phash.is_none() => Some(if crate::orientation::is_heif_file(path) {
+                format!(
+                    "{}: HEIC/HEIF 解码失败，不生成缩略图/pHash，已降级占位，可用系统查看器打开",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "{}: 已入库（{}x{}），但无法解码生成缩略图/预览，已降级占位，可用系统查看器打开",
+                    path.display(),
+                    w,
+                    h
+                )
+            }),
+            Ok(_) => None,
         };
         (w as i64, h as i64, 0.0, taken, phash, exif_json, warning, gps)
     } else {
@@ -878,6 +892,94 @@ mod tests {
     fn make_png(path: &Path, r: u8, g: u8, b: u8) {
         let img = image::RgbImage::from_pixel(32, 32, image::Rgb([r, g, b]));
         img.save(path).expect("save test png");
+    }
+
+    /// 尺寸回退链（Maxx 实机误报回归）：改扩展名/大 EXIF/文件头垃圾
+    /// 字节的合法图必须读出尺寸且不报损坏；真截断/未知格式文案区分。
+    #[test]
+    fn dimension_fallback_chain_and_error_wording() {
+        let base = std::env::temp_dir()
+            .join(format!("picnest-dims-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let img = image::RgbImage::from_pixel(150, 150, image::Rgb([10, 20, 30]));
+        let encode = |fmt: image::ImageFormat| -> Vec<u8> {
+            let mut buf = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut buf), fmt)
+                .expect("encode sample");
+            buf
+        };
+        let jpeg = encode(image::ImageFormat::Jpeg);
+
+        // PNG/WebP 内容改名 .jpg：旧实现按扩展名读尺寸必失败误报损坏
+        for (name, bytes) in [
+            ("png_as.jpg", encode(image::ImageFormat::Png)),
+            ("webp_as.jpg", encode(image::ImageFormat::WebP)),
+        ] {
+            let p = base.join(name);
+            std::fs::write(&p, &bytes).unwrap();
+            let (asset, warning) = process_file(&p).unwrap();
+            assert_eq!((asset.width, asset.height), (150, 150), "{}", name);
+            assert!(asset.phash.is_some(), "{} phash", name);
+            assert!(warning.is_none(), "{} warning: {:?}", name, warning);
+        }
+
+        // 大 EXIF APP1（约 60KB）后 SOF 靠后
+        let mut big = jpeg[..2].to_vec();
+        let payload = vec![0u8; 60000];
+        big.extend_from_slice(&[0xFF, 0xE1]);
+        big.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        big.extend_from_slice(&payload);
+        big.extend_from_slice(&jpeg[2..]);
+        let p = base.join("big_exif.jpg");
+        std::fs::write(&p, &big).unwrap();
+        let (asset, warning) = process_file(&p).unwrap();
+        assert_eq!((asset.width, asset.height), (150, 150));
+        assert!(warning.is_none(), "big exif warning: {:?}", warning);
+
+        // 文件头垃圾字节：尺寸靠 SOI 搜索，解码靠 SOI 偏移备用路径
+        let mut junk = vec![0u8; 100];
+        junk.extend_from_slice(&jpeg);
+        let p = base.join("junk_prefix.jpg");
+        std::fs::write(&p, &junk).unwrap();
+        let (asset, warning) = process_file(&p).unwrap();
+        assert_eq!((asset.width, asset.height), (150, 150));
+        assert!(asset.phash.is_some(), "junk prefix phash via SOI decode");
+        assert!(warning.is_none(), "junk warning: {:?}", warning);
+
+        // 算术编码 JPEG（仅构造 SOF9 头）：尺寸可读、不报损坏，
+        // 解码失败只报无法生成缩略图/预览
+        let mut arith = vec![0xFF, 0xD8, 0xFF, 0xC9, 0x00, 0x0B, 8];
+        arith.extend_from_slice(&150u16.to_be_bytes());
+        arith.extend_from_slice(&150u16.to_be_bytes());
+        arith.extend_from_slice(&[1, 1, 0x11, 0, 0xFF, 0xD9]);
+        let p = base.join("arithmetic.jpg");
+        std::fs::write(&p, &arith).unwrap();
+        let (asset, warning) = process_file(&p).unwrap();
+        assert_eq!((asset.width, asset.height), (150, 150));
+        let warning = warning.expect("decode-failure warning");
+        assert!(warning.contains("无法解码"), "{}", warning);
+        assert!(!warning.contains("损坏"), "{}", warning);
+
+        // 真截断（SOF 前截断）：报文件损坏，尺寸 0，仍入库
+        let p = base.join("truncated.jpg");
+        std::fs::write(&p, &jpeg[..20]).unwrap();
+        let (asset, warning) = process_file(&p).unwrap();
+        assert_eq!((asset.width, asset.height), (0, 0));
+        let warning = warning.expect("corrupt warning");
+        assert!(warning.contains("文件损坏"), "{}", warning);
+        assert!(warning.contains("已入库"), "{}", warning);
+
+        // 未知魔数（文本改名 .jpg）：报格式不受支持
+        let p = base.join("not_image.jpg");
+        std::fs::write(&p, b"hello world, not an image at all").unwrap();
+        let (asset, warning) = process_file(&p).unwrap();
+        assert_eq!((asset.width, asset.height), (0, 0));
+        let warning = warning.expect("unsupported warning");
+        assert!(warning.contains("格式不受支持"), "{}", warning);
+        assert!(warning.contains("已入库"), "{}", warning);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

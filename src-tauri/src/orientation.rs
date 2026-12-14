@@ -135,31 +135,67 @@ pub fn apply_orientation(img: DynamicImage, orientation: u16) -> DynamicImage {
 }
 
 /// 读取显示尺寸（只读容器头、不解像素；入库用）。
+pub fn image_display_dimensions(path: &Path) -> Option<(u32, u32)> {
+    image_dimensions_detailed(path).ok()
+}
+
+/// 同上，但失败时区分「格式不受支持」与「文件损坏或不完整」，
+/// 供导入警告给出准确文案。
+///
+/// 回退链（任一成功即返回，不误报损坏）：
+/// 1. image crate 按**内容嗅探**格式读头（旧实现用
+///    `image::image_dimensions`，它按扩展名选解码器，PNG/WebP 改名
+///    .jpg 必失败——Maxx 实机反馈的误报即此类）；
+/// 2. imgprobe 按魔数手动解析文件头（算术编码/12-bit JPEG、文件头
+///    垃圾字节、SOF 靠后等主解码器读不出的合法文件）。
 /// HEIF：heifer hook 返回的已是 irot/imir 后的显示尺寸，不再互换；
 /// hook 因超像素上限拒绝时用 heifer::read_info 兜底拿尺寸（仍入库，
-/// 解码阶段再明确报超限）。其它格式：存储尺寸按 EXIF Orientation 互换。
-pub fn image_display_dimensions(path: &Path) -> Option<(u32, u32)> {
+/// 解码阶段再明确报超限）；HEIF 读头全失败按损坏处理。
+/// 其它格式：存储尺寸按 EXIF Orientation 互换为显示尺寸。
+pub fn image_dimensions_detailed(
+    path: &Path,
+) -> Result<(u32, u32), crate::imgprobe::ProbeError> {
     ensure_heic_decoder();
-    let heif = is_heif_file(path);
-    match image::image_dimensions(path) {
-        Ok((w, h)) => {
-            if heif {
-                Some((w, h))
-            } else {
-                Some(display_dimensions(w, h, read_orientation(path)))
+    if is_heif_file(path) {
+        if let Ok(dims) = guessed_dimensions(path) {
+            return Ok(dims);
+        }
+        // 超限/hook 拒绝：读容器头兜底（文件过大则放弃，避免整读入内存）
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+        if size <= 256 * 1024 * 1024 {
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Ok(info) = heifer::read_info(&bytes) {
+                    if info.width > 0 && info.height > 0 {
+                        return Ok((info.width, info.height));
+                    }
+                }
             }
         }
-        Err(_) if heif => {
-            // 超限/hook 拒绝：读容器头兜底（文件过大则放弃，避免整读入内存）
-            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
-            if size > 256 * 1024 * 1024 {
-                return None;
-            }
-            let bytes = std::fs::read(path).ok()?;
-            heifer::read_info(&bytes).ok().map(|info| (info.width, info.height))
-        }
-        Err(_) => None,
+        return Err(crate::imgprobe::ProbeError::Corrupt);
     }
+    if let Ok((w, h)) = guessed_dimensions(path) {
+        return Ok(display_dimensions(w, h, read_orientation(path)));
+    }
+    let probe = crate::imgprobe::probe_dimensions(path)?;
+    Ok(display_dimensions(
+        probe.width,
+        probe.height,
+        read_orientation(path),
+    ))
+}
+
+/// image crate 按内容魔数嗅探格式后只读头拿尺寸。
+fn guessed_dimensions(path: &Path) -> Result<(u32, u32), String> {
+    let dims = image::ImageReader::open(path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_dimensions()
+        .map_err(|e| e.to_string())?;
+    if dims.0 == 0 || dims.1 == 0 {
+        return Err("尺寸为 0".to_string());
+    }
+    Ok(dims)
 }
 
 /// 解码图片并按 EXIF Orientation 摆正（缩略图/pHash 共用）。
@@ -184,22 +220,50 @@ pub fn decode_oriented(path: &Path) -> Result<DynamicImage, String> {
             ));
         }
     }
-    let img = image::ImageReader::open(path)
-        .map_err(|e| e.to_string())?
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .decode()
-        .map_err(|e| {
-            format!(
-                "{}解码失败: {}（已降级占位，可用系统查看器打开原图）",
-                label, e
-            )
-        })?;
+    let decoded = image::ImageReader::open(path)
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.with_guessed_format().map_err(|e| e.to_string()))
+        .and_then(|r| r.decode().map_err(|e| e.to_string()));
+    let img = match decoded {
+        Ok(img) => img,
+        Err(e) => {
+            // 备用解码：文件头有垃圾/填充字节的 JPEG，内容嗅探认不出
+            // 格式，从 SOI 偏移处截取字节流再喂 JPEG 解码器。
+            match decode_jpeg_from_soi(path) {
+                Some(img) => img,
+                None => {
+                    return Err(format!(
+                        "{}解码失败: {}（已降级占位，可用系统查看器打开原图）",
+                        label, e
+                    ))
+                }
+            }
+        }
+    };
     if heif {
         Ok(img)
     } else {
         Ok(apply_orientation(img, read_orientation(path)))
     }
+}
+
+/// 文件头垃圾字节 JPEG 的备用解码：定位 SOI 后从该偏移解码。
+/// SOI 在 0 处说明不是此类问题（主解码已试过），直接放弃；
+/// 文件过大不整读入内存。
+fn decode_jpeg_from_soi(path: &Path) -> Option<DynamicImage> {
+    let offset = crate::imgprobe::jpeg_soi_offset(path)?;
+    if offset == 0 {
+        return None;
+    }
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+    if size > 256 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let cursor = std::io::Cursor::new(&bytes[offset as usize..]);
+    image::ImageReader::with_format(cursor, image::ImageFormat::Jpeg)
+        .decode()
+        .ok()
 }
 
 #[cfg(test)]

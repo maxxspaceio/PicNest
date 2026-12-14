@@ -12,6 +12,7 @@ pub mod edit;
 pub mod export;
 pub mod pets;
 pub mod hash;
+pub mod imgprobe;
 pub mod index_queue;
 pub mod memories;
 pub mod ocr;
