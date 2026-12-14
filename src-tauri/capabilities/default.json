@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "PicNest 主窗口默认权限：核心 API（窗口状态读取/事件监听含文件拖入）、窗口大小/位置/最大化恢复、文件对话框（导入文件夹、批量移动选目录、导出保存）",
+  "description": "PicNest 主窗口默认权限：核心 API（窗口状态读取/事件监听含文件拖入）、自定义标题栏窗口控制（最小化/最大化还原/关闭/拖拽）、窗口大小/位置/最大化恢复、文件对话框（导入文件夹、批量移动选目录、导出保存）",
   "windows": [
     "main"
   ],
@@ -11,6 +11,12 @@
     "dialog:allow-save",
     "core:window:allow-set-size",
     "core:window:allow-set-position",
-    "core:window:allow-maximize"
+    "core:window:allow-maximize",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-is-maximized"
   ]
 }

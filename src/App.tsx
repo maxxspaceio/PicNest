@@ -44,6 +44,7 @@ import SmartFoldersView from "./components/SmartFoldersView";
 import SettingsView from "./components/SettingsView";
 import RecentlyDeletedView from "./components/RecentlyDeletedView";
 import Viewer from "./components/Viewer";
+import TitleBar from "./components/TitleBar";
 import ContextMenu, { type MenuState } from "./components/ContextMenu";
 import { isWithinLibrary } from "./components/BatchBar";
 import { COLOR_MARKS } from "./lib/color";
@@ -1297,6 +1298,7 @@ export default function App() {
 
   return (
     <div className="flex h-full flex-col bg-white text-[#1D1D1F]">
+      <TitleBar />
       {error && <ErrorBar message={error} onDismiss={() => setError(null)} />}
 
       {scan?.running && (
@@ -1392,13 +1394,9 @@ export default function App() {
               if (e.key === "ArrowRight") { e.preventDefault(); changeSidebarWidth(sidebarWidth + 8); }
             }}
           />
-          <div className="px-2.5 pb-0.5 pt-4">
-            <div className="flex items-center gap-2">
-              <img src={logoUrl} alt="" className="h-6 w-6 rounded-[6px]" />
-              <h1 className="text-[15px] font-semibold tracking-tight">PicNest</h1>
-            </div>
+          <div className="px-2.5 pb-0.5 pt-3">
             {stats && (
-              <p className="mt-0.5 text-xs tabular-nums text-[#86868B]">
+              <p className="text-xs tabular-nums text-[#86868B]">
                 {stats.total.toLocaleString()} 项 · {formatSize(stats.total_size)}
               </p>
             )}
