@@ -61,6 +61,8 @@ export interface FilterState {
   color: string;
   /** 组合筛选 chips（10a），叠加在视图与上述筛选之上，AND 语义。 */
   chips?: Chip[];
+  /** 语义搜索显示全部候选；默认 false 只显示相关度截断后的匹配。 */
+  semanticAll?: boolean;
 }
 
 function numOrUndef(raw: string): number | undefined {
@@ -76,6 +78,7 @@ function numOrUndef(raw: string): number | undefined {
 export function buildAssetFilter(s: FilterState): AssetFilter {
   const f: AssetFilter = { offset: s.offset, limit: s.limit, sort: s.sort };
   if (s.query) f.query = s.query;
+  if (s.query && s.semanticAll) f.semantic_all = true;
   const rating = numOrUndef(s.rating);
   if (rating !== undefined) f.rating = rating;
   if (s.dateFrom) f.date_from = s.dateFrom;

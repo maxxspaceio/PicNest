@@ -27,11 +27,48 @@ pub const CNCLIP_MODEL_URL: &str =
 pub const CNCLIP_VOCAB_URL: &str =
 "https://huggingface.co/Xenova/chinese-clip-vit-base-patch16/resolve/main/vocab.txt";
 
-/// 语义结果最低相似度：真实模型小样本中相关图约 0.35–0.42、无关图约 0.29–0.35。
-/// 旧值 0.22 会把大量无关图放进结果；取 0.32 卡在无关带上沿，
-/// 相关命中（>=0.35）不受影响，弱相关查询宁可少返回也不刷屏。
+/// 语义候选最低相似度：真实模型小样本中相关图约 0.35–0.42、无关图约
+/// 0.29–0.35。取 0.32 卡在无关带上沿作为候选池下限；但仅靠它仍会把
+/// 0.32–0.35 的无关尾巴全部显示（Maxx 实机反馈），默认展示还要过
+/// relevant_prefix_len 的相关度截断，「显示全部」才展示整个候选池。
 pub const SEMANTIC_MIN_SCORE: f32 = 0.32;
 pub const SEMANTIC_TOP_K: usize = 200;
+
+/// 相关度截断参数（依据同上实测分数带：相关 0.35–0.42、无关 0.29–0.35）：
+/// - 绝对下限 0.34：低于此分数落在无关带内，即使是最高分也不算匹配
+///   （无匹配时给空状态 +「显示全部」入口，而不是塞满不相关图）；
+/// - 相对差距 0.08：与最高分差超过 0.08 的必在无关带（最高分至多
+///   约 0.42，0.42-0.08=0.34 与绝对下限衔接），直接截断；
+/// - 断崖 0.025：相邻分数骤降 >=0.025 且已低于最高分 0.03 以上，
+///   视为相关簇与无关尾巴的分界，在断崖处截断；与最高分接近
+///   （<0.03）的同簇结果不受断崖影响，避免误切相关图。
+pub const SEMANTIC_RELEVANT_FLOOR: f32 = 0.34;
+pub const SEMANTIC_RELATIVE_GAP: f32 = 0.08;
+pub const SEMANTIC_CLIFF_DROP: f32 = 0.025;
+pub const SEMANTIC_CLIFF_MIN_GAP_FROM_TOP: f32 = 0.03;
+
+/// 对降序分数序列做相关度截断，返回应保留的前缀长度。
+/// 精确命中不走这里（调用方始终保留在前），只截语义补充部分。
+pub fn relevant_prefix_len(scores_desc: &[f32]) -> usize {
+    let Some(&top) = scores_desc.first() else {
+        return 0;
+    };
+    if top < SEMANTIC_RELEVANT_FLOOR {
+        return 0;
+    }
+    let hard_floor = SEMANTIC_RELEVANT_FLOOR.max(top - SEMANTIC_RELATIVE_GAP);
+    for i in 1..scores_desc.len() {
+        let score = scores_desc[i];
+        if score < hard_floor {
+            return i;
+        }
+        let drop = scores_desc[i - 1] - score;
+        if drop >= SEMANTIC_CLIFF_DROP && score < top - SEMANTIC_CLIFF_MIN_GAP_FROM_TOP {
+            return i;
+        }
+    }
+    scores_desc.len()
+}
 const TEXT_MAX_LEN: usize = 52;
 
 #[derive(Clone, Debug, Serialize)]
@@ -795,26 +832,34 @@ items: std::sync::Arc::clone(&items),
 items
 }
 
-/// 语义检索：返回按相似度降序的 (asset_id, score)，score >= SEMANTIC_MIN_SCORE，
-/// 最多 SEMANTIC_TOP_K。模型未下载或无索引时返回空（不编造）。
-pub fn semantic_search(state: &AppState, query: &str) -> Vec<(i64, f32)> {
+/// 语义检索：返回 (展示结果, 被截断的弱相关结果)，均按相似度降序、
+/// score >= SEMANTIC_MIN_SCORE、合计最多 SEMANTIC_TOP_K。
+/// show_all=false 时展示结果过 relevant_prefix_len 相关度截断，
+/// 被截断部分单独返回供调用方计数（「还有 N 张弱相关」）；
+/// show_all=true 时全部展示、截断部分为空。
+/// 模型未下载或无索引时返回空（不编造）。
+pub fn semantic_search(
+state: &AppState,
+query: &str,
+show_all: bool,
+) -> (Vec<(i64, f32)>, Vec<(i64, f32)>) {
 let query = query.trim();
 if query.is_empty() {
-return Vec::new();
+return (Vec::new(), Vec::new());
 }
 // 无模型时不预加载向量：旧顺序先 load_embeddings 再查模型，
 // 有向量无模型时每次搜索白花约 232ms（30000 条基准）。
 let (model, vocab) = cnclip_paths(state);
 if !model.exists() || !vocab.exists() {
-return Vec::new();
+return (Vec::new(), Vec::new());
 }
 let embeddings = load_embeddings(state);
 if embeddings.is_empty() {
-return Vec::new();
+return (Vec::new(), Vec::new());
 }
 let text_emb = match with_engine(state, |engine| encode_text_cached(engine, query)) {
 Ok(v) => v,
-Err(e) => { eprintln!("[semantic] encode_text: {}", e); return Vec::new(); }
+Err(e) => { eprintln!("[semantic] encode_text: {}", e); return (Vec::new(), Vec::new()); }
 };
 // 点积多累加器展开（ILP/自动向量化友好）；先阈值过滤再部分选择
 // top-k，避免对全部 30000 条全排序（旧实现排序占向量段约三成）。
@@ -847,7 +892,13 @@ b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
 scored.truncate(SEMANTIC_TOP_K);
 }
 scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-scored
+if show_all {
+return (scored, Vec::new());
+}
+let scores: Vec<f32> = scored.iter().map(|(_, s)| *s).collect();
+let keep = relevant_prefix_len(&scores);
+let hidden = scored.split_off(keep);
+(scored, hidden)
 }
 
 #[cfg(test)]
@@ -867,6 +918,31 @@ lines[1305] = "卡".into();
 lines[200] = "debit".into();
 lines[201] = "##ing".into();
 BertTokenizer::from_vocab_text(&lines.join("\n"))
+}
+
+#[test]
+fn relevant_cutoff_truncates_unrelated_tail() {
+// 空序列 / 最高分低于绝对下限（全在无关带）：无匹配
+assert_eq!(relevant_prefix_len(&[]), 0);
+assert_eq!(relevant_prefix_len(&[0.335, 0.33, 0.325]), 0);
+// 相关簇 + 断崖 + 无关尾巴：在断崖处截断
+assert_eq!(
+relevant_prefix_len(&[0.42, 0.41, 0.40, 0.395, 0.36, 0.345, 0.335, 0.33]),
+4
+);
+// 无断崖的缓慢衰减：相对差距/绝对下限截断（top=0.40，硬下限 0.34）
+assert_eq!(
+relevant_prefix_len(&[0.40, 0.39, 0.38, 0.37, 0.36, 0.35, 0.345, 0.338, 0.33]),
+7
+);
+// 最高分很高时相对差距先于绝对下限生效（top=0.45，硬下限 0.37）
+assert_eq!(relevant_prefix_len(&[0.45, 0.44, 0.42, 0.40, 0.38, 0.365, 0.35]), 5);
+// 与最高分接近的同簇结果不受断崖误切（0.42->0.39 骤降但距 top 仅 0.03）
+assert_eq!(relevant_prefix_len(&[0.42, 0.39, 0.385, 0.34, 0.33]), 3);
+// 全部相关：不截断
+assert_eq!(relevant_prefix_len(&[0.40, 0.395, 0.39, 0.385]), 4);
+// 只有一个相关结果
+assert_eq!(relevant_prefix_len(&[0.38, 0.33, 0.325]), 1);
 }
 
 #[test]
@@ -909,7 +985,7 @@ rusqlite::params![id, embedding_to_blob(&[0.1f32, 0.2, 0.3])]).unwrap();
 }
 invalidate_embedding_cache();
 // 无模型：语义搜索直接返回空，且不预加载向量进缓存
-assert!(semantic_search(&state, "海边").is_empty());
+assert!(semantic_search(&state, "海边", false).0.is_empty());
 assert!(EMBEDDING_CACHE.lock().unwrap().is_none(), "no model must not preload embeddings");
 // Arc 共享：两次加载同一份向量，不克隆
 let a = load_embeddings(&state);
@@ -965,7 +1041,7 @@ for (query, expect) in [
 ("一份文档", "document.png"),
 ("森林里的树", "forest.png"),
 ] {
-let hits = semantic_search(&state, query);
+let (hits, _hidden) = semantic_search(&state, query, false);
 assert!(!hits.is_empty(), "query {} 无结果（阈值 {}）", query, SEMANTIC_MIN_SCORE);
 let conn = db::connect(&state).unwrap();
 let top_name: String = conn.query_row(

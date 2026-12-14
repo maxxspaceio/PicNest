@@ -167,7 +167,7 @@ fn perf_bench_5k() {
     });
 
     // 语义：无模型不预加载 + Arc 克隆 vs Vec 克隆
-    bench("semantic_no_model_new", 10, || semantic::semantic_search(&state, "海边").len());
+    bench("semantic_no_model_new", 10, || semantic::semantic_search(&state, "海边", false).0.len());
     let embeddings: Vec<(i64, Vec<f32>)> = (0..N as i64).map(|i| (i, vec![0.01f32; 512])).collect();
     bench("emb_clone_old", 10, || embeddings.clone().len());
     let arc = std::sync::Arc::new(embeddings);

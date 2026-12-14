@@ -143,6 +143,11 @@ export default function App() {
   // filters
   const [query, setQuery] = useState("");
   const [queryInput, setQueryInput] = useState("");
+  // 语义搜索默认只显示相关度截断后的匹配；semanticAll 为「显示全部」
+  // 开关，semanticHidden 是后端实算的被截断弱相关数（换搜索词重置）。
+  const [semanticAll, setSemanticAll] = useState(false);
+  const [semanticHidden, setSemanticHidden] = useState(0);
+  useEffect(() => { setSemanticAll(false); }, [query]);
   const [listening, setListening] = useState(false);
 
   // 语音搜索：WebView 语音识别（webkitSpeechRecognition），不可用时明确提示
@@ -368,8 +373,9 @@ export default function App() {
         maxDuration,
         color: "",
         chips,
+        semanticAll,
       }),
-    [stableDescriptor, query, chips, minSizeMB, maxSizeMB, minDuration, maxDuration, sort],
+    [stableDescriptor, query, chips, minSizeMB, maxSizeMB, minDuration, maxDuration, sort, semanticAll],
   );
 
   /**
@@ -400,6 +406,7 @@ export default function App() {
         const res = await api.listAssets(filter);
         if (!loadSeqRef.current.isCurrent(mySeq)) return 0;
         setTotal(res.total);
+        setSemanticHidden(res.semantic_hidden ?? 0);
         if (mode === "replace") {
           // 窗口已越过新总数（末尾一批被删/隐藏）：钳制到最后一窗重试
           if (res.items.length === 0 && offset > 0 && res.total > 0) {
@@ -1962,6 +1969,29 @@ export default function App() {
               </button>
             </div>
           )}
+          {query && view.type !== "settings" && view.type !== "duplicates" && view.type !== "persons" && view.type !== "recently_deleted" && view.type !== "places" && view.type !== "memories" && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-black/[0.06] px-5 py-2.5 text-[13px]">
+              <span className="min-w-0 flex-1 text-[#6E6E73]">
+                {loading
+                  ? "正在搜索…"
+                  : semanticAll
+                    ? `显示全部 ${total.toLocaleString()} 张（按相关度排序，含弱相关）`
+                    : total > 0
+                      ? `找到 ${total.toLocaleString()} 张相关照片${semanticHidden > 0 ? `，另有 ${semanticHidden.toLocaleString()} 张弱相关已隐藏` : ""}`
+                      : `没有找到与「${query}」相关的照片${semanticHidden > 0 ? `（${semanticHidden.toLocaleString()} 张弱相关已隐藏）` : ""}`}
+              </span>
+              {(semanticAll || semanticHidden > 0) && (
+                <button
+                  type="button"
+                  aria-pressed={semanticAll}
+                  className="shrink-0 rounded-full bg-black/[0.06] px-3 py-1 text-[13px] transition hover:bg-black/[0.09]"
+                  onClick={() => setSemanticAll((v) => !v)}
+                >
+                  {semanticAll ? "只看相关" : "显示全部（按相关度排序）"}
+                </button>
+              )}
+            </div>
+          )}
           <div className="flex min-h-0 flex-1">
             <div className="min-w-0 flex-1">
               {view.type === "recently_deleted" ? (
@@ -2042,7 +2072,9 @@ export default function App() {
                       : undefined
                   }
                   emptyText={
-                    query || chips.length > 0
+                    query && !semanticAll && semanticHidden > 0
+                      ? `没有真正匹配「${query}」的照片，${semanticHidden.toLocaleString()} 张弱相关结果已隐藏。可点上方「显示全部（按相关度排序）」查看，或换个搜索词。`
+                      : query || chips.length > 0
                       ? `没有同时满足全部条件的素材${query ? `（搜索「${query}」` : "（"}${chips.length ? `${query ? " + " : ""}${chips.length} 个筛选条件` : ""}）。试试移除上方某个筛选、换个搜索词，或确认素材已导入并完成自动索引。`
                       : view.type === "collection"
                       ? {

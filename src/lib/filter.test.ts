@@ -50,6 +50,12 @@ describe("buildAssetFilter", () => {
     });
   });
 
+  it("semantic_all 仅在有搜索词且开启显示全部时传给后端", () => {
+    expect(buildAssetFilter({ ...base, query: "海边" }).semantic_all).toBeUndefined();
+    expect(buildAssetFilter({ ...base, query: "海边", semanticAll: true }).semantic_all).toBe(true);
+    expect(buildAssetFilter({ ...base, semanticAll: true }).semantic_all).toBeUndefined();
+  });
+
   it("非法颜色/非数字输入被省略而不是传给后端", () => {
     const f = buildAssetFilter({ ...base, color: "pink", rating: "abc", minSizeMB: "x" });
     expect(f.color).toBeUndefined();

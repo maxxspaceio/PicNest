@@ -126,6 +126,9 @@ fn get_asset_or_err(conn: &rusqlite::Connection, id: i64) -> Result<Asset, Strin
 pub struct AssetListOut {
     pub items: Vec<Asset>,
     pub total: i64,
+    /// 语义相关度截断隐藏的弱相关结果数（满足其它筛选且非精确命中）；
+    /// 前端据此显示「显示全部」入口。无搜索词/已显示全部时为 0。
+    pub semantic_hidden: i64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -163,6 +166,9 @@ pub struct AssetFilter {
     pub sort: Option<String>,
     pub offset: Option<i64>,
     pub limit: Option<i64>,
+    /// 语义搜索显示全部候选（按相关度排序）；默认 false 只显示
+    /// 相关度截断后的真正匹配（精确命中始终保留在前）。
+    pub semantic_all: Option<bool>,
 }
 
 fn sort_sql(sort: &Option<String>) -> &'static str {
@@ -368,11 +374,16 @@ pub fn list_asset_ids_impl(state: &AppState, filter: AssetFilter) -> Result<Vec<
         }
     };
 
-    // 语义补充（与 list_assets 合并逻辑一致）：精确命中未占满上限时，
-    // 语义结果按相似度补在后面，仍须满足其它筛选条件。
+    // 语义补充（与 list_assets 合并逻辑一致，含相关度截断与
+    // semantic_all）：精确命中未占满上限时，语义结果按相似度补在
+    // 后面，仍须满足其它筛选条件。全选范围与网格展示一致。
     let query_text = filter.query.as_deref().unwrap_or("").trim().to_string();
     if !query_text.is_empty() && !deleted_only && total < MAX_IDS {
-        let hits = crate::semantic::semantic_search(state, &query_text);
+        let (hits, _hidden) = crate::semantic::semantic_search(
+            state,
+            &query_text,
+            filter.semantic_all.unwrap_or(false),
+        );
         if !hits.is_empty() {
             let exact_ids: std::collections::HashSet<i64> = ids.iter().cloned().collect();
             let cand_ids: Vec<i64> = hits
@@ -858,18 +869,27 @@ pub fn list_assets_impl(
     };
 
     // 语义补充：有搜索词且不在最近删除时，精确命中（文件名/路径/AI标签/OCR）
-    // 排前面，Chinese-CLIP 语义结果按相似度补充在后并标 semantic_score。
+    // 排前面且始终保留，Chinese-CLIP 语义结果按相似度补充在后并标
+    // semantic_score。默认只展示相关度截断后的真正匹配（semantic_search
+    // 内截断），被截断的弱相关数按其它筛选条件实算后返回，前端据此
+    // 显示「显示全部」入口；semantic_all=true 时展示全部候选。
     let query_text = filter.query.as_deref().unwrap_or("").trim().to_string();
     if !query_text.is_empty() && !deleted_only {
-        let hits = crate::semantic::semantic_search(state, &query_text);
-        if !hits.is_empty() {
+        let show_all = filter.semantic_all.unwrap_or(false);
+        let (hits, hidden_hits) =
+            crate::semantic::semantic_search(state, &query_text, show_all);
+        if !hits.is_empty() || !hidden_hits.is_empty() {
             // 去重只需知道语义候选（<=TOP_K）里哪些已是精确命中：
             // 把精确条件限定到候选 id 上查，不再拉回全部精确命中 id
             // （常用词精确命中数千条时旧实现每页都全量扫描）。
-            let hit_ids: Vec<i64> = hits.iter().map(|(id, _)| *id).collect();
+            let all_ids: Vec<i64> = hits
+                .iter()
+                .chain(hidden_hits.iter())
+                .map(|(id, _)| *id)
+                .collect();
             let mut exact_ids = std::collections::HashSet::new();
-            if !hit_ids.is_empty() {
-                let in_list = hit_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            if !all_ids.is_empty() {
+                let in_list = all_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
                 if let Ok(mut stmt) = conn.prepare(&format!(
                     "SELECT id FROM assets WHERE {} AND id IN ({})",
                     exact_where, in_list
@@ -885,10 +905,37 @@ pub fn list_assets_impl(
                 }
             }
             // 语义候选仍须满足其它筛选条件（where_sql 不含搜索词条件）
-            let cand_ids: Vec<i64> = hit_ids
-                .into_iter()
+            let cand_ids: Vec<i64> = hits
+                .iter()
+                .map(|(id, _)| *id)
                 .filter(|id| !exact_ids.contains(id))
                 .collect();
+            let hidden_ids: Vec<i64> = hidden_hits
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| !exact_ids.contains(id))
+                .collect();
+            // 被截断数实算：只数满足其它筛选条件的，计数与切到
+            // 「显示全部」后新增的结果数一致。
+            let semantic_hidden = if hidden_ids.is_empty() {
+                0
+            } else {
+                let in_list = hidden_ids
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                conn.query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM assets WHERE {} AND id IN ({})",
+                        where_sql, in_list
+                    ),
+                    rusqlite::params_from_iter(values.iter()),
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+            };
+            let mut extra: Vec<Asset> = Vec::new();
             if !cand_ids.is_empty() {
                 let in_list = cand_ids
                     .iter()
@@ -914,7 +961,7 @@ pub fn list_assets_impl(
                 }
                 let score_of: std::collections::HashMap<i64, f32> =
                     hits.into_iter().collect();
-                let mut extra: Vec<Asset> = cand_ids
+                extra = cand_ids
                     .iter()
                     .filter_map(|id| by_id.remove(id))
                     .map(|mut a| {
@@ -922,30 +969,29 @@ pub fn list_assets_impl(
                         a
                     })
                     .collect();
-                let merged_total = total + extra.len() as i64;
-                // 当前页在精确结果范围内时不混入语义；超出部分由语义结果补齐
-                let page_start = offset;
-                let page_end = offset + limit;
-                let mut page_items = items;
-                if page_end > total {
-                    let extra_skip = (page_start - total).max(0) as usize;
-                    let extra_take = (page_end - total.max(page_start)).max(0) as usize;
-                    page_items.extend(
-                        extra.drain(..).skip(extra_skip).take(extra_take),
-                    );
-                }
-                let mut page_items: Vec<Asset> = with_thumbs_batch(state, page_items);
-                crate::pets::fill_pet_info_batch(&conn, &mut page_items);
-                return Ok(AssetListOut {
-                    items: page_items,
-                    total: merged_total,
-                });
             }
+            let merged_total = total + extra.len() as i64;
+            // 当前页在精确结果范围内时不混入语义；超出部分由语义结果补齐
+            let page_start = offset;
+            let page_end = offset + limit;
+            let mut page_items = items;
+            if page_end > total {
+                let extra_skip = (page_start - total).max(0) as usize;
+                let extra_take = (page_end - total.max(page_start)).max(0) as usize;
+                page_items.extend(extra.drain(..).skip(extra_skip).take(extra_take));
+            }
+            let mut page_items: Vec<Asset> = with_thumbs_batch(state, page_items);
+            crate::pets::fill_pet_info_batch(&conn, &mut page_items);
+            return Ok(AssetListOut {
+                items: page_items,
+                total: merged_total,
+                semantic_hidden,
+            });
         }
     }
     let mut items: Vec<Asset> = with_thumbs_batch(state, items);
     crate::pets::fill_pet_info_batch(&conn, &mut items);
-    Ok(AssetListOut { items, total })
+    Ok(AssetListOut { items, total, semantic_hidden: 0 })
 }
 
 #[derive(Serialize)]

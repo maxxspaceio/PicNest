@@ -227,6 +227,8 @@ export interface AssetFilter {
   sort?: string | null;
   offset?: number;
   limit?: number;
+  /** 语义搜索显示全部候选（按相关度排序）；省略/false 只显示相关度截断后的匹配。 */
+  semantic_all?: boolean;
 }
 
 export interface TimeBucket {
@@ -348,7 +350,7 @@ export interface ExportResult {
 export const api = {
   getLibraryStats: () => invoke<LibraryStats>("get_library_stats"),
   listAssets: (filter: AssetFilter) =>
-    invoke<{ items: Asset[]; total: number }>("list_assets", { filter }),
+    invoke<{ items: Asset[]; total: number; semantic_hidden: number }>("list_assets", { filter }),
   listAssetIds: (filter: AssetFilter) =>
     invoke<number[]>("list_asset_ids", { filter }),
   listTimeBuckets: (filter: AssetFilter) =>

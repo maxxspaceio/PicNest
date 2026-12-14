@@ -385,7 +385,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
             </div>
           </dl>
           <p className="mt-3 border-t border-black/[0.06] pt-3 text-xs leading-relaxed text-[#86868B]">
-            {semantic?.note ?? ""} 索引后可用中文描述找图（如搜「银行卡」「海边日落」），也可用搜索框的麦克风语音输入；精确命中（文件名/OCR/AI 标签）排在前面，语义结果补充在后并带「语义」标记。索引增量运行，已索引图片自动跳过。
+            {semantic?.note ?? ""} 索引后可用中文描述找图（如搜「银行卡」「海边日落」），也可用搜索框的麦克风语音输入；精确命中（文件名/OCR/AI 标签）排在前面，语义结果只显示真正匹配的并带「语义」标记，弱相关默认隐藏、可在结果区切换「显示全部」。索引增量运行，已索引图片自动跳过。
           </p>
           <div className="flex flex-wrap items-center gap-2 border-t border-black/[0.06] py-3">
             <Button
