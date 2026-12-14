@@ -1,7 +1,7 @@
 [package]
 name = "picnest-app"
 version = "0.1.0"
-description = "PicNest 图巢 — 本地优先的照片/视频管理桌面应用 (Tauri 2 + Rust 后端)"
+description = "PicNest — 本地优先的照片/视频管理桌面应用 (Tauri 2 + Rust 后端)"
 authors = ["MaxxSpace"]
 edition = "2021"
 license = "MIT"
