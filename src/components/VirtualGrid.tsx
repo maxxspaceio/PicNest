@@ -64,6 +64,7 @@ export default function VirtualGrid({
   badgeText,
   totalCount,
   bottomInset = 0,
+  badgeDanger,
 }: {
   items: Asset[];
   selectedIds: Set<number>;
@@ -93,6 +94,8 @@ export default function VirtualGrid({
   totalCount?: number;
   /** 底部浮动栏（BatchBar）高度预留，滚到底最后一行不被遮挡。 */
   bottomInset?: number;
+  /** 徽标是否紧急（红色），如最近删除即将到期。 */
+  badgeDanger?: (asset: Asset) => boolean;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -596,7 +599,7 @@ export default function VirtualGrid({
                       {(badgeText?.(asset) || asset.missing) && (
                         <span className="absolute left-1.5 top-1.5 flex items-center gap-1">
                           {badgeText?.(asset) && (
-                            <span className="rounded-full bg-black/55 px-1.5 py-px text-[11px] tabular-nums text-white backdrop-blur-sm">{badgeText(asset)}</span>
+                            <span className={`rounded-full px-1.5 py-px text-[11px] tabular-nums text-white backdrop-blur-sm ${badgeDanger?.(asset) ? "bg-[#FF3B30]/90" : "bg-black/55"}`}>{badgeText(asset)}</span>
                           )}
                           {asset.missing && (
                             <span className="rounded-full bg-black/55 px-1.5 py-px text-[11px] text-white backdrop-blur-sm">离线</span>

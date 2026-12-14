@@ -20,11 +20,21 @@ export default function Slideshow({
   const [playing, setPlaying] = useState(true);
   const [intervalSec, setIntervalSec] = useState(3);
   const [videoPlaying, setVideoPlaying] = useState(false);
+  const [ended, setEnded] = useState(false);
+  const [chromeVisible, setChromeVisible] = useState(true);
+  const chromeTimer = useRef<number | null>(null);
+  const pokeChrome = useCallback(() => {
+    setChromeVisible(true);
+    if (chromeTimer.current) window.clearTimeout(chromeTimer.current);
+    chromeTimer.current = window.setTimeout(() => setChromeVisible(false), 2500);
+  }, []);
+  useEffect(() => { pokeChrome(); return () => { if (chromeTimer.current) window.clearTimeout(chromeTimer.current); }; }, [pokeChrome]);
   const videoRef = useRef<HTMLVideoElement>(null);
   const asset = assets[index];
 
   const go = useCallback((delta: number) => {
     setVideoPlaying(false);
+    setEnded(false);
     setIndex((i) => {
       const next = i + delta;
       if (next < 0) return assets.length - 1;
@@ -35,10 +45,13 @@ export default function Slideshow({
 
   // 自动前进（视频点播时暂停计时）
   useEffect(() => {
-    if (!playing || videoPlaying || assets.length <= 1) return;
-    const id = window.setTimeout(() => go(1), intervalSec * 1000);
+    if (!playing || videoPlaying || assets.length <= 1 || ended) return;
+    const id = window.setTimeout(() => {
+      if (index >= assets.length - 1) { setEnded(true); setPlaying(false); pokeChrome(); }
+      else go(1);
+    }, intervalSec * 1000);
     return () => window.clearTimeout(id);
-  }, [playing, videoPlaying, index, intervalSec, go, assets.length]);
+  }, [playing, videoPlaying, index, intervalSec, go, assets.length, ended, pokeChrome]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -55,7 +68,7 @@ export default function Slideshow({
   const cover = thumbUrl(asset, true);
 
   return (
-    <div className="fixed inset-0 z-[60] flex flex-col bg-black text-white" role="dialog" aria-label="幻灯片">
+    <div className={`fixed inset-0 z-[60] flex flex-col bg-black text-white ${chromeVisible ? "" : "cursor-none"}`} role="dialog" aria-label="幻灯片" onMouseMove={pokeChrome}>
       <style>{`@keyframes picnest-fade { from { opacity: 0; } to { opacity: 1; } }`}</style>
       <div className="relative min-h-0 flex-1" onClick={() => setPlaying((p) => !p)}>
         {asset.kind === "video" && videoPlaying ? (
@@ -103,9 +116,9 @@ export default function Slideshow({
         )}
       </div>
 
-      <div className="flex items-center gap-3 px-5 py-3 text-[13px]">
+      <div className={`absolute inset-x-0 bottom-0 flex items-center gap-3 bg-gradient-to-t from-black/70 to-transparent px-5 pb-4 pt-10 text-[13px] transition-opacity duration-300 ${chromeVisible || ended || !playing ? "opacity-100" : "pointer-events-none opacity-0"}`}>
         <span className="min-w-0 flex-1 truncate text-white/70">
-          {asset.filename} · {index + 1} / {assets.length}{playing ? "" : " · 已暂停"}
+          {asset.filename} · {index + 1} / {assets.length}{ended ? " · 播放完毕" : playing ? "" : " · 已暂停"}
         </span>
         <label className="flex items-center gap-1.5 text-white/70">
           间隔
@@ -121,18 +134,18 @@ export default function Slideshow({
         <button type="button" onClick={() => go(-1)} aria-label="上一张" className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 transition hover:bg-white/20">‹</button>
         <button
           type="button"
-          onClick={() => setPlaying((p) => !p)}
-          aria-label={playing ? "暂停" : "继续"}
+          onClick={() => { if (ended) { setIndex(0); setEnded(false); setPlaying(true); } else setPlaying((p) => !p); }}
+          aria-label={ended ? "重新播放" : playing ? "暂停" : "继续"}
           className="h-8 rounded-full bg-white/10 px-4 transition hover:bg-white/20"
         >
-          {playing ? "暂停" : "继续"}
+          {ended ? "重新播放" : playing ? "暂停" : "继续"}
         </button>
         <button type="button" onClick={() => go(1)} aria-label="下一张" className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 transition hover:bg-white/20">›</button>
         <button type="button" onClick={onClose} aria-label="退出幻灯片" className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 transition hover:bg-white/20">
           <IconX size={15} />
         </button>
       </div>
-      <p className="pb-3 text-center text-xs text-white/40">空格暂停/继续 · ←/→ 切换 · Esc 退出</p>
+      <p className={`pointer-events-none absolute inset-x-0 bottom-16 text-center text-xs text-white/50 transition-opacity duration-300 ${chromeVisible ? "opacity-100" : "opacity-0"}`}>空格暂停/继续 · ←/→ 切换 · Esc 退出</p>
     </div>
   );
 }

@@ -55,6 +55,8 @@ export default function PlacesView({
   const px = (lon: number) => PAD + ((lon - lonMin + lonSpan * 0.05) / (lonSpan * 1.1)) * (W - PAD * 2);
   const py = (lat: number) => H - PAD - ((lat - latMin + latSpan * 0.05) / (latSpan * 1.1)) * (H - PAD * 2);
   const maxCount = Math.max(...places.map((p) => p.count));
+  // 只给数量最多的 12 个地点标地名，避免散点密集时标签互相重叠（其余悬停可见）
+  const labelKeys = new Set([...places].sort((a, b) => b.count - a.count).slice(0, 12).map((p) => p.key));
 
   return (
     <div className="h-full overflow-y-auto bg-[#F5F5F7] px-6 py-5">
@@ -66,8 +68,8 @@ export default function PlacesView({
         <Button variant="outline" size="sm" onClick={() => void load()}>刷新</Button>
       </div>
 
-      <section className="mb-4 rounded-[10px] bg-white p-4">
-        <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label="地点坐标散点图（离线投影，非在线地图）">
+      <section className="mb-4 rounded-[10px] bg-white p-4 text-[#1D1D1F]">
+        <svg viewBox={`0 0 ${W} ${H}`} className="mx-auto max-h-[360px] w-full" role="img" aria-label="地点坐标散点图（离线投影，非在线地图）">
           {/* 经纬网格线（示意） */}
           {[0.25, 0.5, 0.75].map((f) => (
             <g key={f} stroke="#E5E5EA" strokeWidth="1">
@@ -82,12 +84,14 @@ export default function PlacesView({
                 <circle cx={px(p.lon)} cy={py(p.lat)} r={r} fill="#007AFF" fillOpacity="0.75" stroke="white" strokeWidth="2">
                   <title>{`${p.name} · ${p.count} 张（${p.lat.toFixed(4)}, ${p.lon.toFixed(4)}）`}</title>
                 </circle>
-                <text x={px(p.lon)} y={py(p.lat) + 4} textAnchor="middle" fontSize="11" fill="white" fontWeight="600">
-                  {p.count}
+                <text x={px(p.lon)} y={py(p.lat) + 4} textAnchor="middle" fontSize={p.count >= 1000 ? 9 : 11} fill="white" fontWeight="600">
+                  {p.count >= 10000 ? `${Math.round(p.count / 1000)}k` : p.count}
                 </text>
-                <text x={px(p.lon)} y={py(p.lat) + r + 14} textAnchor="middle" fontSize="12" fill="#1D1D1F">
-                  {p.name}
-                </text>
+                {labelKeys.has(p.key) && (
+                  <text x={px(p.lon)} y={py(p.lat) + r + 14} textAnchor="middle" fontSize="12" fill="currentColor">
+                    {p.name}
+                  </text>
+                )}
               </g>
             );
           })}

@@ -2029,7 +2029,7 @@ export default function App() {
               ) : view.type === "smart" && view.folderId === -1 ? (
                 <SmartFoldersView tags={tags} onOpen={(f) => setView({ type: "smart", folderId: f.id, name: f.name })} onError={onError} onChanged={() => void refreshAll()} />
               ) : view.type === "persons" ? (
-                <PersonsView onOpenPerson={(id, name) => setView({ type: "person", personId: id, personName: name })} onError={onError} />
+                <PersonsView onOpenPerson={(id, name) => setView({ type: "person", personId: id, personName: name })} onError={onError} onOpenSettings={() => setView({ type: "settings" })} />
               ) : view.type === "places" ? (
                 <PlacesView onOpenPlace={(p) => setView({ type: "asset_ids", ids: p.asset_ids, name: p.name })} onError={onError} />
               ) : view.type === "memories" ? (

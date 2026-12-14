@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { api, parseUtcNaive, type Asset } from "../lib/api";
-import { Button, ConfirmDialog, Spinner } from "./ui";
+import { api, formatDate, formatSize, parseUtcNaive, thumbUrl, type Asset } from "../lib/api";
+import { Button, ConfirmDialog, Dialog, Spinner } from "./ui";
 import { IconTrash } from "./icons";
 import VirtualGrid from "./VirtualGrid";
 
@@ -29,6 +29,7 @@ export default function RecentlyDeletedView({
   const [busy, setBusy] = useState(false);
   const [confirmPermanent, setConfirmPermanent] = useState(false);
   const [confirmEmpty, setConfirmEmpty] = useState(false);
+  const [preview, setPreview] = useState<Asset | null>(null);
 
   const load = useCallback(async (offset: number, append: boolean) => {
     if (append) setLoadingMore(true);
@@ -153,6 +154,7 @@ export default function RecentlyDeletedView({
           >
             全选
           </button>
+          <span className="mx-1 h-5 w-px bg-black/[0.08]" aria-hidden="true" />
           <button
             type="button"
             disabled={busy}
@@ -179,10 +181,13 @@ export default function RecentlyDeletedView({
             items={items}
             selectedIds={selectedIds}
             onToggleSelect={toggleSelect}
-            onOpen={() => {}}
+            onOpen={(a) => setPreview(a)}
             onLoadMore={() => { if (items.length < total && !loadingMore) load(items.length, true); }}
             hasMore={items.length < total}
             loadingMore={loadingMore}
+            totalCount={total}
+            bottomInset={selectedIds.size > 0 ? 96 : 0}
+            badgeDanger={(a) => remainingDays(a.deleted_at) <= 3}
             badgeText={(a) => {
               const d = remainingDays(a.deleted_at);
               return d <= 0 ? "今天到期" : `剩 ${d} 天`;
@@ -202,11 +207,44 @@ export default function RecentlyDeletedView({
             onClick={() => setSelectedIds(new Set())}
             className="ml-1 rounded-full px-2.5 py-1 text-[13px] text-[#86868B] transition hover:bg-black/[0.05] hover:text-[#1D1D1F]"
           >
-            取消
+            清除选择
           </button>
         </div>
       )}
 
+      <Dialog open={preview !== null} onClose={() => setPreview(null)} title={preview?.filename ?? "预览"}>
+        {preview && (
+          <div>
+            <div className="flex max-h-[55vh] items-center justify-center overflow-hidden rounded-xl bg-black">
+              {thumbUrl(preview, true) ? (
+                <img src={thumbUrl(preview, true) as string} alt={preview.filename} className="max-h-[55vh] w-full object-contain" />
+              ) : (
+                <span className="py-16 text-[13px] text-white/60">无预览图</span>
+              )}
+            </div>
+            <dl className="mt-3 space-y-1 text-[13px]">
+              <div className="flex gap-2"><dt className="w-20 shrink-0 text-[#86868B]">路径</dt><dd className="min-w-0 break-all">{preview.path}</dd></div>
+              <div className="flex gap-2"><dt className="w-20 shrink-0 text-[#86868B]">拍摄日期</dt><dd className="tabular-nums">{formatDate(preview.taken_at ?? preview.created_at)}</dd></div>
+              <div className="flex gap-2"><dt className="w-20 shrink-0 text-[#86868B]">大小</dt><dd className="tabular-nums">{formatSize(preview.size)}{preview.width ? ` · ${preview.width}×${preview.height}` : ""}</dd></div>
+              <div className="flex gap-2"><dt className="w-20 shrink-0 text-[#86868B]">删除于</dt><dd className="tabular-nums">{preview.deleted_at ? formatDate(preview.deleted_at) : "—"}（{remainingDays(preview.deleted_at) <= 0 ? "今天到期" : `剩 ${remainingDays(preview.deleted_at)} 天`}）</dd></div>
+            </dl>
+            <div className="mt-4 flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setPreview(null)}>关闭</Button>
+              <Button variant="destructive" disabled={busy} onClick={() => { setSelectedIds(new Set([preview.id])); setPreview(null); setConfirmPermanent(true); }}>彻底删除</Button>
+              <Button disabled={busy} onClick={async () => {
+                setBusy(true);
+                try {
+                  const r = await api.restoreDeleted([preview.id]);
+                  if (r.errors.length > 0) onError(`恢复部分失败：${r.errors.join("; ")}`);
+                  setPreview(null);
+                  await refresh();
+                } catch (e) { onError(`恢复失败：${String(e)}`); }
+                finally { setBusy(false); }
+              }}>恢复这张</Button>
+            </div>
+          </div>
+        )}
+      </Dialog>
       <ConfirmDialog
         open={confirmPermanent}
         title="彻底删除"

@@ -6,9 +6,11 @@ import { IconUser } from "./icons";
 export default function PersonsView({
   onOpenPerson,
   onError,
+  onOpenSettings,
 }: {
   onOpenPerson: (personId: number, personName: string) => void;
   onError: (msg: string) => void;
+  onOpenSettings?: () => void;
 }) {
   const [persons, setPersons] = useState<Person[]>([]);
   const [covers, setCovers] = useState<Map<number, Asset>>(new Map());
@@ -101,6 +103,8 @@ export default function PersonsView({
         <p className="text-xs">
           先在「设置」中下载人脸模型，再运行人脸检测；检测后会自动聚类为“人物 1 / 2 / 3”，你再改名。
         </p>
+        <div className="flex gap-2">
+        {onOpenSettings && <Button size="sm" onClick={onOpenSettings}>去设置下载人脸模型</Button>}
         <Button
           variant="outline"
           size="sm"
@@ -116,6 +120,7 @@ export default function PersonsView({
         >
           运行人脸检测
         </Button>
+        </div>
       </div>
     );
   }
@@ -127,7 +132,7 @@ export default function PersonsView({
       {suggestions.length > 0 && (
         <section className="mb-8 rounded-[10px] bg-[#F5F5F7] p-4">
           <h3 className="text-[13px] font-semibold">可能是同一个人</h3>
-          <p className="mt-0.5 text-xs text-[#86868B]">按人脸特征相似度提示（质心余弦 ≥ 0.32），合并前请核对照片；忽略后不再提示这一对。</p>
+          <p className="mt-0.5 text-xs text-[#86868B]">这两组人脸相似度较高，可能是同一个人。合并前请核对照片；点「不是同一人」后不再提示这一对。</p>
           <div className="mt-3 space-y-2">
             {suggestions.map((sg) => {
               const coverUrl = (cid: number | null) => {
@@ -186,7 +191,7 @@ export default function PersonsView({
                   <p className="text-xs tabular-nums text-[#86868B]">{p.face_count} 张</p>
                 </div>
               </button>
-              <div className="flex justify-center gap-0.5 pt-1 opacity-0 transition duration-150 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100">
+              <div className="flex flex-wrap justify-center gap-0.5 pt-1 opacity-0 [&>button]:px-2 transition duration-150 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100">
                 <Button
                   size="sm"
                   variant="ghost"
