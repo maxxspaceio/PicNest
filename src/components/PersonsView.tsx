@@ -28,8 +28,8 @@ export default function PersonsView({
   const [coverTarget, setCoverTarget] = useState<Person | null>(null);
   const [coverAssets, setCoverAssets] = useState<Asset[]>([]);
 
-  const load = async () => {
-    setLoading(true);
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const ps = await api.listPersons();
       setPersons(ps);
@@ -108,7 +108,7 @@ export default function PersonsView({
             try {
               const r = await api.detectFaces(null);
               if (!r.used_model) onError("人脸模型未下载：请先在设置页下载模型，或跳过人脸识别。");
-              await load();
+              await load(true);
             } catch (e) {
               onError(`人脸检测失败：${String(e)}`);
             }
@@ -149,7 +149,7 @@ export default function PersonsView({
                   <span className="flex-1" />
                   <Button size="sm" variant="outline" disabled={busy} onClick={async () => {
                     setBusy(true);
-                    try { await api.dismissPersonSuggestion(sg.person_a, sg.person_b); await load(); }
+                    try { await api.dismissPersonSuggestion(sg.person_a, sg.person_b); await load(true); }
                     catch (e) { onError(`忽略建议失败：${String(e)}`); }
                     finally { setBusy(false); }
                   }}>不是同一人</Button>
@@ -186,7 +186,7 @@ export default function PersonsView({
                   <p className="text-xs tabular-nums text-[#86868B]">{p.face_count} 张</p>
                 </div>
               </button>
-              <div className="flex justify-center gap-0.5 pt-1 opacity-0 transition duration-150 group-hover:opacity-100">
+              <div className="flex justify-center gap-0.5 pt-1 opacity-0 transition duration-150 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100">
                 <Button
                   size="sm"
                   variant="ghost"
@@ -239,7 +239,7 @@ export default function PersonsView({
               try {
                 await api.renamePerson(renameTarget.id, newName.trim());
                 setRenameTarget(null);
-                await load();
+                await load(true);
               } catch (e) {
                 onError(`改名失败：${String(e)}`);
               } finally {
@@ -282,7 +282,7 @@ export default function PersonsView({
               try {
                 await api.mergePersons(mergeSource.id, mergeTargetId);
                 setMergeSource(null);
-                await load();
+                await load(true);
               } catch (e) {
                 onError(`合并失败：${String(e)}`);
               } finally {
@@ -350,7 +350,7 @@ export default function PersonsView({
               try {
                 await api.splitPerson(splitTarget.id, splitFaceIds);
                 setSplitTarget(null);
-                await load();
+                await load(true);
               } catch (e) {
                 onError(`拆分失败：${String(e)}`);
               } finally {
@@ -381,7 +381,7 @@ export default function PersonsView({
               targetIsA ? mergeSugg.person_a : mergeSugg.person_b,
             );
             setMergeSugg(null);
-            await load();
+            await load(true);
           } catch (e) { onError(`合并失败：${String(e)}`); }
           finally { setBusy(false); }
         }}
@@ -406,7 +406,7 @@ export default function PersonsView({
                   try {
                     await api.setPersonCover(coverTarget.id, a.id);
                     setCoverTarget(null);
-                    await load();
+                    await load(true);
                   } catch (e) { onError(`设置封面失败：${String(e)}`); }
                   finally { setBusy(false); }
                 }}

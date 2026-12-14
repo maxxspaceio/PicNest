@@ -15,6 +15,19 @@ export interface SmartRule {
   date_to?: string;
 }
 
+export function describeRules(rules: SmartRule, tags: Tag[]): string[] {
+  const out: string[] = [];
+  if (rules.tag_id != null) out.push(`标签：${tags.find((t) => t.id === rules.tag_id)?.name ?? `#${rules.tag_id}`}`);
+  else if (rules.tag) out.push(`标签：${rules.tag}`);
+  if (rules.ai_tag) out.push(`AI 标签：${rules.ai_tag}`);
+  if (rules.favorite === true) out.push("仅收藏");
+  if (rules.favorite === false) out.push("未收藏");
+  if (rules.rating) out.push(`评分 ≥ ${rules.rating} 星`);
+  if (rules.kind) out.push(rules.kind === "image" ? "图片" : rules.kind === "video" ? "视频" : rules.kind);
+  if (rules.date_from || rules.date_to) out.push(`拍摄日期 ${rules.date_from ?? "…"} ~ ${rules.date_to ?? "…"}`);
+  return out;
+}
+
 export function parseRules(rules: string): SmartRule {
   try {
     return JSON.parse(rules) as SmartRule;
@@ -48,11 +61,18 @@ export default function SmartFoldersView({
   const [aiTags, setAiTags] = useState<AiTagCount[]>([]);
   const [busy, setBusy] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<SmartFolder | null>(null);
+  const [counts, setCounts] = useState<Map<number, number>>(new Map());
 
-  const load = async () => {
-    setLoading(true);
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
-      setFolders(await api.listSmartFolders());
+      const list = await api.listSmartFolders();
+      setFolders(list);
+      const cm = new Map<number, number>();
+      await Promise.all(list.map(async (f) => {
+        try { cm.set(f.id, (await api.listAssets({ smart_folder_id: f.id, limit: 1 })).total); } catch { /* 计数失败不挡列表 */ }
+      }));
+      setCounts(cm);
       setAiTags(await api.listAiTags().catch(() => []));
     } catch (e) {
       onError(`加载智能文件夹失败：${String(e)}`);
@@ -91,7 +111,7 @@ export default function SmartFoldersView({
       setDateTo("");
       setAiTag("");
       setFavorite("");
-      await load();
+      await load(true);
       onChanged?.();
     } catch (e) {
       onError(`创建智能文件夹失败：${String(e)}`);
@@ -123,25 +143,26 @@ export default function SmartFoldersView({
         {folders.map((f) => {
           const rules = parseRules(f.rules);
           return (
-            <div key={f.id} className="group rounded-[10px] bg-white p-4">
+            <div key={f.id} className="group cursor-pointer rounded-[10px] bg-white p-4 transition duration-150 hover:shadow-[0_4px_20px_rgba(0,0,0,0.08)]" onClick={() => onOpen(f)}>
               <div className="flex items-start justify-between gap-2">
-                <button type="button" onClick={() => onOpen(f)} className="text-left">
-                  <p className="flex items-center gap-2 text-[15px] font-medium tracking-tight"><span className="text-[#86868B]"><IconFolder size={17} /></span>{f.name}</p>
-                </button>
+                <p className="flex min-w-0 items-center gap-2 text-[15px] font-medium tracking-tight"><span className="shrink-0 text-[#86868B]"><IconFolder size={17} /></span><span className="truncate" title={f.name}>{f.name}</span></p>
                 <button
                   type="button"
-                  className="text-xs text-[#86868B] opacity-0 transition hover:text-[#FF3B30] group-hover:opacity-100"
-                  onClick={() => setDeleteTarget(f)}
+                  className="shrink-0 rounded-full px-2 py-0.5 text-xs text-[#86868B] opacity-0 transition hover:text-[#FF3B30] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+                  onClick={(e) => { e.stopPropagation(); setDeleteTarget(f); }}
                 >
                   删除
                 </button>
               </div>
-              <pre className="mt-3 overflow-x-auto rounded-lg bg-[#F5F5F7] p-2.5 font-mono text-xs leading-relaxed text-[#86868B]">
-                {JSON.stringify(rules, null, 2)}
-              </pre>
-              <Button size="sm" variant="outline" className="mt-3" onClick={() => onOpen(f)}>
-                查看素材
-              </Button>
+              <div className="mt-3 flex flex-wrap gap-1.5">
+                {describeRules(rules, tags).map((d) => (
+                  <span key={d} className="rounded-full bg-black/[0.06] px-2.5 py-[3px] text-xs text-[#1D1D1F]">{d}</span>
+                ))}
+                {describeRules(rules, tags).length === 0 && <span className="text-xs text-[#86868B]">无规则（全部素材）</span>}
+              </div>
+              <p className="mt-3 text-xs tabular-nums text-[#86868B]">
+                {counts.has(f.id) ? `命中 ${counts.get(f.id)!.toLocaleString()} 项 · ` : ""}符合规则的素材会自动聚合，点击查看
+              </p>
             </div>
           );
         })}
@@ -161,7 +182,7 @@ export default function SmartFoldersView({
           try {
             await api.deleteSmartFolder(deleteTarget.id);
             setDeleteTarget(null);
-            await load();
+            await load(true);
             onChanged?.();
           } catch (e) {
             onError(`删除失败：${String(e)}`);
@@ -236,7 +257,7 @@ export default function SmartFoldersView({
             </div>
           </div>
           <p className="text-xs leading-relaxed text-[#86868B]">
-            规则以 JSON 保存：{"{tag_id, ai_tag, favorite, rating, kind, date_from, date_to}"} 的组合；留空的字段不限定。
+            多条规则同时生效（全部满足才命中）；留空的字段不限定。之后导入的新素材只要符合规则也会自动出现在这里。
           </p>
         </div>
         <div className="mt-4 flex justify-end gap-2">

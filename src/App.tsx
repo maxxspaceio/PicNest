@@ -1456,7 +1456,7 @@ export default function App() {
                   </button>
                   <button
                     type="button" title={`删除标签 ${t.name}`} aria-label={`删除标签 ${t.name}`}
-                    className="rounded-full p-1 text-[#86868B] opacity-0 transition duration-150 hover:text-[#FF3B30] group-hover:opacity-100"
+                    className="rounded-full p-1 text-[#86868B] opacity-0 transition duration-150 hover:text-[#FF3B30] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
                     onClick={() => setDeleteTagTarget(t)}
                   >
                     <IconX size={12} />
@@ -1556,9 +1556,9 @@ export default function App() {
                     <span className={`min-w-0 flex-1 truncate ${active ? "font-medium" : ""}`}>{a.name}</span>
                     <span className="text-xs tabular-nums text-[#86868B]">{a.asset_count.toLocaleString()}</span>
                   </button>
-                  <button type="button" title={`重命名相簿 ${a.name}`} className="shrink-0 rounded-full px-1 text-xs text-[#86868B] opacity-0 transition hover:text-[#007AFF] group-hover:opacity-100"
+                  <button type="button" title={`重命名相簿 ${a.name}`} className="shrink-0 rounded-full px-1 text-xs text-[#86868B] opacity-0 transition hover:text-[#007AFF] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
                     onClick={() => { setRenameAlbumTarget(a); setRenameAlbumName(a.name); }}>改名</button>
-                  <button type="button" title={`删除相簿 ${a.name}`} aria-label={`删除相簿 ${a.name}`} className="shrink-0 rounded-full p-1 text-[#86868B] opacity-0 transition hover:text-[#FF3B30] group-hover:opacity-100"
+                  <button type="button" title={`删除相簿 ${a.name}`} aria-label={`删除相簿 ${a.name}`} className="shrink-0 rounded-full p-1 text-[#86868B] opacity-0 transition hover:text-[#FF3B30] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
                     onClick={() => setDeleteAlbumTarget(a)}>
                     <IconX size={12} />
                   </button>
@@ -1630,7 +1630,7 @@ export default function App() {
               <div key={f} className="group flex items-center gap-1 px-2.5">
                 <p className="min-w-0 flex-1 truncate text-xs leading-5 text-[#86868B]" title={f}>{f}</p>
                 <button type="button" title="移除库文件夹" aria-label={`移除库文件夹 ${f}`}
-                  className="shrink-0 rounded-full p-0.5 text-[#86868B] opacity-0 transition hover:text-[#FF3B30] group-hover:opacity-100"
+                  className="shrink-0 rounded-full p-0.5 text-[#86868B] opacity-0 transition hover:text-[#FF3B30] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
                   onClick={() => setRemoveFolderTarget(f)}>
                   <IconX size={11} />
                 </button>

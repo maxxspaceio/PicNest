@@ -34,8 +34,8 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
     return () => { alive = false; clearInterval(id); };
   }, []);
 
-  const load = async () => {
-    setLoading(true);
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const [a, s, o, sem] = await Promise.all([api.getAiStatus(), api.getLibraryStats(), api.getOcrStatus(), api.getSemanticStatus()]);
       setSemantic(sem);
@@ -63,7 +63,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
       } else if (!r.ok) {
         onError(`下载${kind === "clip" ? "CLIP" : kind === "face" ? "人脸" : kind === "ocr" ? "OCR" : "语义"}模型失败：${r.message}`);
       }
-      await load();
+      await load(true);
     } catch (e) {
       onError(`下载模型失败：${String(e)}`);
     } finally {
@@ -320,7 +320,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                 try {
                   const r = await api.runOcrIndex(null);
                   setOcrMsg(r.errors.length > 0 ? `${r.message} 部分失败：${r.errors.slice(0, 3).join("；")}` : r.message);
-                  await load();
+                  await load(true);
                 } catch (e) {
                   onError(`OCR 索引失败：${String(e)}`);
                 } finally {
@@ -350,7 +350,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                 const n = await api.clearOcrIndex();
                 setOcrMsg(`已清除 ${n.toLocaleString()} 条 OCR 索引。`);
                 setClearOcrOpen(false);
-                await load();
+                await load(true);
               } catch (e) {
                 onError(`清除 OCR 索引失败：${String(e)}`);
               } finally {
@@ -399,7 +399,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                 try {
                   const r = await api.runSemanticIndex(null);
                   setSemanticMsg(r.errors.length > 0 ? `${r.message} 部分失败：${r.errors.slice(0, 3).join("；")}` : r.message);
-                  await load();
+                  await load(true);
                 } catch (e) {
                   onError(`语义索引失败：${String(e)}`);
                 } finally {
@@ -429,7 +429,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                 const n = await api.clearSemanticIndex();
                 setSemanticMsg(`已清除 ${n.toLocaleString()} 条语义索引。`);
                 setClearSemanticOpen(false);
-                await load();
+                await load(true);
               } catch (e) {
                 onError(`清除语义索引失败：${String(e)}`);
               } finally {

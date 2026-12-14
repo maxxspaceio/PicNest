@@ -16,8 +16,8 @@ export default function PlacesView({
   const [places, setPlaces] = useState<Place[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const load = async () => {
-    setLoading(true);
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       setPlaces(await api.listPlaces());
     } catch (e) {
@@ -38,7 +38,7 @@ export default function PlacesView({
         <p className="max-w-md text-xs leading-relaxed">
           地点来自照片 EXIF 的 GPS 坐标。手机拍摄且开启定位的照片通常带坐标；截图、下载图、已去位置信息的照片不会出现在这里。
         </p>
-        <Button variant="outline" size="sm" onClick={load}>重新检查</Button>
+        <Button variant="outline" size="sm" onClick={() => void load()}>重新检查</Button>
       </div>
     );
   }
@@ -63,7 +63,7 @@ export default function PlacesView({
           <h2 className="text-[22px] font-semibold tracking-tight">地点</h2>
           <p className="mt-0.5 text-xs tabular-nums text-[#86868B]">{places.length} 个地点 · {total.toLocaleString()} 张带定位照片</p>
         </div>
-        <Button variant="outline" size="sm" onClick={load}>刷新</Button>
+        <Button variant="outline" size="sm" onClick={() => void load()}>刷新</Button>
       </div>
 
       <section className="mb-4 rounded-[10px] bg-white p-4">

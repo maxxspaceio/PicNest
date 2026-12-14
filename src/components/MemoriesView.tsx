@@ -27,8 +27,8 @@ export default function MemoriesView({
   const [hideTarget, setHideTarget] = useState<Memory | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const load = async () => {
-    setLoading(true);
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const out = await api.listMemories();
       setMemories(out.memories);
@@ -60,7 +60,7 @@ export default function MemoriesView({
               variant="outline" size="sm" disabled={busy}
               onClick={async () => {
                 setBusy(true);
-                try { await api.unhideAllMemories(); await load(); }
+                try { await api.unhideAllMemories(); await load(true); }
                 catch (e) { onError(`恢复隐藏回忆失败：${String(e)}`); }
                 finally { setBusy(false); }
               }}
@@ -68,7 +68,7 @@ export default function MemoriesView({
               恢复已隐藏（{hiddenCount}）
             </Button>
           )}
-          <Button variant="outline" size="sm" onClick={load}>刷新</Button>
+          <Button variant="outline" size="sm" onClick={() => void load()}>刷新</Button>
         </div>
       </div>
 
@@ -104,7 +104,7 @@ export default function MemoriesView({
                 title="隐藏这条回忆"
                 aria-label={`隐藏回忆 ${m.title}`}
                 onClick={() => setHideTarget(m)}
-                className="absolute right-3 top-3 flex h-7 w-7 items-center justify-center rounded-full bg-black/45 text-white opacity-0 backdrop-blur transition hover:bg-black/60 group-hover:opacity-100"
+                className="absolute right-3 top-3 flex h-7 w-7 items-center justify-center rounded-full bg-black/45 text-white opacity-0 backdrop-blur transition hover:bg-black/60 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
               >
                 <IconEyeOff size={14} />
               </button>
@@ -126,7 +126,7 @@ export default function MemoriesView({
           try {
             await api.hideMemory(hideTarget.key);
             setHideTarget(null);
-            await load();
+            await load(true);
           } catch (e) { onError(`隐藏回忆失败：${String(e)}`); }
           finally { setBusy(false); }
         }}
