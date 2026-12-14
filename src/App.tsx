@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import logoUrl from "./assets/logo.svg";
 import {
   api,
   convertFileSrc,
@@ -1392,7 +1393,10 @@ export default function App() {
             }}
           />
           <div className="px-2.5 pb-0.5 pt-4">
-            <h1 className="text-[15px] font-semibold tracking-tight">PicNest 图巢</h1>
+            <div className="flex items-center gap-2">
+              <img src={logoUrl} alt="" className="h-6 w-6 rounded-[6px]" />
+              <h1 className="text-[15px] font-semibold tracking-tight">PicNest 图巢</h1>
+            </div>
             {stats && (
               <p className="mt-0.5 text-xs tabular-nums text-[#86868B]">
                 {stats.total.toLocaleString()} 项 · {formatSize(stats.total_size)}
@@ -1980,6 +1984,7 @@ export default function App() {
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : stats !== null && stats.total === 0 && view.type === "all" && !query && chips.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center px-8">
+                  <img src={logoUrl} alt="" className="mb-4 h-16 w-16 rounded-[14px]" />
                   <h3 className="text-[22px] font-semibold tracking-tight">欢迎使用 PicNest 图巢</h3>
                   <p className="mt-1.5 max-w-md text-center text-[13px] leading-relaxed text-[#86868B]">
                     照片留在原地，PicNest 只建索引。三步开始：
