@@ -252,6 +252,8 @@ pub fn run() {
             commands::list_ai_tags,
             commands::list_smart_folders,
             commands::create_smart_folder,
+            commands::update_smart_folder,
+            commands::get_asset_paths,
             commands::delete_smart_folder,
             commands::get_ai_status,
             commands::download_model,

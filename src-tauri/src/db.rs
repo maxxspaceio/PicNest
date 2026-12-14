@@ -124,6 +124,7 @@ pub struct LibraryStats {
     pub panoramas: i64,
     pub animated: i64,
     pub pets: i64,
+    pub favorites: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -475,6 +476,9 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
     if !cols.iter().any(|c| c == "faces_checked") {
         conn.execute("ALTER TABLE assets ADD COLUMN faces_checked INTEGER NOT NULL DEFAULT 0", [])?;
     }
+    if !cols.iter().any(|c| c == "ai_tag_source") {
+        conn.execute("ALTER TABLE assets ADD COLUMN ai_tag_source TEXT NOT NULL DEFAULT ''", [])?;
+    }
     // EXIF Orientation 自愈标记：旧库行默认 0，扫描时查一次方向并修正
     // 显示尺寸/横躺缩略图后置 1，避免每次增量扫描都读 EXIF。
     if !cols.iter().any(|c| c == "orientation_checked") {
@@ -578,6 +582,9 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
              WHEN old.sha256 IS NOT new.sha256
              BEGIN
                  DELETE FROM embeddings WHERE asset_id = old.id;
+                 DELETE FROM faces WHERE asset_id = old.id;
+                 DELETE FROM pet_ai_assets WHERE asset_id = old.id;
+                 DELETE FROM pet_corrections WHERE asset_id = old.id;
              END;",
         )?;
     }
@@ -870,6 +877,31 @@ pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlRes
                  RETURNING id",
             )?;
             for a in &assets[offset..end] {
+                // 软删除文件被外部改名/移动后以新路径出现：同 SHA 且旧路径
+                // 已不存在时，把原记录路径更新到新位置但保持 deleted_at，
+                // 不新建可见记录复活。
+                if let Some(sha) = a.sha256.as_deref().filter(|h| !h.is_empty()) {
+                    let path_exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM assets WHERE path = ?1)",
+                        params![a.path], |r| r.get::<_, i64>(0),
+                    ).map(|n| n != 0).unwrap_or(false);
+                    if !path_exists {
+                        let deleted_match: Option<(i64, String)> = tx.query_row(
+                            "SELECT id, path FROM assets WHERE sha256 = ?1 AND deleted_at IS NOT NULL LIMIT 1",
+                            params![sha], |r| Ok((r.get(0)?, r.get(1)?)),
+                        ).ok();
+                        if let Some((old_id, old_path)) = deleted_match {
+                            if !std::path::Path::new(&old_path).exists() {
+                                tx.execute(
+                                    "UPDATE assets SET path = ?1, filename = ?2, mtime = ?3, size = ?4, missing = 0 WHERE id = ?5",
+                                    params![a.path, a.filename, a.mtime, a.size, old_id],
+                                )?;
+                                ids.push(old_id);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let created_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
                 // RETURNING id 免逐行 SELECT id WHERE path 往返
                 let id: i64 = stmt.query_row(

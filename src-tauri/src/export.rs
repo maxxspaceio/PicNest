@@ -192,19 +192,33 @@ pub fn export_assets_impl(
                         "png" => ("png", "png".into()),
                         _ => ("jpeg", "jpg".into()),
                     }
-                } else if options.strip_location && asset.kind == "image" && asset.lat.is_some() {
+                } else if options.strip_location && asset.kind != "image" {
+                    // 视频位置元数据无法保证剥离：宁可跳过也不静默带出
+                    report.skipped += 1;
+                    report.errors.push(format!(
+                        "{}: 视频无法保证去除位置信息，已跳过（如确需导出请取消勾选「去除位置」）",
+                        asset.filename
+                    ));
+                    continue;
+                } else if options.strip_location && asset.kind == "image" {
+                    // 不以 DB lat 判断：原文件可能含 GPS 而 DB 为空，一律重编码去元数据
                     match asset.format.as_str() {
-                        "jpg" | "jpeg" => ("jpeg", "jpg".into()),
                         "png" => ("png", "png".into()),
-                        other => {
-                            report.skipped += 1;
-                            report.errors.push(format!(
-                                "{}: {} 格式无法保证去除位置信息，已跳过（可选 JPEG/PNG 导出）",
-                                asset.filename, other
-                            ));
-                            continue;
-                        }
+                        _ => ("jpeg", "jpg".into()),
                     }
+                } else if options.max_dimension.filter(|m| *m > 0).is_some() && asset.kind == "image" {
+                    // 原图 + 尺寸上限必须重编码，不能静默忽略
+                    match asset.format.as_str() {
+                        "png" => ("png", "png".into()),
+                        _ => ("jpeg", "jpg".into()),
+                    }
+                } else if options.max_dimension.filter(|m| *m > 0).is_some() && asset.kind != "image" {
+                    report.skipped += 1;
+                    report.errors.push(format!(
+                        "{}: 视频不支持尺寸上限，已跳过（请取消尺寸上限后导出原图）",
+                        asset.filename
+                    ));
+                    continue;
                 } else {
                     ("original", asset.format.clone())
                 }
@@ -376,6 +390,28 @@ mod tests {
         assert_eq!(r.exported, 1);
         let (w, h) = image::image_dimensions(dest3.join("plain.jpg")).unwrap();
         assert!(w.max(h) <= 10);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_original_strip_location_even_when_db_lat_null() {
+        let (state, base, ids, dest) = setup("stripnull");
+        let ctx = crate::tasks::TaskContext::none();
+        let conn = db::connect(&state).unwrap();
+        conn.execute("UPDATE assets SET lat=NULL, lon=NULL WHERE id=?1", rusqlite::params![ids[0]]).unwrap();
+        drop(conn);
+        let r = export_assets_impl(&state, &[ids[0]], dest.to_str().unwrap(),
+            &ExportOptions { format: "original".into(), strip_location: true, ..Default::default() }, &ctx).unwrap();
+        assert_eq!(r.exported, 1, "errors {:?}", r.errors);
+        let (_, _, gps) = crate::scanner::read_exif(&dest.join("gps.jpg"));
+        assert!(gps.is_none(), "GPS must not leak when DB lat is NULL");
+        let dest2 = base.join("out-max");
+        std::fs::create_dir_all(&dest2).unwrap();
+        let r = export_assets_impl(&state, &[ids[1]], dest2.to_str().unwrap(),
+            &ExportOptions { format: "original".into(), strip_location: false, max_dimension: Some(10), ..Default::default() }, &ctx).unwrap();
+        assert_eq!(r.exported, 1, "errors {:?}", r.errors);
+        let (w, h) = image::image_dimensions(dest2.join("plain.png")).unwrap();
+        assert!(w.max(h) <= 10, "max_dimension applied in original mode");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

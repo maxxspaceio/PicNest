@@ -273,6 +273,13 @@ pub fn get_library_stats_blocking(state: &AppState) -> Result<LibraryStats, Stri
             |r| r.get(0),
         )
         .unwrap_or(0);
+    let favorites: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM assets WHERE deleted_at IS NULL AND hidden = 0 AND favorite = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
     let duplicates: i64 = conn
         .query_row("SELECT COUNT(*) FROM duplicates", [], |r| r.get(0))
         .unwrap_or(0);
@@ -303,6 +310,7 @@ pub fn get_library_stats_blocking(state: &AppState) -> Result<LibraryStats, Stri
         portraits,
         panoramas,
         animated,
+        favorites,
         pets,
     })
 }
@@ -383,6 +391,7 @@ pub fn list_asset_ids_impl(state: &AppState, filter: AssetFilter) -> Result<Vec<
             state,
             &query_text,
             filter.semantic_all.unwrap_or(false),
+            filter.collection.as_deref() == Some("hidden"),
         );
         if !hits.is_empty() {
             let exact_ids: std::collections::HashSet<i64> = ids.iter().cloned().collect();
@@ -519,6 +528,32 @@ fn build_filter_conditions(
                 if filter.color.is_none() {
                     filter.color = rules.get("color").and_then(|v| v.as_str()).map(|s| s.to_string());
                 }
+                if filter.collection.is_none() {
+                    filter.collection = rules.get("collection").and_then(|v| v.as_str()).map(|s| s.to_string());
+                }
+                // 任一已声明规则无法生效（类型错误/值域非法/标签不存在）：
+                // 返回空集，绝不退化为整个图库
+                for (key, value) in rules.as_object().map(|o| o.iter()).into_iter().flatten() {
+                    let effective = match key.as_str() {
+                        "tag_id" => value.as_i64().is_some() && filter.tag_id.is_some(),
+                        "tag" => value.as_str().is_some() && filter.tag_id.is_some(),
+                        "ai_tag" => value.as_str().map(|v| !v.trim().is_empty()).unwrap_or(false),
+                        "favorite" => value.as_bool().is_some(),
+                        "rating" => value.as_i64().map(|v| (1..=5).contains(&v)).unwrap_or(false),
+                        "kind" => matches!(value.as_str(), Some("image") | Some("video")),
+                        "date_from" | "date_to" => value.as_str().map(|v| v.len() >= 10).unwrap_or(false),
+                        "color" => value.as_str().map(|v| !v.trim().is_empty()).unwrap_or(false),
+                        "collection" => matches!(
+                            value.as_str(),
+                            Some("screenshots") | Some("selfies") | Some("portraits")
+                                | Some("panoramas") | Some("animated") | Some("pets") | Some("recent")
+                        ),
+                        _ => false,
+                    };
+                    if !effective {
+                        impossible = true;
+                    }
+                }
             }
         }
     }
@@ -588,11 +623,11 @@ fn build_filter_conditions(
         values.push(Value::from(v));
     }
     if let Some(v) = &filter.date_from {
-        conds.push("taken_at >= ?".to_string());
+        conds.push("COALESCE(taken_at, created_at) >= ?".to_string());
         values.push(Value::from(v.clone()));
     }
     if let Some(v) = &filter.date_to {
-        conds.push("taken_at <= ?".to_string());
+        conds.push("COALESCE(taken_at, created_at) <= ?".to_string());
         // 纯日期 (YYYY-MM-DD) 含当天全天
         let v = if v.len() == 10 { format!("{}T23:59:59", v) } else { v.clone() };
         values.push(Value::from(v));
@@ -877,7 +912,7 @@ pub fn list_assets_impl(
     if !query_text.is_empty() && !deleted_only {
         let show_all = filter.semantic_all.unwrap_or(false);
         let (hits, hidden_hits) =
-            crate::semantic::semantic_search(state, &query_text, show_all);
+            crate::semantic::semantic_search(state, &query_text, show_all, filter.collection.as_deref() == Some("hidden"));
         if !hits.is_empty() || !hidden_hits.is_empty() {
             // 去重只需知道语义候选（<=TOP_K）里哪些已是精确命中：
             // 把精确条件限定到候选 id 上查，不再拉回全部精确命中 id
@@ -1431,10 +1466,17 @@ pub fn add_tags_to_asset(
         return Ok(false);
     }
     for tag_id in tag_ids {
-        let _ = conn.execute(
+        let exists: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tags WHERE id = ?1", params![tag_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if exists == 0 {
+            return err(format!("标签不存在: {}", tag_id));
+        }
+        conn.execute(
             "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)",
             params![id, tag_id],
-        );
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(true)
 }
@@ -1482,16 +1524,25 @@ pub async fn batch_tag(
 
 fn batch_tag_blocking(state: &AppState, ids: Vec<i64>, tag_ids: Vec<i64>) -> Result<i64, String> {
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    for tag_id in &tag_ids {
+        let exists: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tags WHERE id = ?1", params![tag_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if exists == 0 {
+            return err(format!("标签不存在: {}", tag_id));
+        }
+    }
     let mut ok = 0i64;
     for id in ids {
         if !db::asset_exists(&conn, id).map_err(|e| e.to_string())? {
             continue;
         }
         for tag_id in &tag_ids {
-            let _ = conn.execute(
+            conn.execute(
                 "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)",
                 params![id, tag_id],
-            );
+            )
+            .map_err(|e| e.to_string())?;
         }
         ok += 1;
     }
@@ -1711,19 +1762,35 @@ fn batch_move_blocking(
             errors.push(format!("{}: 已在最近删除中，请先恢复", asset.filename));
             continue;
         }
+        if let Err(e) = ensure_regular_file(Path::new(&asset.path)) {
+            errors.push(format!("{}: {}", asset.filename, e));
+            continue;
+        }
         let target = dest.join(&asset.filename);
         match move_file_cross_device(Path::new(&asset.path), &target) {
             Ok(()) => {
                 let new_path = target.to_string_lossy().to_string();
                 match conn.execute(
-                    "UPDATE assets SET path = ?1, filename = ?2 WHERE id = ?3",
-                    params![new_path, asset.filename, id],
+                    "UPDATE assets SET path = ?1, filename = ?2 WHERE id = ?3 AND path = ?4",
+                    params![new_path, asset.filename, id, asset.path],
                 ) {
-                    Ok(_) => moved += 1,
+                    Ok(1) => {
+                        moved += 1;
+                        if let Some(w) = move_sidecar(Path::new(&asset.path), &target) {
+                            errors.push(format!("{}: {}", asset.filename, w));
+                        }
+                    }
+                    Ok(_) => {
+                        match move_file_cross_device(&target, Path::new(&asset.path)) {
+                            Ok(()) => errors.push(format!("{}: 记录已被并发修改，移动已回滚", asset.filename)),
+                            Err(re) => errors.push(format!("{}: 记录已被并发修改且回滚失败（{}），文件现位于 {}", asset.filename, re, target.display())),
+                        }
+                    }
                     Err(e) => {
-                        // DB 更新失败：把文件移回去，避免记录与文件不一致
-                        let _ = move_file_cross_device(&target, Path::new(&asset.path));
-                        errors.push(format!("{}: 移动后更新记录失败，已移回: {}", asset.filename, e));
+                        match move_file_cross_device(&target, Path::new(&asset.path)) {
+                            Ok(()) => errors.push(format!("{}: 移动后更新记录失败，已移回: {}", asset.filename, e)),
+                            Err(re) => errors.push(format!("{}: 更新记录失败（{}）且回滚失败（{}），文件现位于 {}", asset.filename, e, re, target.display())),
+                        }
                     }
                 }
             }
@@ -1739,6 +1806,34 @@ fn batch_move_blocking(
     })
 }
 
+
+
+/// 移动/重命名前核对源仍是普通文件（防路径被目录/链接替换时整目录被移动）。
+fn ensure_regular_file(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if md.is_file() && !md.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err("原路径已不是普通文件（目录或链接），拒绝操作".into()),
+        Err(e) => Err(format!("原文件不可达：{}", e)),
+    }
+}
+
+/// .xmp sidecar 跟随主文件移动/改名；目标已存在则保留原地并报告。
+fn move_sidecar(from: &Path, to: &Path) -> Option<String> {
+    let src = PathBuf::from(format!("{}.xmp", from.to_string_lossy()));
+    if !src.exists() {
+        return None;
+    }
+    let dst = PathBuf::from(format!("{}.xmp", to.to_string_lossy()));
+    if dst.exists() {
+        return Some(format!("XMP sidecar 目标已存在，未跟随移动：{}", dst.display()));
+    }
+    match std::fs::rename(&src, &dst).or_else(|_| {
+        std::fs::copy(&src, &dst).and_then(|_| std::fs::remove_file(&src))
+    }) {
+        Ok(()) => None,
+        Err(e) => Some(format!("XMP sidecar 跟随移动失败（{}）：{}", src.display(), e)),
+    }
+}
 
 /// 新文件名必须是单一文件名：拒绝路径分隔符/绝对路径/Windows 非法字符与保留名，
 /// 防止重命名 pattern 把文件移出原目录。
@@ -1847,17 +1942,34 @@ fn batch_rename_blocking(
             errors.push(format!("目标已存在，跳过: {}", new_name));
             continue;
         }
+        if let Err(e) = ensure_regular_file(&old_path) {
+            errors.push(format!("{}: {}", asset.filename, e));
+            continue;
+        }
         match std::fs::rename(&old_path, &new_path) {
             Ok(()) => {
                 let new_path_s = new_path.to_string_lossy().to_string();
                 match conn.execute(
-                    "UPDATE assets SET path = ?1, filename = ?2 WHERE id = ?3",
-                    params![new_path_s, new_name, id],
+                    "UPDATE assets SET path = ?1, filename = ?2 WHERE id = ?3 AND path = ?4",
+                    params![new_path_s, new_name, id, asset.path],
                 ) {
-                    Ok(_) => renamed += 1,
+                    Ok(1) => {
+                        renamed += 1;
+                        if let Some(w) = move_sidecar(&old_path, &new_path) {
+                            errors.push(format!("{}: {}", asset.filename, w));
+                        }
+                    }
+                    Ok(_) => {
+                        match std::fs::rename(&new_path, &old_path) {
+                            Ok(()) => errors.push(format!("{}: 记录已被并发修改，重命名已回滚", asset.filename)),
+                            Err(re) => errors.push(format!("{}: 记录已被并发修改且回滚失败（{}），文件现为 {}", asset.filename, re, new_path.display())),
+                        }
+                    }
                     Err(e) => {
-                        let _ = std::fs::rename(&new_path, &old_path);
-                        errors.push(format!("{}: 重命名后更新记录失败，已改回: {}", asset.filename, e));
+                        match std::fs::rename(&new_path, &old_path) {
+                            Ok(()) => errors.push(format!("{}: 重命名后更新记录失败，已改回: {}", asset.filename, e)),
+                            Err(re) => errors.push(format!("{}: 更新记录失败（{}）且回滚失败（{}），文件现为 {}", asset.filename, e, re, new_path.display())),
+                        }
                     }
                 }
             }
@@ -1996,6 +2108,7 @@ pub fn permanent_delete_assets(
         ids,
         deleter,
         &crate::tasks::TaskContext::none(),
+        None,
     )
 }
 
@@ -2005,6 +2118,7 @@ pub fn permanent_delete_assets_ctx(
     ids: &[i64],
     deleter: &dyn Fn(&Path) -> Result<(), String>,
     ctx: &crate::tasks::TaskContext,
+    purge_cutoff: Option<&str>,
 ) -> (i64, Vec<String>) {
     let mut deleted = 0i64;
     let mut errors = Vec::new();
@@ -2030,18 +2144,36 @@ pub fn permanent_delete_assets_ctx(
             errors.push(format!("{}: 不在最近删除中，不能彻底删除", asset.filename));
             continue;
         }
+        // 过期清理 CAS：选出后被恢复又重新删除的，deleted_at 已更新，不再过期
+        if let Some(cutoff) = purge_cutoff {
+            if asset.deleted_at.as_deref().map(|d| d > cutoff).unwrap_or(true) {
+                continue;
+            }
+        }
         let path = Path::new(&asset.path);
         // 删除前核对：必须是普通文件且大小与入库记录一致，
         // 防止软删除后同路径被新文件/目录/链接替换时误删
         let res = match std::fs::symlink_metadata(path) {
-            Err(_) => Ok(()), // 文件已不存在，只清记录
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()), // 文件已不存在，只清记录
+            Err(e) => Err(format!("无法核对原文件（{}），已保留记录", e)),
             Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
                 Err("原路径已不是普通文件（目录或链接），拒绝删除".to_string())
             }
             Ok(md) if asset.size > 0 && md.len() != asset.size as u64 => {
                 Err(format!("文件大小与入库记录不一致（{} vs {}），可能是新文件，拒绝删除", md.len(), asset.size))
             }
-            Ok(_) => deleter(path),
+            Ok(_) => {
+                // 同大小替换防护：有入库 SHA 时核对内容指纹
+                if let Some(expected) = asset.sha256.as_deref().filter(|h| !h.is_empty()) {
+                    match crate::hash::sha256_file(path) {
+                        Ok(actual) if actual.eq_ignore_ascii_case(expected) => deleter(path),
+                        Ok(_) => Err("文件内容与入库记录不一致（同路径可能是新文件），拒绝删除".to_string()),
+                        Err(e) => Err(format!("无法核对文件内容（{}），已保留记录", e)),
+                    }
+                } else {
+                    deleter(path)
+                }
+            }
         };
         match res {
             Ok(()) => match conn.execute("DELETE FROM embeddings WHERE asset_id = ?1", params![id])
@@ -2080,7 +2212,10 @@ pub fn purge_expired_deleted(
         match rows { Ok(m) => m.filter_map(|r| r.ok()).collect(), Err(e) => return (0, vec![e.to_string()]) }
     };
     if ids.is_empty() { return (0, Vec::new()); }
-    permanent_delete_assets(conn, library_dir, &ids, deleter)
+    permanent_delete_assets_ctx(
+        conn, library_dir, &ids, deleter,
+        &crate::tasks::TaskContext::none(), Some(cutoff),
+    )
 }
 
 pub const RECENTLY_DELETED_RETENTION_DAYS: i64 = 30;
@@ -2137,7 +2272,7 @@ pub async fn permanent_delete(state: State<'_, AppState>, ids: Vec<i64>) -> Resu
 fn permanent_delete_blocking(state: &AppState, ids: Vec<i64>, ctx: &crate::tasks::TaskContext) -> Result<BatchResult, String> {
     let conn = db::connect(state).map_err(|e| e.to_string())?;
     let (deleted, errors) =
-        permanent_delete_assets_ctx(&conn, &state.library_dir, &ids, &trash_deleter, ctx);
+        permanent_delete_assets_ctx(&conn, &state.library_dir, &ids, &trash_deleter, ctx, None);
     Ok(BatchResult { moved: 0, renamed: 0, deleted, errors })
 }
 
@@ -2166,7 +2301,7 @@ fn empty_recently_deleted_blocking(state: &AppState, ctx: &crate::tasks::TaskCon
         rows.filter_map(|r| r.ok()).collect()
     };
     let (deleted, errors) =
-        permanent_delete_assets_ctx(&conn, &state.library_dir, &ids, &trash_deleter, ctx);
+        permanent_delete_assets_ctx(&conn, &state.library_dir, &ids, &trash_deleter, ctx, None);
     Ok(BatchResult { moved: 0, renamed: 0, deleted, errors })
 }
 
@@ -2639,6 +2774,45 @@ fn list_smart_folders_blocking(state: &AppState) -> Result<Vec<SmartFolder>, Str
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
+pub fn validate_smart_rules(rules: &str) -> Result<(), String> {
+    let parsed = serde_json::from_str::<serde_json::Value>(rules)
+        .map_err(|e| format!("rules 不是合法 JSON: {}", e))?;
+    let obj = parsed.as_object().ok_or("rules 必须是 JSON 对象")?;
+    if obj.is_empty() {
+        return err("rules 不能为空");
+    }
+    for (key, value) in obj {
+        let ok = match key.as_str() {
+            "tag_id" => value.as_i64().is_some(),
+            "tag" | "ai_tag" | "color" => {
+                value.as_str().map(|v| !v.trim().is_empty()).unwrap_or(false)
+            }
+            "favorite" => value.as_bool().is_some(),
+            "rating" => value.as_i64().map(|v| (1..=5).contains(&v)).unwrap_or(false),
+            "kind" => matches!(value.as_str(), Some("image") | Some("video")),
+            "date_from" | "date_to" => value.as_str().map(|v| v.len() >= 10).unwrap_or(false),
+            "collection" => matches!(
+                value.as_str(),
+                Some("screenshots") | Some("selfies") | Some("portraits")
+                    | Some("panoramas") | Some("animated") | Some("pets") | Some("recent")
+            ),
+            _ => false,
+        };
+        if !ok {
+            return err(format!("规则 {} 的值不合法: {}", key, value));
+        }
+    }
+    if let (Some(from), Some(to)) = (
+        obj.get("date_from").and_then(|v| v.as_str()),
+        obj.get("date_to").and_then(|v| v.as_str()),
+    ) {
+        if from > to {
+            return err("规则日期范围不合法：开始日期晚于结束日期");
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn create_smart_folder(
     state: State<'_, AppState>,
@@ -2648,14 +2822,7 @@ pub fn create_smart_folder(
     if name.trim().is_empty() {
         return err("智能文件夹名不能为空");
     }
-    // rules 必须是含已知键的非空 JSON 对象
-    let parsed = serde_json::from_str::<serde_json::Value>(&rules)
-        .map_err(|e| format!("rules 不是合法 JSON: {}", e))?;
-    let obj = parsed.as_object().ok_or("rules 必须是 JSON 对象")?;
-    const KNOWN: [&str; 9] = ["tag_id", "tag", "ai_tag", "favorite", "rating", "kind", "date_from", "date_to", "collection"];
-    if obj.is_empty() || obj.keys().any(|k| !KNOWN.contains(&k.as_str())) {
-        return err("rules 不能为空且只能包含已知规则键");
-    }
+    validate_smart_rules(&rules)?;
     let conn = db::connect(&state).map_err(|e| e.to_string())?;
     conn.execute(
         "INSERT INTO smart_folders (name, rules) VALUES (?1, ?2)",
@@ -2664,6 +2831,56 @@ pub fn create_smart_folder(
     .map_err(|e| e.to_string())?;
     let id = conn.last_insert_rowid();
     Ok(SmartFolder { id, name, rules })
+}
+
+#[tauri::command]
+pub fn update_smart_folder(
+    state: State<'_, AppState>,
+    id: i64,
+    name: String,
+    rules: String,
+) -> Result<bool, String> {
+    if name.trim().is_empty() {
+        return err("智能文件夹名不能为空");
+    }
+    validate_smart_rules(&rules)?;
+    let conn = db::connect(&state).map_err(|e| e.to_string())?;
+    let n = conn
+        .execute(
+            "UPDATE smart_folders SET name = ?1, rules = ?2 WHERE id = ?3",
+            params![name, rules, id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
+/// 按 id 批量取路径（复制路径用）：含未加载项，顺序与 ids 一致，缺失跳过。
+#[tauri::command]
+pub async fn get_asset_paths(state: State<'_, AppState>, ids: Vec<i64>) -> Result<Vec<String>, String> {
+    let state = state.inner().clone();
+    blocking(move || {
+        let conn = db::connect(&state).map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT id, path FROM assets WHERE id IN ({})", placeholders);
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            let map: std::collections::HashMap<i64, String> =
+                rows.filter_map(|r| r.ok()).collect();
+            for id in chunk {
+                if let Some(path) = map.get(id) {
+                    out.push(path.clone());
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2765,6 +2982,29 @@ fn parse_content_range(v: &str) -> (Option<u64>, Option<u64>) {
 
 /// finalize 前的大小校验：期望总长已知时必须严丝合缝，
 /// 多一字节少一字节都说明数据被污染/截断，绝不能把残文件当成功。
+/// finalize 前的内容校验：镜像返回 200 错误页（HTML/JSON）时大小校验
+/// 可能蒙混过关。ONNX 是 protobuf，首字节应为 field 1 varint tag 0x08；
+/// 词表 txt 应为多行 UTF-8 文本。
+fn check_model_content(path: &std::path::Path, filename: &str) -> Result<(), String> {
+    use std::io::Read;
+    let mut head = [0u8; 4096];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .map_err(|e| format!("读取下载文件失败: {}", e))?;
+    let head = &head[..n];
+    let first = head.iter().find(|b| !b.is_ascii_whitespace()).copied();
+    if matches!(first, Some(b'<') | Some(b'{')) {
+        return Err("下载到的不是模型文件（疑似错误页面），已拒绝保存".into());
+    }
+    if filename.ends_with(".onnx") && first != Some(0x08) {
+        return Err("下载到的 ONNX 模型格式不正确，已拒绝保存".into());
+    }
+    if filename.ends_with(".txt") && std::str::from_utf8(head).is_err() {
+        return Err("下载到的词表文件不是有效文本，已拒绝保存".into());
+    }
+    Ok(())
+}
+
 fn check_final_size(size: u64, expected: Option<u64>) -> Result<(), String> {
     if size < 1_000 {
         return Err(format!("下载文件过小（{} 字节），可能下载到了错误页面", size));
@@ -2853,12 +3093,14 @@ fn download_one_ctx(
                     expected: Option<u64>|
      -> Result<u64, String> {
         let size = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
-        check_final_size(size, expected).map_err(|e| {
-            // 大小对不上：残文件不可信，删掉避免下次续传继续污染
-            let _ = std::fs::remove_file(tmp);
-            let _ = std::fs::remove_file(meta);
-            e
-        })?;
+        check_final_size(size, expected)
+            .and_then(|_| check_model_content(tmp, filename))
+            .map_err(|e| {
+                // 大小/内容对不上：残文件不可信，删掉避免下次续传继续污染
+                let _ = std::fs::remove_file(tmp);
+                let _ = std::fs::remove_file(meta);
+                e
+            })?;
         std::fs::rename(tmp, target).map_err(|e| format!("保存模型失败: {}", e))?;
         let _ = std::fs::remove_file(meta);
         Ok(size)
@@ -3092,7 +3334,16 @@ pub async fn download_model(
             if r.ok {
                 // 模型刚就绪：失效旧引擎会话缓存，并自动补跑待索引项
                 match kind.as_str() {
-                    "clip" | "cnclip" => crate::semantic::invalidate_engine_cache(),
+                    "clip" | "cnclip" => {
+                        crate::semantic::invalidate_engine_cache();
+                        // 启发式分类的图片待 zero-shot 重分类
+                        if let Ok(conn) = db::connect(&state) {
+                            let _ = conn.execute(
+                                "UPDATE assets SET ai_tag_source = 'heuristic' WHERE ai_tag_source = 'heuristic_final' AND kind = 'image'",
+                                [],
+                            );
+                        }
+                    }
                     "face" => ai::invalidate_face_cache(),
                     "ocr" => crate::ocr::invalidate_engine_cache(),
                     _ => {}
@@ -3420,13 +3671,15 @@ fn merge_persons_blocking(state: &AppState, source_id: i64, target_id: i64) -> R
     if exists < 2 {
         return Ok(false);
     }
-    conn.execute(
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
         "UPDATE faces SET person_id = ?1 WHERE person_id = ?2",
         params![target_id, source_id],
     )
     .map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM persons WHERE id = ?1", params![source_id])
+    tx.execute("DELETE FROM persons WHERE id = ?1", params![source_id])
         .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(true)
 }
 
@@ -3459,15 +3712,24 @@ fn split_person_blocking(state: &AppState, person_id: i64, face_ids: Vec<i64>) -
         .query_row("SELECT COUNT(*) FROM persons", [], |r| r.get(0))
         .unwrap_or(0);
     let name = format!("人物{}", n + 1);
-    conn.execute("INSERT INTO persons (name) VALUES (?1)", params![name])
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute("INSERT INTO persons (name) VALUES (?1)", params![name])
         .map_err(|e| e.to_string())?;
-    let new_id = conn.last_insert_rowid();
-    for fid in face_ids {
-        let _ = conn.execute(
-            "UPDATE faces SET person_id = ?1 WHERE id = ?2 AND person_id = ?3",
-            params![new_id, fid, person_id],
-        );
+    let new_id = tx.last_insert_rowid();
+    let mut moved = 0usize;
+    for fid in &face_ids {
+        moved += tx
+            .execute(
+                "UPDATE faces SET person_id = ?1 WHERE id = ?2 AND person_id = ?3",
+                params![new_id, fid, person_id],
+            )
+            .map_err(|e| e.to_string())?;
     }
+    if moved == 0 {
+        // 无有效人脸：回滚，不留空人物
+        return err("指定的人脸不属于该人物，未拆分");
+    }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(new_id)
 }
 
@@ -3857,7 +4119,7 @@ mod recently_deleted_tests {
             std::fs::write(&p, b"fake-jpeg").unwrap(); paths.push(p.clone());
             assets.push(NewAsset { path: p.to_string_lossy().to_string(), filename: format!("photo{}.jpg", i),
                 format: "jpg".into(), kind: "image".into(), size: 9, width: 10, height: 10, duration: 0.0,
-                taken_at: None, mtime: 1700000000, sha256: Some(format!("{:064}", i)), phash: None, exif_json: "{}".into(), lat: None, lon: None });
+                taken_at: None, mtime: 1700000000, sha256: Some("42f114e0f62e883f51ee40aba3670315c6fefcb88f36b4058e5a99eab2c5f534".into()), phash: None, exif_json: "{}".into(), lat: None, lon: None });
         }
         let ids = db::insert_assets_batch(&mut conn, &assets).unwrap();
         // 标签+评分+收藏，验证恢复保留
@@ -4510,7 +4772,8 @@ mod album_tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let body: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let mut body: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        body[0] = 0x08; // ONNX protobuf 首字节
         let server_body = body.clone();
         let server = std::thread::spawn(move || {
             let mut requests: Vec<String> = Vec::new();
@@ -4966,7 +5229,7 @@ mod backend_core_tests {
             std::fs::remove_file(p).map_err(|e| e.to_string())
         };
         let (deleted, errors) =
-            permanent_delete_assets_ctx(&conn, &lib, &ids[..2], &deleter, &ctx);
+            permanent_delete_assets_ctx(&conn, &lib, &ids[..2], &deleter, &ctx, None);
         assert_eq!(deleted, 1);
         assert!(errors.iter().any(|e| e.contains("已取消")), "errors={:?}", errors);
         assert!(!paths[0].exists(), "第一项文件应已删除");

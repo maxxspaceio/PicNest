@@ -104,6 +104,9 @@ pub fn merge_duplicates_impl(
     if keep.deleted_at.is_some() || keep.hidden {
         return Err("保留项已删除或已隐藏，不能作为合并目标".into());
     }
+    if keep.missing {
+        return Err("保留项文件离线，不能作为合并目标（请选可访问的副本保留）".into());
+    }
     let mut others: Vec<db::Asset> = Vec::new();
     for id in &unique {
         let a = db::get_asset_by_id(&conn, *id)
@@ -112,7 +115,37 @@ pub fn merge_duplicates_impl(
         if a.deleted_at.is_some() {
             return Err(format!("副本 #{} 已在最近删除中", id));
         }
+        if a.hidden {
+            return Err(format!("副本 #{} 已隐藏：隐藏素材的元数据不会合并到可见保留项，请先取消隐藏再合并", id));
+        }
         others.push(a);
+    }
+
+    // 验证确为重复关系（同 SHA 或 pHash 距离达标，链式连通即可），
+    // 防止误传 ID 把无关素材合并删除。
+    let related = |a: &db::Asset, b: &db::Asset| -> bool {
+        if let (Some(x), Some(y)) = (&a.sha256, &b.sha256) {
+            if x == y { return true; }
+        }
+        if let (Some(x), Some(y)) = (&a.phash, &b.phash) {
+            return crate::hash::hamming_distance_hex(x, y) <= crate::commands::NEAR_DUP_MAX_DISTANCE;
+        }
+        false
+    };
+    let mut group: Vec<&db::Asset> = vec![&keep];
+    let mut rest: Vec<&db::Asset> = others.iter().collect();
+    loop {
+        let before = rest.len();
+        rest.retain(|a| {
+            if group.iter().any(|g| related(g, a)) { group.push(a); false } else { true }
+        });
+        if rest.len() == before { break; }
+    }
+    if !rest.is_empty() {
+        return Err(format!(
+            "副本 #{} 与保留项不是重复关系（SHA/pHash 均不匹配），已拒绝合并",
+            rest[0].id
+        ));
     }
 
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -127,6 +160,32 @@ pub fn merge_duplicates_impl(
         tx.execute(
             "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) \
              SELECT ?1, tag_id FROM asset_tags WHERE asset_id = ?2",
+            params![keep_id, other.id],
+        )
+        .map_err(|e| e.to_string())?;
+        // 人脸：保留项没有该人物时把副本的人脸关联迁过来
+        tx.execute(
+            "UPDATE faces SET asset_id = ?1 WHERE asset_id = ?2 AND ignored = 0 \
+             AND (person_id IS NULL OR person_id NOT IN (SELECT person_id FROM faces WHERE asset_id = ?1 AND person_id IS NOT NULL))",
+            params![keep_id, other.id],
+        )
+        .map_err(|e| e.to_string())?;
+        // 宠物 AI 判定/人工纠正、语义向量：保留项没有才迁
+        tx.execute(
+            "INSERT OR IGNORE INTO pet_ai_assets (asset_id, label, score) \
+             SELECT ?1, label, score FROM pet_ai_assets WHERE asset_id = ?2",
+            params![keep_id, other.id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT OR IGNORE INTO pet_corrections (asset_id, action) \
+             SELECT ?1, action FROM pet_corrections WHERE asset_id = ?2",
+            params![keep_id, other.id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT OR IGNORE INTO embeddings (asset_id, vec) \
+             SELECT ?1, vec FROM embeddings WHERE asset_id = ?2",
             params![keep_id, other.id],
         )
         .map_err(|e| e.to_string())?;
@@ -160,26 +219,60 @@ pub fn merge_duplicates_impl(
             }
         }
     }
+    let ocr_text = keep.ocr_text.clone().filter(|t| !t.trim().is_empty())
+        .or_else(|| others.iter().find_map(|a| a.ocr_text.clone().filter(|t| !t.trim().is_empty())));
+    let edit_json = keep.edit_json.clone()
+        .or_else(|| others.iter().find_map(|a| a.edit_json.clone()));
+    let taken_at = keep.taken_at.clone()
+        .or_else(|| others.iter().find_map(|a| a.taken_at.clone()));
+    let (lat, lon) = if keep.lat.is_some() {
+        (keep.lat, keep.lon)
+    } else {
+        others.iter().find(|a| a.lat.is_some()).map(|a| (a.lat, a.lon)).unwrap_or((None, None))
+    };
     tx.execute(
-        "UPDATE assets SET favorite = ?1, rating = ?2, color = ?3, caption = ?4, ai_tags = ?5 WHERE id = ?6",
+        "UPDATE assets SET favorite = ?1, rating = ?2, color = ?3, caption = ?4, ai_tags = ?5, \
+         ocr_text = COALESCE(?6, ocr_text), edit_json = ?7, taken_at = ?8, lat = ?9, lon = ?10 \
+         WHERE id = ?11",
         params![
             if favorite { 1 } else { 0 },
             rating,
             color,
             caption,
             serde_json::to_string(&ai_tags).unwrap_or_else(|_| "[]".into()),
+            ocr_text,
+            edit_json,
+            taken_at,
+            lat,
+            lon,
             keep_id
         ],
     )
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
-
-    // 其余进最近删除（30 天可恢复；原文件不动）
+    // 软删除与元数据汇聚同一事务：失败整体回滚，不留半合并状态
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-    let (deleted, errors) = crate::commands::soft_delete_assets(&conn, &unique, &now);
+    let mut deleted = 0i64;
+    for id in &unique {
+        deleted += tx.execute(
+            "UPDATE assets SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+            params![now, id],
+        )
+        .map_err(|e| e.to_string())? as i64;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    // 迁入了编辑参数时重渲染保留项预览（失败不回滚合并，缩略图下次补图修正）
+    if keep.edit_json.is_none() && edit_json.is_some() {
+        let _ = crate::edit::regenerate_previews(
+            state,
+            keep_id,
+            std::path::Path::new(&keep.path),
+            &keep.kind,
+            crate::edit::EditParams::from_json(edit_json.as_deref()).as_ref(),
+        );
+    }
     Ok(MergeResult {
         merged: deleted,
-        errors,
+        errors: Vec::new(),
     })
 }
 
@@ -218,7 +311,7 @@ mod tests {
         let mk = |name: &str, w: i64, size: i64, exif: &str| db::NewAsset {
             path: format!("/tmp/{}", name), filename: name.into(), format: "jpg".into(),
             kind: "image".into(), size, width: w, height: w * 3 / 4, duration: 0.0,
-            taken_at: None, mtime: 1, sha256: None, phash: None,
+            taken_at: None, mtime: 1, sha256: Some("deadbeef".into()), phash: None,
             exif_json: exif.into(), lat: None, lon: None,
         };
         let ids = db::insert_assets_batch(&mut conn, &[
@@ -270,6 +363,27 @@ mod tests {
         let conn = db::connect(&state).unwrap();
         let (restored, errors) = crate::commands::restore_assets(&conn, &ids[1..]);
         assert_eq!((restored, errors.len()), (2, 0));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_hidden_copy_missing_keep_and_unrelated() {
+        let (state, base, ids) = setup("guards");
+        let conn = db::connect(&state).unwrap();
+        conn.execute("UPDATE assets SET hidden=1, caption='秘密说明' WHERE id=?1", params![ids[1]]).unwrap();
+        drop(conn);
+        assert!(merge_duplicates_impl(&state, ids[0], &[ids[1]]).is_err(), "hidden copy rejected");
+        let conn = db::connect(&state).unwrap();
+        conn.execute("UPDATE assets SET hidden=0 WHERE id=?1", params![ids[1]]).unwrap();
+        conn.execute("UPDATE assets SET missing=1 WHERE id=?1", params![ids[0]]).unwrap();
+        drop(conn);
+        assert!(merge_duplicates_impl(&state, ids[0], &[ids[1]]).is_err(), "missing keep rejected");
+        let conn = db::connect(&state).unwrap();
+        conn.execute("UPDATE assets SET missing=0 WHERE id=?1", params![ids[0]]).unwrap();
+        conn.execute("UPDATE assets SET sha256='other', phash='ffffffffffffffff' WHERE id=?1", params![ids[1]]).unwrap();
+        conn.execute("UPDATE assets SET phash='0000000000000000' WHERE id=?1", params![ids[0]]).unwrap();
+        drop(conn);
+        assert!(merge_duplicates_impl(&state, ids[0], &[ids[1]]).is_err(), "unrelated rejected");
         let _ = std::fs::remove_dir_all(&base);
     }
 
