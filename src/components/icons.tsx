@@ -50,3 +50,8 @@ export const IconScreenshot = ({ size = 16, className = "" }: P) => base(size, c
 export const IconMapPin = ({ size = 16, className = "" }: P) => base(size, className, <><path d="M12 21s-7-5.5-7-11a7 7 0 0 1 14 0c0 5.5-7 11-7 11Z" /><circle cx="12" cy="10" r="2.5" /></>);
 export const IconSparkleHeart = ({ size = 16, className = "" }: P) => base(size, className, <><path d="M12 20s-6-3.8-6-8.5A3.5 3.5 0 0 1 12 8a3.5 3.5 0 0 1 6 3.5C18 16.2 12 20 12 20Z" /><path d="M19 3v3M17.5 4.5h3" /></>);
 export const IconPaw = ({ size = 16, className = "" }: P) => base(size, className, <><circle cx="5" cy="10" r="1.8" /><circle cx="9.5" cy="5.5" r="1.9" /><circle cx="14.5" cy="5.5" r="1.9" /><circle cx="19" cy="10" r="1.8" /><path d="M12 11c3.2 0 5.5 2.6 5.5 5.2 0 1.9-1.4 3-3.3 3-1 0-1.4-.3-2.2-.3s-1.2.3-2.2.3c-1.9 0-3.3-1.1-3.3-3C6.5 13.6 8.8 11 12 11Z" /></>);
+export const IconInfo = ({ size = 16, className = "" }: P) => base(size, className, <><circle cx="12" cy="12" r="9" /><path d="M12 11v5" /><circle cx="12" cy="8" r="0.5" fill="currentColor" /></>);
+export const IconChevronLeft = ({ size = 16, className = "" }: P) => base(size, className, <path d="m14 6-6 6 6 6" />);
+export const IconChevronRight = ({ size = 16, className = "" }: P) => base(size, className, <path d="m10 6 6 6-6 6" />);
+export const IconVolume = ({ size = 16, className = "" }: P) => base(size, className, <><path d="M11 5 6 9H3v6h3l5 4Z" /><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13" /></>);
+export const IconVolumeX = ({ size = 16, className = "" }: P) => base(size, className, <><path d="M11 5 6 9H3v6h3l5 4Z" /><path d="m16 9 5 6M21 9l-5 6" /></>);

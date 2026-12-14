@@ -8,7 +8,7 @@ import {
   viewerPreloadIndices,
   type ScrollDirection,
 } from "../lib/grid";
-import { IconHeart, IconPlay, IconSliders, IconTrash, IconX } from "./icons";
+import { IconChevronLeft, IconChevronRight, IconHeart, IconInfo, IconPlay, IconSliders, IconTrash, IconVolume, IconVolumeX, IconX } from "./icons";
 import EditDialog from "./EditDialog";
 import DetailPanel from "./DetailPanel";
 import { isEditableTarget, toggleInfoOpen, viewerEscapeAction } from "../lib/keyboard";
@@ -72,6 +72,7 @@ export default function Viewer({
   const [tx, setTx] = useState(0);
   const [ty, setTy] = useState(0);
   const [imgFailed, setImgFailed] = useState(false);
+  const [imgLoaded, setImgLoaded] = useState(false);
   const [videoFailed, setVideoFailed] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [cur, setCur] = useState(0);
@@ -92,6 +93,7 @@ export default function Viewer({
     setTx(0);
     setTy(0);
     setImgFailed(false);
+    setImgLoaded(false);
     setVideoFailed(false);
     setPlaying(false);
     setCur(0);
@@ -251,11 +253,29 @@ export default function Viewer({
         togglePlay();
       } else if (e.key.toLowerCase() === "f" && asset) {
         onToggleFavorite(asset);
+      } else if ((e.key === "Delete" || e.key === "Backspace") && asset) {
+        e.preventDefault();
+        onDelete(asset);
+      } else if (/^[1-5]$/.test(e.key) && asset) {
+        const n = Number(e.key);
+        void api.setRating(asset.id, n)
+          .then(() => onAssetChanged({ ...asset, rating: n }))
+          .catch((err) => onError(`评分失败：${String(err)}`));
+      } else if (e.key === "+" || e.key === "=") {
+        setScale((v) => Math.min(8, v * 1.25));
+      } else if (e.key === "-") {
+        setScale((v) => { const n = Math.max(1, v / 1.25); if (n === 1) { setTx(0); setTy(0); } return n; });
+      } else if (e.key === "0") {
+        setScale(1); setTx(0); setTy(0);
+      } else if (e.key === "Home") {
+        e.preventDefault(); clearPending(); onIndexChange(0);
+      } else if (e.key === "End") {
+        e.preventDefault(); clearPending(); onIndexChange(items.length - 1);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [go, onClose, togglePlay, asset, onToggleFavorite, infoOpen]);
+  }, [go, onClose, togglePlay, asset, onToggleFavorite, infoOpen, onDelete, onAssetChanged, onError, clearPending, onIndexChange, items.length]);
 
   if (!asset) return null;
 
@@ -346,10 +366,10 @@ export default function Viewer({
           title="信息 (I)"
           onClick={() => setInfoOpen((o) => toggleInfoOpen(o))}
           aria-pressed={infoOpen}
-          className={`flex h-8 w-8 items-center justify-center rounded-full text-[15px] italic transition hover:bg-white/10 ${infoOpen ? "bg-white/20 text-white" : "text-white/80"}`}
+          className={`flex h-8 w-8 items-center justify-center rounded-full transition hover:bg-white/10 ${infoOpen ? "bg-white/20 text-white" : "text-white/80"}`}
           aria-label="信息"
         >
-          i
+          <IconInfo size={17} />
         </button>
         <button
           type="button"
@@ -386,8 +406,11 @@ export default function Viewer({
         onMouseMove={(e) => {
           const d = dragRef.current;
           if (!d) return;
-          setTx(d.tx + (e.clientX - d.x));
-          setTy(d.ty + (e.clientY - d.y));
+          const stage = stageRef.current;
+          const maxTx = stage ? (stage.clientWidth * (scale - 1)) / 2 + 80 : 0;
+          const maxTy = stage ? (stage.clientHeight * (scale - 1)) / 2 + 80 : 0;
+          setTx(Math.max(-maxTx, Math.min(maxTx, d.tx + (e.clientX - d.x))));
+          setTy(Math.max(-maxTy, Math.min(maxTy, d.ty + (e.clientY - d.y))));
         }}
         onMouseUp={() => (dragRef.current = null)}
         onMouseLeave={() => (dragRef.current = null)}
@@ -445,16 +468,29 @@ export default function Viewer({
             </button>
           </div>
         ) : (
-          <img
-            key={asset.id}
-            ref={imgRef}
-            src={viewerImageUrl(asset) ?? undefined}
-            alt={asset.filename}
-            draggable={false}
-            onError={() => setImgFailed(true)}
-            className="absolute inset-0 m-auto max-h-full max-w-full select-none object-contain"
-            style={{ transform: `translate(${tx}px, ${ty}px) scale(${scale})` }}
-          />
+          <>
+            {!imgLoaded && thumbUrl(asset, true) && (
+              <img src={thumbUrl(asset, true) as string} alt="" aria-hidden="true" draggable={false}
+                className="absolute inset-0 m-auto max-h-full max-w-full select-none object-contain opacity-80" />
+            )}
+            {!imgLoaded && (
+              <span className="absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-xs text-white/85 backdrop-blur-sm">
+                <span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/25 border-t-white" />
+                正在加载原图…
+              </span>
+            )}
+            <img
+              key={asset.id}
+              ref={imgRef}
+              src={viewerImageUrl(asset) ?? undefined}
+              alt={asset.filename}
+              draggable={false}
+              onLoad={() => setImgLoaded(true)}
+              onError={() => setImgFailed(true)}
+              className={`absolute inset-0 m-auto max-h-full max-w-full select-none object-contain transition-opacity duration-200 ${imgLoaded ? "opacity-100" : "opacity-0"}`}
+              style={{ transform: `translate(${tx}px, ${ty}px) scale(${scale})` }}
+            />
+          </>
         )}
 
         {/* 左右切换 */}
@@ -463,19 +499,29 @@ export default function Viewer({
           aria-label="上一张"
           disabled={!viewerHasPrev(windowStart, index)}
           onClick={() => go(-1)}
-          className="absolute left-4 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/40 text-xl text-white/85 backdrop-blur transition hover:bg-black/60 disabled:opacity-25"
+          className="absolute left-4 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/40 text-white/85 backdrop-blur transition hover:bg-black/60 disabled:opacity-25"
         >
-          ‹
+          <IconChevronLeft size={20} />
         </button>
         <button
           type="button"
           aria-label="下一张"
           disabled={!viewerHasNext(windowStart, index, total)}
           onClick={() => go(1)}
-          className="absolute right-4 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/40 text-xl text-white/85 backdrop-blur transition hover:bg-black/60 disabled:opacity-25"
+          className="absolute right-4 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/40 text-white/85 backdrop-blur transition hover:bg-black/60 disabled:opacity-25"
         >
-          ›
+          <IconChevronRight size={20} />
         </button>
+        {asset.kind === "image" && scale > 1 && (
+          <button
+            type="button"
+            title="回到适应窗口（0）"
+            onClick={() => { setScale(1); setTx(0); setTy(0); }}
+            className="absolute bottom-4 right-4 rounded-full bg-black/55 px-3 py-1 text-xs tabular-nums text-white/90 backdrop-blur-sm transition hover:bg-black/70"
+          >
+            {Math.round(scale * 100)}% · 适应窗口
+          </button>
+        )}
       </div>
 
       <div
@@ -547,15 +593,16 @@ export default function Viewer({
               localStorage.setItem("picnest.videoMuted", next ? "1" : "0");
               if (videoRef.current) videoRef.current.muted = next;
             }}
-            className="h-7 shrink-0 rounded-full bg-white/10 px-3 text-xs transition hover:bg-white/20"
+            aria-pressed={muted}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/10 transition hover:bg-white/20"
           >
-            {muted ? "已静音" : "静音"}
+            {muted ? <IconVolumeX size={15} /> : <IconVolume size={15} />}
           </button>
         </div>
       )}
 
       {/* 胶片条 */}
-      <div ref={filmRef} className="flex gap-1.5 overflow-x-auto px-5 pb-4 pt-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      <div ref={filmRef} onWheel={(e) => { if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) e.currentTarget.scrollLeft += e.deltaY; }} className="flex gap-1.5 overflow-x-auto px-5 pb-4 pt-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {filmItems.map((a, i) => {
           const idx = filmStart + i;
           const url = thumbUrl(a);
