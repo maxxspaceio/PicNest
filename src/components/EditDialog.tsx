@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api, convertFileSrc, thumbUrl, type Asset, type EditParams } from "../lib/api";
 import { CROP_PRESETS, DEFAULT_EDIT, FILTER_PRESETS, cropForAspect, cssFilter, isIdentityEdit, parseEdit } from "../lib/edit";
-import { Button } from "./ui";
+import { Button, ConfirmDialog } from "./ui";
 import { IconX } from "./icons";
 
 /**
@@ -29,6 +29,11 @@ export default function EditDialog({
     batch ? { ...DEFAULT_EDIT } : parseEdit(asset?.edit_json),
   );
   const [busy, setBusy] = useState(false);
+  const [initialParams] = useState<EditParams>(() => (batch ? { ...DEFAULT_EDIT } : parseEdit(asset?.edit_json)));
+  const [discardOpen, setDiscardOpen] = useState(false);
+  const [cropPreset, setCropPreset] = useState<string | null>(null);
+  const dirty = JSON.stringify(params) !== JSON.stringify(initialParams);
+  const requestClose = () => { if (dirty && !busy) setDiscardOpen(true); else onClose(); };
   const [confirming, setConfirming] = useState(false);
   const [imgSrc, setImgSrc] = useState<string | null>(null);
 
@@ -39,10 +44,13 @@ export default function EditDialog({
   }, [asset]);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !document.querySelector('[aria-modal="true"] [aria-modal="true"]')) requestClose();
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dirty, busy]);
 
   const set = (patch: Partial<EditParams>) => setParams((p) => ({ ...p, ...patch }));
   const rotated = params.rotate % 180 !== 0;
@@ -90,12 +98,15 @@ export default function EditDialog({
     max: number,
     step: number,
     onChange: (v: number) => void,
-    format: (v: number) => string = (v) => v.toFixed(2),
+    format: (v: number) => string = (v) => (v > 0 ? `+${Math.round(v * 100)}` : `${Math.round(v * 100)}`),
+    resetValue = 0,
   ) => (
     <label className="flex items-center gap-2 text-[13px]">
       <span className="w-14 shrink-0 text-[#86868B]">{label}</span>
       <input
         type="range" min={min} max={max} step={step} value={value} aria-label={label}
+        title="双击复位"
+        onDoubleClick={() => onChange(resetValue)}
         onChange={(e) => onChange(Number(e.target.value))}
         className="h-1 min-w-0 flex-1 cursor-pointer accent-[#007AFF]"
       />
@@ -104,13 +115,13 @@ export default function EditDialog({
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[2px]" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[2px]" onClick={(e) => { if (e.target === e.currentTarget) requestClose(); }}>
       <div role="dialog" aria-modal="true" aria-label="编辑照片" className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white/95 shadow-[0_20px_60px_rgba(0,0,0,0.3)] backdrop-blur-xl">
         <div className="flex items-center justify-between px-5 py-3">
           <h2 className="text-[15px] font-semibold tracking-tight">
             {batch ? `批量编辑（${ids?.length} 项）` : `编辑 ${asset?.filename ?? ""}`}
           </h2>
-          <button onClick={onClose} className="flex h-6 w-6 items-center justify-center rounded-full bg-black/[0.06] text-[#86868B] transition hover:text-[#1D1D1F]" aria-label="关闭编辑器">
+          <button onClick={requestClose} title="关闭（Esc）" className="flex h-7 w-7 items-center justify-center rounded-full bg-black/[0.06] text-[#86868B] transition hover:text-[#1D1D1F]" aria-label="关闭编辑器">
             <IconX size={12} />
           </button>
         </div>
@@ -167,14 +178,14 @@ export default function EditDialog({
               <div className="flex flex-wrap gap-1.5">
                 {CROP_PRESETS.map((c) => (
                   <Button
-                    key={c.label} size="sm" variant="outline"
-                    onClick={() => set({ crop: cropForAspect(imgW, imgH, c.aspect) })}
+                    key={c.label} size="sm" variant={cropPreset === c.label && params.crop ? "default" : "outline"}
+                    onClick={() => { setCropPreset(c.label); set({ crop: cropForAspect(imgW, imgH, c.aspect) }); }}
                   >
                     {c.label}
                   </Button>
                 ))}
                 {params.crop && (
-                  <Button size="sm" variant="ghost" onClick={() => set({ crop: null })}>清除裁剪</Button>
+                  <Button size="sm" variant="ghost" onClick={() => { setCropPreset(null); set({ crop: null }); }}>清除裁剪</Button>
                 )}
               </div>
               {params.crop && (
@@ -192,7 +203,7 @@ export default function EditDialog({
               {slider("曝光", params.exposure, -2, 2, 0.05, (v) => set({ exposure: v }))}
               {slider("对比度", params.contrast, -1, 1, 0.05, (v) => set({ contrast: v }))}
               {slider("饱和度", params.saturation, -1, 1, 0.05, (v) => set({ saturation: v }))}
-              {slider("色温", params.temperature, -1, 1, 0.05, (v) => set({ temperature: v }), (v) => (v > 0 ? `暖 ${v.toFixed(2)}` : v < 0 ? `冷 ${(-v).toFixed(2)}` : "0"))}
+              {slider("色温", params.temperature, -1, 1, 0.05, (v) => set({ temperature: v }), (v) => (v > 0 ? `暖 ${Math.round(v * 100)}` : v < 0 ? `冷 ${Math.round(-v * 100)}` : "0"))}
             </div>
 
             <div>
@@ -224,13 +235,13 @@ export default function EditDialog({
           <div className="flex-1" />
           {confirming ? (
             <>
-              <span className="text-[13px] text-[#86868B]">确认将此调整应用到 {ids?.length} 项？原图不动，可逐张还原。</span>
+              <span className="text-[13px] text-[#86868B]">确认将此调整应用到 {ids?.length} 项？将覆盖这些照片已有的编辑调整（原图不动，之后可逐张还原）。</span>
               <Button variant="outline" disabled={busy} onClick={() => setConfirming(false)}>取消</Button>
               <Button disabled={busy} onClick={save}>确认应用到 {ids?.length} 项</Button>
             </>
           ) : (
             <>
-              <Button variant="outline" disabled={busy} onClick={onClose}>取消</Button>
+              <Button variant="outline" disabled={busy} onClick={requestClose}>取消</Button>
               <Button disabled={busy} onClick={() => (batch ? setConfirming(true) : void save())}>
                 {batch ? `应用到 ${ids?.length} 项…` : "保存编辑"}
               </Button>
@@ -238,6 +249,15 @@ export default function EditDialog({
           )}
         </div>
       </div>
+      <ConfirmDialog
+        open={discardOpen}
+        title="放弃未保存的调整？"
+        message="你已修改了编辑调整但尚未保存，关闭后这些调整将丢失。原图不会受影响。"
+        confirmLabel="放弃调整"
+        destructive
+        onCancel={() => setDiscardOpen(false)}
+        onConfirm={() => { setDiscardOpen(false); onClose(); }}
+      />
     </div>
   );
 }

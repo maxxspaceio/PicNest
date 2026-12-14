@@ -27,11 +27,19 @@ export default function ContextMenu({
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
   const [openSub, setOpenSub] = useState<number | null>(null);
+  const subTimer = useRef<number | null>(null);
+  const scheduleSub = (v: number | null, delay: number) => {
+    if (subTimer.current) window.clearTimeout(subTimer.current);
+    subTimer.current = window.setTimeout(() => setOpenSub(v), delay);
+  };
 
   useEffect(() => {
     if (!menu) return;
     setOpenSub(null);
     setPos({ x: menu.x, y: menu.y });
+    const id = window.setTimeout(() => {
+      ref.current?.querySelector<HTMLButtonElement>("button:not([disabled])")?.focus();
+    }, 0);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
@@ -42,6 +50,7 @@ export default function ContextMenu({
     window.addEventListener("mousedown", onDown);
     window.addEventListener("blur", onClose);
     return () => {
+      window.clearTimeout(id);
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("blur", onClose);
@@ -70,7 +79,7 @@ export default function ContextMenu({
         <div
           key={i}
           className="relative"
-          onMouseEnter={() => depth === 0 && setOpenSub(hasSub ? i : null)}
+          onMouseEnter={() => depth === 0 && scheduleSub(hasSub ? i : null, hasSub ? 120 : 250)}
         >
           <button
             type="button"
@@ -91,7 +100,7 @@ export default function ContextMenu({
             {hasSub && <span className="text-[10px] opacity-60">›</span>}
           </button>
           {hasSub && openSub === i && depth === 0 && (
-            <div className={`absolute top-[-5px] z-10 max-h-[70vh] min-w-[180px] overflow-y-auto rounded-[10px] border border-black/[0.08] bg-white/90 p-1 shadow-[0_10px_36px_rgba(0,0,0,0.18)] backdrop-blur-xl ${(pos?.x ?? menu.x) + 420 > window.innerWidth ? "right-full" : "left-full"}`}>
+            <div className={`absolute z-10 max-h-[70vh] min-w-[180px] overflow-y-auto rounded-[10px] border border-black/[0.08] bg-white/90 p-1 shadow-[0_10px_36px_rgba(0,0,0,0.18)] backdrop-blur-xl ${(pos?.y ?? menu.y) > window.innerHeight * 0.55 ? "bottom-[-5px]" : "top-[-5px]"} ${(pos?.x ?? menu.x) + 420 > window.innerWidth ? "right-full" : "left-full"}`}>
               {renderItems(item.children!, depth + 1)}
             </div>
           )}
@@ -103,9 +112,31 @@ export default function ContextMenu({
     <div
       ref={ref}
       role="menu"
-      className="fixed z-[60] max-h-[90vh] min-w-[210px] overflow-y-auto rounded-[10px] border border-black/[0.08] bg-white/90 p-1 shadow-[0_10px_36px_rgba(0,0,0,0.18)] backdrop-blur-xl"
+      className="fixed z-[60] min-w-[210px] rounded-[10px] border border-black/[0.08] bg-white/90 p-1 shadow-[0_10px_36px_rgba(0,0,0,0.18)] backdrop-blur-xl"
       style={{ left: pos?.x ?? menu.x, top: pos?.y ?? menu.y }}
       onContextMenu={(e) => e.preventDefault()}
+      onKeyDown={(e) => {
+        const root = ref.current;
+        if (!root) return;
+        const btns = Array.from(root.querySelectorAll<HTMLButtonElement>("button:not([disabled])"))
+          .filter((b) => b.offsetParent !== null);
+        const idx = btns.indexOf(document.activeElement as HTMLButtonElement);
+        if (e.key === "ArrowDown") { e.preventDefault(); btns[(idx + 1) % btns.length]?.focus(); }
+        else if (e.key === "ArrowUp") { e.preventDefault(); btns[(idx - 1 + btns.length) % btns.length]?.focus(); }
+        else if (e.key === "ArrowRight") {
+          const label = (document.activeElement as HTMLElement)?.textContent ?? "";
+          const i = menu.items.findIndex((it) => it.children && label.startsWith(it.label));
+          if (i >= 0) { e.preventDefault(); setOpenSub(i); window.setTimeout(() => {
+            const sub = root.querySelectorAll<HTMLButtonElement>("button:not([disabled])");
+            const arr = Array.from(sub).filter((b) => b.offsetParent !== null);
+            arr[idx + 1]?.focus();
+          }, 0); }
+        } else if (e.key === "ArrowLeft" && openSub !== null) {
+          e.preventDefault(); setOpenSub(null);
+        } else if (e.key === "Tab") {
+          e.preventDefault(); onClose();
+        }
+      }}
     >
       {renderItems(menu.items, 0)}
     </div>

@@ -102,7 +102,7 @@ export default function ExportDialog({
               {radio("original", "原图", format, setFormat)}
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-[#86868B]">
-              视频只能导出原图。JPEG/PNG 重编码不保留 EXIF；只有「原图 + 关闭去位置」保留完整 EXIF。
+              视频只能导出原图。JPEG/PNG 重编码不保留 EXIF；只有「原图 + 关闭去位置 + 不应用编辑」保留完整 EXIF。「原图」时尺寸上限仅在应用编辑或去位置触发重编码时生效，纯复制不缩放。
             </p>
           </div>
 
@@ -165,7 +165,7 @@ export default function ExportDialog({
           {busy && (
             <div>
               <div className="h-1.5 overflow-hidden rounded-full bg-black/[0.08]">
-                <div className="h-full rounded-full bg-[#007AFF] transition-all" style={{ width: progress && progress.total > 0 ? `${(progress.done / progress.total) * 100}%` : "30%" }} />
+                <div className={`h-full rounded-full bg-[#007AFF] transition-all ${progress && progress.total > 0 ? "" : "w-1/3 animate-pulse"}`} style={progress && progress.total > 0 ? { width: `${(progress.done / progress.total) * 100}%` } : undefined} />
               </div>
               <p className="mt-1.5 text-xs tabular-nums text-[#86868B]">
                 导出中{progress ? ` ${progress.done}/${progress.total}` : "…"}
@@ -192,6 +192,9 @@ export default function ExportDialog({
         </div>
 
         <div className="mt-5 flex justify-end gap-2">
+          {report && (
+            <Button variant="outline" disabled={busy} onClick={() => setReport(null)}>再导出一份</Button>
+          )}
           <Button variant="outline" disabled={busy} onClick={onClose}>{report ? "完成" : "取消"}</Button>
           {!report && (
             <Button disabled={busy || !dest} onClick={run}>导出 {ids.length} 项</Button>

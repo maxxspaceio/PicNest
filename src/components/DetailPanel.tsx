@@ -42,6 +42,8 @@ export default function DetailPanel({
   const [removeTarget, setRemoveTarget] = useState<AssetPerson | null>(null);
   const [reassign, setReassign] = useState<Record<number, string>>({});
   const [caption, setCaption] = useState(asset.caption ?? "");
+  const [captionSaved, setCaptionSaved] = useState(false);
+  const [tagsLoaded, setTagsLoaded] = useState(false);
   const [takenAtInput, setTakenAtInput] = useState((asset.taken_at ?? "").slice(0, 16));
   useEffect(() => {
     setCaption(asset.caption ?? "");
@@ -59,13 +61,14 @@ export default function DetailPanel({
   const [attachedIds, setAttachedIds] = useState<number[]>(assetTagIds);
   useEffect(() => {
     let cancelled = false;
+    setTagsLoaded(false);
     api
       .listAssetTags(asset.id)
       .then((ts) => {
-        if (!cancelled) setAttachedIds(ts.map((t) => t.id));
+        if (!cancelled) { setAttachedIds(ts.map((t) => t.id)); setTagsLoaded(true); }
       })
       .catch(() => {
-        if (!cancelled) setAttachedIds(assetTagIds);
+        if (!cancelled) { setAttachedIds(assetTagIds); setTagsLoaded(true); }
       });
     return () => {
       cancelled = true;
@@ -129,13 +132,25 @@ export default function DetailPanel({
         </div>
 
         <div>
-          <p className="mb-1.5 text-xs font-medium text-[#86868B]">说明</p>
+          <p className="mb-1.5 flex items-center gap-2 text-xs font-medium text-[#86868B]">说明
+            {captionSaved && <span className="font-normal text-[#34C759]">已保存</span>}
+          </p>
           <textarea
             value={caption}
             onChange={(e) => setCaption(e.target.value)}
-            onBlur={() => {
+            onBlur={async () => {
               if ((caption.trim() || null) !== (asset.caption ?? null)) {
-                mutate(() => api.setCaption(asset.id, caption.trim() || null));
+                const prev = asset.caption ?? "";
+                setBusy(true);
+                try {
+                  await api.setCaption(asset.id, caption.trim() || null);
+                  await refresh();
+                  setCaptionSaved(true);
+                  window.setTimeout(() => setCaptionSaved(false), 2000);
+                } catch (e) {
+                  setCaption(prev);
+                  onError(`保存说明失败：${String(e)}`);
+                } finally { setBusy(false); }
               }
             }}
             placeholder="添加说明（可搜索）"
@@ -189,7 +204,7 @@ export default function DetailPanel({
           </Button>
           <Button
             size="sm"
-            variant={asset.is_pet ? "default" : "outline"}
+            variant={asset.is_pet ? "default" : "ghost"}
             disabled={busy}
             title={asset.is_pet ? "移出宠物集合（误判纠正，重跑判定不回加）" : "手动加入宠物集合"}
             onClick={() => mutate(() => api.setPetMembership([asset.id], !asset.is_pet))}
@@ -228,10 +243,12 @@ export default function DetailPanel({
               <button
                 key={c.label}
                 type="button"
-                title={c.label}
+                title={`${c.label}色标记`}
+                aria-label={`${c.label}色标记`}
+                aria-pressed={asset.color === c.value}
                 onClick={() => mutate(() => api.setColor(asset.id, c.value))}
                 style={{ backgroundColor: c.hex }}
-                className={`h-6 w-6 rounded-full ${
+                className={`h-7 w-7 rounded-full ${
                   asset.color === c.value ? "ring-2 ring-[#007AFF] ring-offset-2" : "ring-1 ring-black/10"
                 }`}
               />
@@ -242,7 +259,8 @@ export default function DetailPanel({
         <div>
           <p className="mb-1.5 text-xs font-medium text-[#86868B]">标签</p>
           <div className="mb-2 flex flex-wrap gap-1.5">
-            {attached.length === 0 && <span className="text-xs text-[#86868B]">暂无标签</span>}
+            {!tagsLoaded && <span className="text-xs text-[#86868B]">正在加载标签…</span>}
+            {tagsLoaded && attached.length === 0 && <span className="text-xs text-[#86868B]">暂无标签</span>}
             {attached.map((t) => (
               <Badge
                 key={t.id}
@@ -367,7 +385,7 @@ export default function DetailPanel({
         )}
 
         <dl className="space-y-0 border-t border-black/[0.08] pt-1 text-xs">
-          <Row k="类型" v={`${asset.kind} · ${asset.format.toUpperCase()}`} />
+          <Row k="类型" v={`${asset.kind === "video" ? "视频" : "图片"} · ${asset.format.toUpperCase()}`} />
           <Row k="尺寸" v={`${asset.width} × ${asset.height}`} />
           <Row k="大小" v={formatSize(asset.size)} />
           {asset.duration > 0 && <Row k="时长" v={formatDuration(asset.duration)} />}
@@ -376,9 +394,16 @@ export default function DetailPanel({
             <Row k="地点" v={`${asset.place_name ?? "未知地点"}（${asset.lat.toFixed(5)}, ${asset.lon.toFixed(5)}）`} />
           )}
           <Row k="导入时间" v={formatUtcDate(asset.created_at)} />
-          {asset.sha256 && <Row k="SHA256" v={`${asset.sha256.slice(0, 16)}…`} />}
-          {asset.phash && <Row k="pHash" v={asset.phash} />}
         </dl>
+        {(asset.sha256 || asset.phash) && (
+          <details className="text-xs">
+            <summary className="cursor-pointer py-1 text-[#86868B]">技术信息（文件指纹）</summary>
+            <dl className="space-y-0">
+              {asset.sha256 && <Row k="SHA256" v={`${asset.sha256.slice(0, 16)}…`} />}
+              {asset.phash && <Row k="pHash" v={asset.phash} />}
+            </dl>
+          </details>
+        )}
 
         {exifEntries.length > 0 && (
           <div>
