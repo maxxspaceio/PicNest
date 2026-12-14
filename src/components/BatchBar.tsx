@@ -157,7 +157,7 @@ export default function BatchBar({
             更多
           </Button>
           {moreOpen && (
-            <div role="menu" className="absolute bottom-[calc(100%+8px)] right-0 z-30 w-52 overflow-hidden rounded-xl border border-black/[0.06] bg-white/95 py-1 shadow-[0_16px_48px_rgba(0,0,0,0.22)] backdrop-blur-xl">
+            <div role="menu" className="absolute bottom-[calc(100%+8px)] right-0 z-30 w-52 overflow-hidden rounded-xl border border-black/[0.06] bg-white py-1 shadow-[0_16px_48px_rgba(0,0,0,0.22)] backdrop-blur-xl">
               {([
                 { label: "批量编辑", run: () => setEditOpen(true) },
                 { label: "改拍摄日期", run: () => setDateOpen(true) },

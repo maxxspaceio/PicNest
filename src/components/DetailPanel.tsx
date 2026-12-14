@@ -49,19 +49,24 @@ export default function DetailPanel({
     setCaption(asset.caption ?? "");
     setTakenAtInput((asset.taken_at ?? "").slice(0, 16));
   }, [asset.id, asset.caption, asset.taken_at]);
+  const assetIdRef = React.useRef(asset.id);
+  assetIdRef.current = asset.id;
   const loadPersons = async () => {
+    const forId = asset.id;
     try {
-      const [ap, ps] = await Promise.all([api.listAssetPersons(asset.id), api.listPersons()]);
+      const [ap, ps] = await Promise.all([api.listAssetPersons(forId), api.listPersons()]);
+      if (assetIdRef.current !== forId) return;
       setAssetPersons(ap);
       setAllPersons(ps);
-    } catch { setAssetPersons([]); }
+    } catch { if (assetIdRef.current === forId) setAssetPersons([]); }
   };
-  useEffect(() => { loadPersons(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [asset.id]);
+  useEffect(() => { setAssetPersons([]); loadPersons(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [asset.id]);
   // 已挂标签从后端真实读取（list_asset_tags），刷新后也不丢失。
   const [attachedIds, setAttachedIds] = useState<number[]>(assetTagIds);
   useEffect(() => {
     let cancelled = false;
     setTagsLoaded(false);
+    setAttachedIds([]);
     api
       .listAssetTags(asset.id)
       .then((ts) => {
@@ -79,21 +84,24 @@ export default function DetailPanel({
   const attached = tags.filter((t) => attachedIds.includes(t.id));
 
   const refresh = async () => {
+    const forId = asset.id;
     try {
-      const updated = await api.getAsset(asset.id);
-      onChanged(updated);
+      const updated = await api.getAsset(forId);
+      if (assetIdRef.current === forId) onChanged(updated);
     } catch (e) {
       onError(`刷新详情失败：${String(e)}`);
     }
   };
 
-  const mutate = async (fn: () => Promise<unknown>) => {
+  const mutate = async (fn: () => Promise<unknown>): Promise<boolean> => {
     setBusy(true);
     try {
       await fn();
       await refresh();
+      return true;
     } catch (e) {
       onError(String(e));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -265,9 +273,10 @@ export default function DetailPanel({
               <Badge
                 key={t.id}
                 color={t.color}
-                onRemove={() => {
+                onRemove={async () => {
                   setAttachedIds((prev) => prev.filter((x) => x !== t.id));
-                  mutate(() => api.removeTagFromAsset(asset.id, t.id));
+                  const ok = await mutate(() => api.removeTagFromAsset(asset.id, t.id));
+                  if (!ok) setAttachedIds((prev) => [...prev, t.id]);
                 }}
               >
                 {t.name}
@@ -281,9 +290,10 @@ export default function DetailPanel({
                 <button
                   key={t.id}
                   type="button"
-                  onClick={() => {
+                  onClick={async () => {
                     setAttachedIds((prev) => [...prev, t.id]);
-                    mutate(() => api.addTagsToAsset(asset.id, [t.id]));
+                    const ok = await mutate(() => api.addTagsToAsset(asset.id, [t.id]));
+                    if (!ok) setAttachedIds((prev) => prev.filter((x) => x !== t.id));
                   }}
                   className="rounded-full bg-black/[0.05] px-2.5 py-1 text-xs text-[#86868B] transition hover:text-[#007AFF]"
                 >

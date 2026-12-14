@@ -82,6 +82,8 @@ export default function RecentlyDeletedView({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('[aria-modal="true"]')) return;
+      if (e.key === "Escape") { setSelectedIds(new Set()); return; }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
         const el = e.target as HTMLElement;
         if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) return;

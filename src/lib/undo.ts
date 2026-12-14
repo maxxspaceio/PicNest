@@ -120,6 +120,15 @@ export interface SnapshotDeps {
 /** 超过此数量改走整表 id 集合查询，避免逐项 invoke 爆量（全选 3 万项时）。 */
 export const SNAPSHOT_PER_ASSET_LIMIT = 300;
 
+/** 整表 id 查询须含已隐藏项，否则已隐藏视图大批量撤销会误判操作前状态。 */
+async function listIdsIncludingHidden(deps: SnapshotDeps, filter: AssetFilter): Promise<number[]> {
+  const [visible, hidden] = await Promise.all([
+    deps.listAssetIds(filter),
+    deps.listAssetIds({ ...filter, collection: "hidden" }),
+  ]);
+  return [...new Set([...visible, ...hidden])];
+}
+
 async function mapChunked<T, R>(items: T[], size: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const out: R[] = [];
   for (let i = 0; i < items.length; i += size) {
@@ -148,7 +157,7 @@ export async function snapshotPriorTagMembership(
     const idSet = new Set(ids);
     await Promise.all(
       tagIds.map(async (tagId) => {
-        const members = await deps.listAssetIds({ tag_id: tagId });
+        const members = await listIdsIncludingHidden(deps, { tag_id: tagId });
         const set = priorByTag.get(tagId) as Set<number>;
         for (const id of members) if (idSet.has(id)) set.add(id);
       }),
@@ -160,8 +169,8 @@ export async function snapshotPriorTagMembership(
 /**
  * 快照相簿在操作前已包含哪些目标素材。
  * 后端没有逐素材查相簿的接口，只能整表查相簿成员 id 求交；
- * 注意成员列表不含已隐藏素材，在「已隐藏」视图里加入相簿后撤销
- * 可能移除原本的成员关系（已知边缘，见汇报）。
+ * 成员查询含已隐藏素材（collection:"hidden" 合并），
+ * 已隐藏视图里加入相簿后撤销不会误删原本的成员关系。
  */
 export async function snapshotPriorAlbumMembers(
   deps: SnapshotDeps,
@@ -169,7 +178,7 @@ export async function snapshotPriorAlbumMembers(
   albumId: number,
 ): Promise<Set<number>> {
   const idSet = new Set(ids);
-  const members = await deps.listAssetIds({ album_id: albumId });
+  const members = await listIdsIncludingHidden(deps, { album_id: albumId });
   return new Set(members.filter((id) => idSet.has(id)));
 }
 
@@ -222,7 +231,7 @@ export async function snapshotAssetFields(
   for (const id of missing) ensure(id);
 
   if (fields.includes("favorite")) {
-    const favs = new Set(await deps.listAssetIds({ favorite: true }));
+    const favs = new Set(await listIdsIncludingHidden(deps, { favorite: true }));
     for (const id of missing) ensure(id).favorite = favs.has(id);
   }
   if (fields.includes("hidden")) {
@@ -232,7 +241,7 @@ export async function snapshotAssetFields(
   if (fields.includes("rating")) {
     const sets = new Map<number, Set<number>>();
     for (let k = 1; k <= 5; k++) {
-      const members = await deps.listAssetIds({ rating: k });
+      const members = await listIdsIncludingHidden(deps, { rating: k });
       sets.set(k, new Set(members.filter((id) => missingSet.has(id))));
     }
     for (const [id, rating] of deriveRatings(missing, sets)) ensure(id).rating = rating;
@@ -240,7 +249,7 @@ export async function snapshotAssetFields(
   if (fields.includes("color")) {
     for (const id of missing) ensure(id).color = null;
     for (const mark of COLOR_MARKS) {
-      const members = await deps.listAssetIds({ color: mark.value });
+      const members = await listIdsIncludingHidden(deps, { color: mark.value });
       for (const id of members) {
         if (missingSet.has(id)) ensure(id).color = mark.value;
       }

@@ -97,7 +97,12 @@ export default function VirtualGrid({
   /** 徽标是否紧急（红色），如最近删除即将到期。 */
   badgeDanger?: (asset: Asset) => boolean;
 }) {
-  const containerRef = useRef<HTMLDivElement>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [containerNode, setContainerNode] = useState<HTMLDivElement | null>(null);
+  const setContainer = useCallback((el: HTMLDivElement | null) => {
+    containerRef.current = el;
+    setContainerNode(el);
+  }, []);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(600);
   const [containerWidth, setContainerWidth] = useState(900);
@@ -155,6 +160,7 @@ export default function VirtualGrid({
           })
           .catch(() => {
             // 人物信息拉取失败静默：浮层其余信息照常
+            if (personsCacheRef.current.size > 500) personsCacheRef.current.clear();
             personsCacheRef.current.set(asset.id, []);
           });
       }
@@ -167,7 +173,7 @@ export default function VirtualGrid({
   const rowHeight = cell + GAP;
 
   useEffect(() => {
-    const el = containerRef.current;
+    const el = containerNode;
     if (!el) return;
     const update = () => {
       setViewportHeight(el.clientHeight);
@@ -177,7 +183,7 @@ export default function VirtualGrid({
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [containerNode]);
 
   useEffect(() => {
     onColumnsChange?.(columns);
@@ -185,7 +191,7 @@ export default function VirtualGrid({
 
   // Ctrl+滚轮缩放密度（non-passive 才能 preventDefault）
   useEffect(() => {
-    const el = containerRef.current;
+    const el = containerNode;
     if (!el || !onTargetCellChange) return;
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) return;
@@ -195,7 +201,7 @@ export default function VirtualGrid({
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, [targetCell, onTargetCellChange]);
+  }, [targetCell, onTargetCellChange, containerNode]);
 
   // 行模型：分组时插入月份标题行
   const rows = useMemo<Row[]>(() => {
@@ -494,7 +500,7 @@ export default function VirtualGrid({
           <span className="text-[15px] font-semibold tracking-tight">{stickyLabel}</span>
         </div>
       )}
-      <div ref={containerRef} onScroll={onScroll} className="h-full overflow-y-auto">
+      <div ref={setContainer} onScroll={onScroll} className="h-full overflow-y-auto">
         <div style={{ height: totalHeight, position: "relative" }}>
           {rows.slice(startRow, endRow).map((row, ri) => {
             const rowIndex = startRow + ri;

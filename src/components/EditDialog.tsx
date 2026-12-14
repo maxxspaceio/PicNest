@@ -242,8 +242,12 @@ export default function EditDialog({
           ) : (
             <>
               <Button variant="outline" disabled={busy} onClick={requestClose}>取消</Button>
-              <Button disabled={busy} onClick={() => (batch ? setConfirming(true) : void save())}>
-                {batch ? `应用到 ${ids?.length} 项…` : "保存编辑"}
+              <Button
+                disabled={busy || (batch && isIdentityEdit(params))}
+                title={batch && isIdentityEdit(params) ? "先做至少一项调整；无调整应用会清掉各图已有编辑" : undefined}
+                onClick={() => (batch ? setConfirming(true) : void save())}
+              >
+                {batch ? (isIdentityEdit(params) ? "先做调整再应用" : `应用到 ${ids?.length} 项…`) : "保存编辑"}
               </Button>
             </>
           )}

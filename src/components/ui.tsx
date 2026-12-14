@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { IconStar, IconX } from "./icons";
 
 // Apple Photos / macOS style primitives.
@@ -211,9 +211,11 @@ export function ConfirmDialog({
   destructive?: boolean;
   busy?: boolean;
   onCancel: () => void;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
 }) {
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const [innerBusy, setInnerBusy] = useState(false);
+  const effectiveBusy = busy || innerBusy;
   useEffect(() => {
     if (open) {
       const id = window.setTimeout(() => cancelRef.current?.focus(), 0);
@@ -222,14 +224,14 @@ export function ConfirmDialog({
   }, [open ]);
   if (!open) return null;
   return (
-    <Dialog open={open} onClose={onCancel} title={title} closable={!busy}>
+    <Dialog open={open} onClose={onCancel} title={title} closable={!effectiveBusy}>
       <div className="text-[13px] leading-relaxed text-[#1D1D1F]">{message}</div>
       <div className="mt-5 flex justify-end gap-2">
         <button
           ref={cancelRef}
           type="button"
           onClick={onCancel}
-          disabled={busy}
+          disabled={effectiveBusy}
           className="inline-flex h-8 shrink-0 items-center justify-center rounded-full bg-black/[0.06] px-4 text-[13px] text-[#1D1D1F] transition duration-150 hover:bg-black/[0.09] focus:shadow-[0_0_0_3px_rgba(0,122,255,0.35)] focus:outline-none disabled:opacity-40"
         >
           取消
@@ -237,11 +239,15 @@ export function ConfirmDialog({
         <Button
           type="button"
           variant={destructive ? "destructive" : "default"}
-          disabled={busy}
+          disabled={effectiveBusy}
           data-destructive={destructive ? "true" : undefined}
-          onClick={onConfirm}
+          onClick={async () => {
+            if (effectiveBusy) return;
+            setInnerBusy(true);
+            try { await onConfirm(); } finally { setInnerBusy(false); }
+          }}
         >
-          {busy ? "处理中…" : confirmLabel}
+          {effectiveBusy ? "处理中…" : confirmLabel}
         </Button>
       </div>
     </Dialog>

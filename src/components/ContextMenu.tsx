@@ -33,29 +33,31 @@ export default function ContextMenu({
     subTimer.current = window.setTimeout(() => setOpenSub(v), delay);
   };
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     if (!menu) return;
     setOpenSub(null);
-    setPos({ x: menu.x, y: menu.y });
     const id = window.setTimeout(() => {
       ref.current?.querySelector<HTMLButtonElement>("button:not([disabled])")?.focus();
     }, 0);
+    const close = () => onCloseRef.current();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") close();
     };
     const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
+      if (ref.current && !ref.current.contains(e.target as Node)) close();
     };
     window.addEventListener("keydown", onKey);
     window.addEventListener("mousedown", onDown);
-    window.addEventListener("blur", onClose);
+    window.addEventListener("blur", close);
     return () => {
       window.clearTimeout(id);
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("blur", onClose);
+      window.removeEventListener("blur", close);
     };
-  }, [menu, onClose]);
+  }, [menu]);
 
   // 贴边修正：菜单超出窗口时向内收
   useLayoutEffect(() => {

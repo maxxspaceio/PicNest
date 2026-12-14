@@ -157,8 +157,11 @@ describe("操作前快照", () => {
     const ids = Array.from({ length: 301 }, (_, i) => i + 1);
     const deps = fakeDeps({
       listAssetIds: vi.fn(async (f) => {
+        // 后端语义：普通查询只含可见项，collection:"hidden" 只含已隐藏项（3 号）
+        if (f.collection === "hidden") {
+          return f.favorite || f.rating || f.color ? [] : [3];
+        }
         if (f.favorite) return [1, 2];
-        if (f.collection === "hidden") return [3];
         if (f.rating === 5) return [1];
         if (f.rating === 1) return [1, 2];
         if (f.rating) return [1];
@@ -171,6 +174,24 @@ describe("操作前快照", () => {
     expect(snap.get(2)).toEqual({ favorite: true, hidden: false, rating: 1, color: "blue" });
     expect(snap.get(3)).toEqual({ favorite: false, hidden: true, rating: 0, color: null });
     expect(deps.getAsset).not.toHaveBeenCalled();
+  });
+
+  it("已隐藏视图大量快照：隐藏项的操作前收藏/评分不被误判", async () => {
+    const ids = Array.from({ length: 301 }, (_, i) => i + 1);
+    const deps = fakeDeps({
+      listAssetIds: vi.fn(async (f) => {
+        if (f.collection === "hidden") {
+          if (f.favorite) return [1];
+          if (f.rating === 5) return [1];
+          if (f.rating) return [1];
+          return ids;
+        }
+        return [];
+      }),
+    });
+    const snap = await snapshotAssetFields(deps, ids, new Map(), ["favorite", "rating"]);
+    expect(snap.get(1)).toEqual({ favorite: true, rating: 5 });
+    expect(snap.get(2)).toEqual({ favorite: false, rating: 0 });
   });
 
   it("快照查询失败抛错，调用方据此中止操作", async () => {

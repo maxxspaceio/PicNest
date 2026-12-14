@@ -310,9 +310,12 @@ export default function App() {
   }, []);
 
   const refreshRef = useRef<() => Promise<void>>(async () => {});
+  const undoInFlightRef = useRef(false);
   const runUndo = useCallback(async () => {
+    if (undoInFlightRef.current) return;
     const entry = undoStackRef.current.pop();
     if (!entry) return;
+    undoInFlightRef.current = true;
     setToast(null);
     try {
       await entry.undo();
@@ -321,6 +324,8 @@ export default function App() {
       // 撤销失败保留条目，Ctrl+Z 可重试
       undoStackRef.current.push(entry);
       setError(`撤销失败：${String(e)}`);
+    } finally {
+      undoInFlightRef.current = false;
     }
   }, []);
   const [newTagName, setNewTagName] = useState("");
@@ -415,6 +420,13 @@ export default function App() {
             if (clamped !== offset) return await loadWindow(clamped, limit, mode, mySeq);
           }
           setWindowStart(offset);
+          // 刷新替换窗口后按 id 重定位查看器/详情，避免跳到另一张或显示已删除素材
+          if (viewerIndexRef.current !== null) {
+            const curId = itemsRef.current[viewerIndexRef.current]?.id;
+            const found = curId != null ? res.items.findIndex((a) => a.id === curId) : -1;
+            if (found >= 0) setViewerIndex(found);
+            else if (curId != null) setViewerIndex(null);
+          }
           setItems(res.items);
           offsetRef.current = offset + res.items.length;
           setFocusedIndex((i) => Math.min(i, Math.max(0, res.items.length - 1)));
@@ -504,6 +516,7 @@ export default function App() {
   // initial load + reload when view / filters change（回顶部）
   useEffect(() => {
     setSelectedIds(new Set());
+    lastSelectedIndexRef.current = null;
     setDetailAsset(null);
     setFocusedIndex(-1);
     offsetRef.current = 0;
@@ -682,6 +695,7 @@ export default function App() {
   const jumpToOffset = useCallback(
     (offset: number) => {
       setSelectedIds(new Set());
+      lastSelectedIndexRef.current = null;
       setFocusedIndex(-1);
       setScrollResetToken((t) => t + 1);
       void loadPage(offset, false);
@@ -931,13 +945,21 @@ export default function App() {
     if (idx >= 0) setViewerIndex(idx);
   };
 
-  const toggleFavorite = async (asset: Asset) => {
+  const favInFlightRef = useRef(new Set<number>());
+  const toggleFavorite = async (asset: Asset): Promise<boolean> => {
+    if (favInFlightRef.current.has(asset.id)) return false;
+    favInFlightRef.current.add(asset.id);
+    const current = itemsRef.current.find((a) => a.id === asset.id)?.favorite ?? asset.favorite;
     try {
-      await api.setFavorite(asset.id, !asset.favorite);
-      setItems((prev) => prev.map((a) => (a.id === asset.id ? { ...a, favorite: !a.favorite } : a)));
-      if (detailAsset?.id === asset.id) setDetailAsset({ ...detailAsset, favorite: !asset.favorite });
+      await api.setFavorite(asset.id, !current);
+      setItems((prev) => prev.map((a) => (a.id === asset.id ? { ...a, favorite: !current } : a)));
+      if (detailAsset?.id === asset.id) setDetailAsset({ ...detailAsset, favorite: !current });
+      return true;
     } catch (e) {
       setError(`收藏操作失败：${String(e)}`);
+      return false;
+    } finally {
+      favInFlightRef.current.delete(asset.id);
     }
   };
 

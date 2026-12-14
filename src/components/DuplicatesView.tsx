@@ -156,9 +156,10 @@ export default function DuplicatesView({ onError }: { onError: (msg: string) => 
                     tabIndex={0}
                     onClick={() => setKeepMap((m) => ({ ...m, [g.group_id]: id }))}
                     onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setKeepMap((m) => ({ ...m, [g.group_id]: id })); } }}
-                    className={`group cursor-pointer overflow-hidden bg-white transition duration-150 ${keep ? "shadow-[inset_0_0_0_3px_#007AFF]" : ""}`}
+                    className="group relative cursor-pointer overflow-hidden bg-white transition duration-150"
                     title={a.path}
                   >
+                    {keep && <span className="pointer-events-none absolute inset-0 z-10 shadow-[inset_0_0_0_3px_#007AFF]" />}
                     <div className="relative aspect-square bg-[#F5F5F7]">
                       {url && <img src={url} alt={a.filename} className={`h-full w-full object-cover transition duration-150 ${keep ? "" : "opacity-60"}`} loading="lazy" />}
                       {keep ? (
