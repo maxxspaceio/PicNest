@@ -2062,7 +2062,7 @@ export default function App() {
                 <VirtualGrid items={items} selectedIds={selectedIds} onAssetPointerDown={onAssetPointerDown} onToggleSelect={(id, additive, shift) => {
                     if (suppressClickRef.current) { suppressClickRef.current = false; return; }
                     toggleSelect(id, additive, shift);
-                  }} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} onLoadPrev={loadPrev} hasMore={windowStart + items.length < total} groupByMonth={groupByMonth} timeBuckets={timeBuckets} onJumpToOffset={jumpToOffset} scrollResetToken={scrollResetToken} loadingMore={loadingMore} badgeText={(a) => (a.semantic_score != null ? "语义" : a.is_pet && a.pet_label ? a.pet_label : null)}
+                  }} onOpen={openViewer} onContextMenu={openAssetMenu} focusedId={items[focusedIndex]?.id ?? null} targetCell={gridCell} onTargetCellChange={changeGridCell} onFocusIndex={setFocusedIndex} onColumnsChange={(c) => { columnsRef.current = c; }} onLoadMore={loadMore} onLoadPrev={loadPrev} hasMore={windowStart + items.length < total} groupByMonth={groupByMonth} timeBuckets={timeBuckets} onJumpToOffset={jumpToOffset} scrollResetToken={scrollResetToken} loadingMore={loadingMore} totalCount={total} bottomInset={selectedIds.size > 0 ? 96 : 0} badgeText={(a) => (a.semantic_score != null ? "语义" : a.is_pet && a.pet_label ? a.pet_label : null)}
                   emptyAction={
                     query || chips.length > 0
                       ? {

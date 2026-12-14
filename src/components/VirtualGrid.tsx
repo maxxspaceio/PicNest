@@ -62,6 +62,8 @@ export default function VirtualGrid({
   emptyAction,
   onAssetPointerDown,
   badgeText,
+  totalCount,
+  bottomInset = 0,
 }: {
   items: Asset[];
   selectedIds: Set<number>;
@@ -87,6 +89,10 @@ export default function VirtualGrid({
   /** 拖放归类起点（指针拖拽，见 lib/drag.ts 说明）。 */
   onAssetPointerDown?: (asset: Asset, e: React.PointerEvent) => void;
   badgeText?: (asset: Asset) => string | null;
+  /** 全部结果总数（页脚计数用；items 可能只是已加载窗口）。 */
+  totalCount?: number;
+  /** 底部浮动栏（BatchBar）高度预留，滚到底最后一行不被遮挡。 */
+  bottomInset?: number;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -587,11 +593,15 @@ export default function VirtualGrid({
                           )}
                         </span>
                       )}
-                      {badgeText?.(asset) && (
-                        <span className="absolute left-1.5 top-1.5 rounded-full bg-black/55 px-1.5 py-px text-[11px] tabular-nums text-white backdrop-blur-sm">{badgeText(asset)}</span>
-                      )}
-                      {asset.missing && (
-                        <span className="absolute left-1.5 top-1.5 rounded-full bg-black/55 px-1.5 py-px text-[11px] text-white backdrop-blur-sm">离线</span>
+                      {(badgeText?.(asset) || asset.missing) && (
+                        <span className="absolute left-1.5 top-1.5 flex items-center gap-1">
+                          {badgeText?.(asset) && (
+                            <span className="rounded-full bg-black/55 px-1.5 py-px text-[11px] tabular-nums text-white backdrop-blur-sm">{badgeText(asset)}</span>
+                          )}
+                          {asset.missing && (
+                            <span className="rounded-full bg-black/55 px-1.5 py-px text-[11px] text-white backdrop-blur-sm">离线</span>
+                          )}
+                        </span>
                       )}
                       {selected && (
                         <span className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#007AFF] text-white shadow-sm">
@@ -607,8 +617,13 @@ export default function VirtualGrid({
         </div>
         {loadingMore && <p className="py-3 text-center text-[13px] text-[#86868B]">加载更多…</p>}
         {!hasMore && items.length > 0 && (
-          <p className="py-4 text-center text-xs tabular-nums text-[#86868B]">共 {items.length.toLocaleString()} 项</p>
+          <p className="py-4 text-center text-xs tabular-nums text-[#86868B]">
+            {totalCount != null && totalCount > items.length
+              ? `已加载 ${items.length.toLocaleString()} / 共 ${totalCount.toLocaleString()} 项`
+              : `共 ${(totalCount ?? items.length).toLocaleString()} 项`}
+          </p>
         )}
+        {bottomInset > 0 && <div style={{ height: bottomInset }} aria-hidden="true" />}
       </div>
 
       {/* 悬停大图预览浮层 */}
@@ -689,7 +704,7 @@ export default function VirtualGrid({
             return (
               <div key={b.month} className="absolute right-0 flex items-center gap-1" style={{ top: `${topPct}%` }}>
                 {isYearStart && (
-                  <span className="pointer-events-none absolute right-4 -translate-y-1/2 whitespace-nowrap text-[10px] tabular-nums text-[#86868B]">
+                  <span className="pointer-events-none absolute right-4 -translate-y-1/2 whitespace-nowrap rounded bg-white/70 px-1 text-[10px] tabular-nums text-[#6E6E73] backdrop-blur-sm">
                     {b.month.slice(0, 4)}
                   </span>
                 )}
