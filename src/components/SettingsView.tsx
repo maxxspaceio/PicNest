@@ -207,7 +207,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
                 }
               }}
             >
-              {taskOf("classify") ? "分类运行中…" : "对全部素材运行自动分类"}
+              {taskOf("classify") ? "分类运行中…" : "重新分类全部素材（人工纠正不覆盖）"}
             </Button>
             <Button
               size="sm"

@@ -567,10 +567,42 @@ guard.get_or_insert_with(HashMap::new).insert(text.to_string(), emb.clone());
 Ok(emb)
 }
 
-/// zero-shot 标签提示词：CN-CLIP 在中文图文对上训练，
-/// 「一张X的照片」比裸标签更接近训练分布。
-pub fn label_prompt(label: &str) -> String {
-format!("一张{}的照片", label)
+/// zero-shot 标签提示词：每个标签用多条贴合语义的中文描述句，
+/// 文本向量取平均后归一化。实测（本地 CN-CLIP 量化模型 + 合成/
+/// 真实感样本）描述句比裸标签/「一张X的照片」模板区分度更好：
+/// 银行卡图 top1 由「建筑」纠正为「文档」，噪声图 top1 的
+/// 相对突出度（z）由 2.65 降到 1.34，可被置信门槛拦下。
+/// 自定义标签无描述句时用模板句组兜底。
+pub fn label_prompts(label: &str) -> Vec<String> {
+    let desc: &[&str] = match label {
+        "风景" => &["美丽的自然风景照片", "山水风光景色"],
+        "人像" => &["一个人的肖像照片", "人物特写照片"],
+        "美食" => &["美味的食物和饮品", "一桌丰盛的菜肴"],
+        "建筑" => &["建筑物和楼房", "城市建筑外观"],
+        "截图" => &["手机或电脑屏幕截图", "应用界面截图"],
+        "文档" => &["一份纸质文档", "文件和票据特写"],
+        "动物" => &["一只可爱的动物", "猫狗等宠物动物"],
+        "夜景" => &["夜晚的城市夜景", "夜空和灯光"],
+        "植物" => &["绿色的植物和花朵", "树木花草"],
+        "车辆" => &["汽车和交通工具", "一辆汽车"],
+        "合影" => &["多个人一起合影", "一群人的合照"],
+        "儿童" => &["小孩子玩耍", "儿童照片"],
+        "运动" => &["人们在运动健身", "体育运动场景"],
+        "室内" => &["室内房间场景", "家居室内环境"],
+        "海滩" => &["海滩和大海", "海边沙滩风景"],
+        "山川" => &["高山和山川", "连绵的山脉"],
+        "城市" => &["城市街道和楼群", "繁华的都市"],
+        _ => &[],
+    };
+    if desc.is_empty() {
+        vec![
+            format!("一张{}的照片", label),
+            format!("{}的照片", label),
+            format!("关于{}的图片", label),
+        ]
+    } else {
+        desc.iter().map(|s| s.to_string()).collect()
+    }
 }
 
 /// 真 zero-shot 分类器：复用 Chinese-CLIP 双塔，标签文本向量构造时编码一次并缓存。
@@ -583,9 +615,30 @@ text_embs: Vec<Vec<f32>>,
 
 impl ZeroShotClassifier {
 pub fn new(state: &AppState, labels: &[String]) -> Result<Self, String> {
-let prompts: Vec<String> = labels.iter().map(|l| label_prompt(l)).collect();
-let text_embs = with_engine(state, |engine| encode_texts_cached(engine, &prompts))?;
-Ok(Self { state: state.clone(), labels: labels.to_vec(), text_embs })
+    // 每标签多条描述句提示词，文本向量平均后归一化
+    let per_label: Vec<Vec<String>> = labels.iter().map(|l| label_prompts(l)).collect();
+    let prompts: Vec<String> = per_label.iter().flatten().cloned().collect();
+    let flat = with_engine(state, |engine| encode_texts_cached(engine, &prompts))?;
+    let mut text_embs: Vec<Vec<f32>> = Vec::with_capacity(labels.len());
+    let mut offset = 0usize;
+    for group in &per_label {
+        let dim = flat.get(offset).map(|v| v.len()).unwrap_or(0);
+        let mut avg = vec![0f32; dim];
+        for emb in &flat[offset..offset + group.len()] {
+            for (a, b) in avg.iter_mut().zip(emb.iter()) {
+                *a += b / group.len() as f32;
+            }
+        }
+        let norm = avg.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for a in avg.iter_mut() {
+                *a /= norm;
+            }
+        }
+        text_embs.push(avg);
+        offset += group.len();
+    }
+    Ok(Self { state: state.clone(), labels: labels.to_vec(), text_embs })
 }
 
 pub fn encode_images_batch(&mut self, paths: &[&Path]) -> Vec<Result<Vec<f32>, String>> {
@@ -1091,13 +1144,13 @@ println!("{} batch-vs-single cosine={:.6}", names[i], cos);
 assert!(cos > 0.95, "{} 批编码向量偏离单张: {}", names[i], cos);
 }
 let labels: Vec<String> = ["风景", "人像", "美食", "文档"].iter().map(|s| s.to_string()).collect();
-let prompts: Vec<String> = labels.iter().map(|l| label_prompt(l)).collect();
+let prompts: Vec<String> = labels.iter().flat_map(|l| label_prompts(l)).collect();
 let text_batch = with_engine(&state, |e| encode_texts_cached(e, &prompts)).unwrap();
 for (i, prompt) in prompts.iter().enumerate() {
 let single = with_engine(&state, |e| e.encode_text(prompt)).unwrap();
 let cos = cosine(&single, &text_batch[i]);
-println!("label {} batch-vs-single cosine={:.6}", labels[i], cos);
-assert!(cos > 0.95, "标签 {} 批编码偏离: {}", labels[i], cos);
+println!("prompt {} batch-vs-single cosine={:.6}", prompt, cos);
+assert!(cos > 0.95, "提示词 {} 批编码偏离: {}", prompt, cos);
 }
 }
 

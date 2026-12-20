@@ -45,6 +45,7 @@ export default function DetailPanel({
   const [captionSaved, setCaptionSaved] = useState(false);
   const [tagsLoaded, setTagsLoaded] = useState(false);
   const [takenAtInput, setTakenAtInput] = useState((asset.taken_at ?? "").slice(0, 16));
+  const [newAiTag, setNewAiTag] = useState("");
   useEffect(() => {
     setCaption(asset.caption ?? "");
     setTakenAtInput((asset.taken_at ?? "").slice(0, 16));
@@ -382,21 +383,63 @@ export default function DetailPanel({
           </div>
         )}
 
-        {asset.ai_tags.length > 0 && (
+        {asset.kind === "image" && (
           <div>
-            <p className="mb-1.5 text-xs font-medium text-[#86868B]">AI 标签</p>
-            <div className="flex flex-wrap gap-1.5">
+            <p className="mb-1.5 text-xs font-medium text-[#86868B]">
+              AI 标签
+              <span className="ml-1.5 font-normal">
+                {asset.ai_tag_source === "zero_shot"
+                  ? "（模型判定）"
+                  : asset.ai_tag_source === "heuristic_final" || asset.ai_tag_source === "heuristic"
+                    ? "（启发式推断，仅供参考）"
+                    : asset.ai_tag_source === "manual"
+                      ? "（人工纠正，重跑分类不覆盖）"
+                      : "（尚未分类）"}
+              </span>
+            </p>
+            <div className="flex flex-wrap items-center gap-1.5">
               {asset.ai_tags.map((t) => (
-                <button
-                  key={t}
-                  type="button"
-                  onClick={() => onAiTagClick?.(t)}
-                  title={`查看 AI 标签「${t}」的全部素材`}
-                  className="transition hover:opacity-70"
-                >
-                  <Badge color="indigo">{t}</Badge>
-                </button>
+                <span key={t} className="group relative inline-flex items-center">
+                  <button
+                    type="button"
+                    onClick={() => onAiTagClick?.(t)}
+                    title={`查看 AI 标签「${t}」的全部素材`}
+                    className="transition hover:opacity-70"
+                  >
+                    <Badge color="indigo">{t}</Badge>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`删除 AI 标签 ${t}`}
+                    title="删除此标签（人工纠正）"
+                    disabled={busy}
+                    onClick={() => mutate(() => api.setAiTags(asset.id, asset.ai_tags.filter((x) => x !== t)))}
+                    className="ml-0.5 text-[#86868B] transition hover:text-[#FF3B30]"
+                  >
+                    <IconX size={11} />
+                  </button>
+                </span>
               ))}
+              {asset.ai_tags.length === 0 && (
+                <span className="text-xs text-[#86868B]">
+                  {asset.ai_tag_source ? "未分类（置信不足，不硬给标签）" : "暂无标签"}
+                </span>
+              )}
+              <span className="inline-flex items-center gap-1">
+                <input
+                  value={newAiTag}
+                  onChange={(e) => setNewAiTag(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && newAiTag.trim()) {
+                      const t = newAiTag.trim();
+                      setNewAiTag("");
+                      void mutate(() => api.setAiTags(asset.id, [...asset.ai_tags, t]));
+                    }
+                  }}
+                  placeholder="添加标签"
+                  className="w-20 rounded-md border border-black/10 bg-white px-1.5 py-0.5 text-xs outline-none focus:border-[#007AFF]"
+                />
+              </span>
             </div>
           </div>
         )}

@@ -105,7 +105,9 @@ fn pending_sql(kind_name: &str) -> Option<&'static str> {
         "ocr" => Some("SELECT id FROM assets WHERE kind='image' AND deleted_at IS NULL AND hidden=0 AND ocr_text IS NULL ORDER BY id"),
         "semantic" => Some("SELECT a.id FROM assets a LEFT JOIN embeddings e ON e.asset_id = a.id WHERE a.kind='image' AND a.deleted_at IS NULL AND a.hidden=0 AND e.asset_id IS NULL ORDER BY a.id"),
         "faces" => Some("SELECT id FROM assets WHERE kind='image' AND deleted_at IS NULL AND hidden=0 AND faces_checked=0 ORDER BY id"),
-        "classify" => Some("SELECT id FROM assets WHERE deleted_at IS NULL AND hidden=0 AND (ai_tags='[]' OR ai_tags='' OR ai_tags IS NULL OR (kind='image' AND ai_tag_source='heuristic')) ORDER BY id"),
+        // 已处理但未分类（zero_shot 空标签）/人工纠正/启发式定稿
+        // 不再入队；只有从未分类或模型下载后待重跑的启发式入队
+        "classify" => Some("SELECT id FROM assets WHERE deleted_at IS NULL AND hidden=0 AND ((kind='image' AND ai_tag_source='heuristic') OR ((ai_tags='[]' OR ai_tags='' OR ai_tags IS NULL) AND ai_tag_source NOT IN ('zero_shot','manual','heuristic_final'))) ORDER BY id"),
         _ => None,
     }
 }

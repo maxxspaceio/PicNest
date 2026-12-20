@@ -18,8 +18,13 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// 内置标签词表。扩充原则：常见类补齐（合影/儿童/运动/室内/
+/// 海滩/山川/城市），但不收「商品」这类与美食/室内大面积重叠、
+/// 实测会吸走人像/美食图的类；风景与海滩/山川、人像与合影/儿童
+/// 有包含关系，靠 top2 一并给出，不硬分。
 pub const DEFAULT_LABELS: &[&str] = &[
     "风景", "人像", "美食", "建筑", "截图", "文档", "动物", "夜景", "植物", "车辆",
+    "合影", "儿童", "运动", "室内", "海滩", "山川", "城市",
 ];
 
 /// 分类模型文件 = Chinese-CLIP（与语义搜索共用同一文件）。
@@ -290,55 +295,68 @@ pub fn heuristic_labels(asset: &Asset, labels: &[String]) -> Vec<String> {
     if contains_any(&["screenshot", "screen", "截图", "截屏", "capture"]) {
         push("截图", &mut out);
     }
-    if contains_any(&["food", "美食", "菜", "饭", "吃", "coffee", "咖啡", "餐厅", "eat"]) {
+    if contains_any(&["food", "美食", "菜肴", "coffee", "咖啡", "餐厅", "eat"]) {
         push("美食", &mut out);
     }
     if contains_any(&["cat", "dog", "猫", "狗", "bird", "鸟", "animal", "动物", "pet", "宠物"]) {
         push("动物", &mut out);
     }
-    if contains_any(&["building", "建筑", "楼", "tower", "桥", "bridge", "house", "房"]) {
+    if contains_any(&["building", "建筑", "tower", "bridge", "house", "楼房"]) {
         push("建筑", &mut out);
     }
-    if contains_any(&["flower", "花", "plant", "植物", "tree", "树", "leaf", "叶", "草"]) {
+    if contains_any(&["flower", "花朵", "plant", "植物", "tree", "树木", "leaf", "草地"]) {
         push("植物", &mut out);
     }
-    if contains_any(&["car", "车", "bus", "train", "bike", "自行车", "汽车"]) {
+    if contains_any(&["car", "bus", "train", "bike", "自行车", "汽车", "车辆"]) {
         push("车辆", &mut out);
     }
-    if contains_any(&["night", "夜", "moon", "月", "灯", "neon"]) {
+    if contains_any(&["night", "夜景", "moon", "月亮", "neon", "夜晚"]) {
         push("夜景", &mut out);
     }
-    if contains_any(&["portrait", "人像", "selfie", "自拍", "人", "face", "people"]) {
+    if contains_any(&["portrait", "人像", "selfie", "自拍", "face", "people"]) {
         push("人像", &mut out);
     }
-    if contains_any(&["doc", "文档", "paper", "pdf", "slide", "ppt", "合同", "票"]) {
+    if contains_any(&["doc", "文档", "paper", "pdf", "slide", "ppt", "合同", "票据", "发票"]) {
         push("文档", &mut out);
     }
-    if out.is_empty() {
-        // 无任何关键词：按长宽比给最弱的默认标签
-        if aspect >= 1.4 {
-            push("风景", &mut out);
-        } else if aspect <= 0.7 {
-            push("人像", &mut out);
-        } else if has("风景") {
-            push("风景", &mut out);
-        } else if let Some(first) = labels.first() {
-            out.push(first.clone());
-        }
-    }
+    // 无强信号就不给标签（宁缺毋滥）：旧实现按长宽比硬给
+    // 「风景/人像」纯属乱猜，是误判主因之一，已删除。
+    let _ = aspect;
     out.truncate(2);
     out
 }
 
-/// zero-shot 标签挑选：top1 必选；top2 与 top1 分差 <= 0.02 时一并给出（至多 2 个）。
+/// zero-shot 置信门槛。CN-CLIP 标签分数绝对值区分度差：本地实测
+/// （量化模型 + 描述句提示词）真实感/合成样本 top1 多在 0.37–0.42，
+/// 噪声/纯色图 top1 也能到 0.39–0.43，单看绝对分拦不住误判；
+/// 但 top1 相对全标签分布的突出度 z=(top1-mean)/std 区分明显：
+/// 有明确类别的样本 z≈1.9–2.5，噪声 1.34、纯色 1.60、无明确
+/// 类别的合成图 1.39。故门槛 = 绝对下限 0.34（语义搜索实测
+/// 无关带上沿）+ z>=1.7；不达标不给标签（界面显示「未分类」），
+/// 宁缺毋滥。top2 与 top1 分差 <=0.015 且自身过下限时一并给出。
+pub const LABEL_SCORE_FLOOR: f32 = 0.34;
+pub const LABEL_Z_MIN: f32 = 1.7;
+
 fn pick_zero_shot_labels(scored: &[(String, f32)]) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some((label, top)) = scored.first() {
-        out.push(label.clone());
-        if let Some((label2, score2)) = scored.get(1) {
-            if top - score2 <= 0.02 {
-                out.push(label2.clone());
-            }
+    let Some((label, top)) = scored.first() else {
+        return Vec::new();
+    };
+    if *top < LABEL_SCORE_FLOOR {
+        return Vec::new();
+    }
+    if scored.len() >= 3 {
+        let n = scored.len() as f32;
+        let mean = scored.iter().map(|(_, s)| s).sum::<f32>() / n;
+        let var = scored.iter().map(|(_, s)| (s - mean) * (s - mean)).sum::<f32>() / n;
+        let std = var.sqrt();
+        if std > 0.0 && (top - mean) / std < LABEL_Z_MIN {
+            return Vec::new();
+        }
+    }
+    let mut out = vec![label.clone()];
+    if let Some((label2, score2)) = scored.get(1) {
+        if top - score2 <= 0.015 && *score2 >= LABEL_SCORE_FLOOR {
+            out.push(label2.clone());
         }
     }
     out
@@ -446,6 +464,7 @@ pub fn classify_assets_ctx(
     let mut classified = 0i64;
     let mut zero_shot_count = 0i64;
     let mut heuristic_count = 0i64;
+    let mut unclassified_count = 0i64;
     let total = assets.len() as u64;
     ctx.report(0, total, "AI 分类");
     let mut cancelled = false;
@@ -508,8 +527,13 @@ pub fn classify_assets_ctx(
             }
         }
         for asset in chunk {
+            // 人工纠正过的标签重跑分类不覆盖
+            if asset.ai_tag_source == "manual" {
+                continue;
+            }
             let mut tags: Vec<String> = Vec::new();
             let mut backfill: Option<Vec<u8>> = None;
+            let mut scored_by_model = false;
             if asset.kind == "image" {
                 if let Some(clf) = classifier.as_ref() {
                     let emb = match existing_emb.get(&asset.id) {
@@ -521,15 +545,20 @@ pub fn classify_assets_ctx(
                             // 顺手回填语义索引，语义搜索可直接用
                             backfill = Some(crate::semantic::embedding_to_blob(&emb));
                         }
+                        scored_by_model = true;
                         tags = pick_zero_shot_labels(&clf.score_embedding(&emb));
-                        if !tags.is_empty() {
+                        if tags.is_empty() {
+                            // 置信不足：明确未分类，不再启发式硬凑标签
+                            unclassified_count += 1;
+                        } else {
                             zero_shot_count += 1;
                         }
                     }
                 }
             }
             let mut source = "zero_shot";
-            if tags.is_empty() {
+            if !scored_by_model {
+                // 无模型/视频/解码失败才启发式；无强信号返回空
                 tags = heuristic_labels(asset, &labels);
                 // 启发式结果本轮不再反复入队；模型下载成功时会把
                 // heuristic_final 图片重置为待重分类（见 download_model）
@@ -538,10 +567,10 @@ pub fn classify_assets_ctx(
                     heuristic_count += 1;
                 }
             }
-            if !tags.is_empty() {
-                let json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
-                writes.push((asset.id, json, backfill, source));
-            }
+            // 空标签也落库（ai_tags='[]' + 来源），标记已处理，
+            // 避免待分类队列反复重跑；界面据来源显示「未分类」。
+            let json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
+            writes.push((asset.id, json, backfill, source));
         }
         done += chunk.len();
         if writes.len() >= 64 {
@@ -559,8 +588,13 @@ pub fn classify_assets_ctx(
             true,
             false,
             format!(
-                "Chinese-CLIP zero-shot 分类 {} 张{}。",
+                "Chinese-CLIP zero-shot 分类 {} 张{}{}。",
                 zero_shot_count,
+                if unclassified_count > 0 {
+                    format!("，{} 张置信不足未分类（不硬给标签）", unclassified_count)
+                } else {
+                    String::new()
+                },
                 if heuristic_count > 0 {
                     format!("，另 {} 项为启发式（视频或图片解码失败）", heuristic_count)
                 } else {
@@ -584,7 +618,7 @@ pub fn classify_assets_ctx(
         (
             false,
             true,
-            "Chinese-CLIP 模型未下载（model_missing），已用启发式分类（文件名/EXIF/尺寸/长宽比），fallback=true。".to_string(),
+            "Chinese-CLIP 模型未下载（model_missing），已用启发式分类（仅文件名/EXIF 强关键词，无信号不给标签），fallback=true。".to_string(),
         )
     };
     ClassifyResult {
@@ -1558,15 +1592,79 @@ mod tests {
 
     #[test]
     fn pick_labels_top1_and_close_top2() {
-        let scored = vec![
-            ("风景".to_string(), 0.35),
-            ("植物".to_string(), 0.34),
-            ("夜景".to_string(), 0.30),
+        // 明确类别：top1 突出（z 高），top2 接近一并给出
+        let mut scored = vec![
+            ("风景".to_string(), 0.42),
+            ("植物".to_string(), 0.41),
         ];
+        // 其余 15 类低分（真实词表 17 类，z 突出度才有意义）
+        for i in 0..15 {
+            scored.push((format!("其它{}", i), 0.30 - i as f32 * 0.005));
+        }
         assert_eq!(pick_zero_shot_labels(&scored), vec!["风景", "植物"]);
         let scored2 = vec![("文档".to_string(), 0.40), ("截图".to_string(), 0.35)];
         assert_eq!(pick_zero_shot_labels(&scored2), vec!["文档"]);
         assert!(pick_zero_shot_labels(&[]).is_empty());
+        // 分数全挤在一起（噪声图实测形态）：不给标签
+        let flat: Vec<(String, f32)> = (0..17)
+            .map(|i| (format!("类{}", i), 0.40 - i as f32 * 0.002))
+            .collect();
+        assert!(pick_zero_shot_labels(&flat).is_empty(), "无突出类别应未分类");
+        // top1 低于绝对下限：不给标签
+        let low = vec![
+            ("风景".to_string(), 0.30),
+            ("植物".to_string(), 0.25),
+            ("夜景".to_string(), 0.20),
+        ];
+        assert!(pick_zero_shot_labels(&low).is_empty());
+    }
+
+    #[test]
+    fn heuristic_no_keyword_no_label() {
+        let labels: Vec<String> = DEFAULT_LABELS.iter().map(|s| s.to_string()).collect();
+        let mk = |filename: &str, w: i64, h: i64| Asset {
+            id: 1,
+            path: format!("/photos/{}", filename),
+            filename: filename.into(),
+            format: "jpg".into(),
+            kind: "image".into(),
+            size: 1,
+            width: w,
+            height: h,
+            duration: 0.0,
+            taken_at: None,
+            created_at: String::new(),
+            rating: 0,
+            favorite: false,
+            color: None,
+            sha256: None,
+            phash: None,
+            ai_tags: vec![],
+            ai_tag_source: String::new(),
+            exif: Default::default(),
+            thumb_small: None,
+            thumb_large: None,
+            missing: false,
+            deleted_at: None,
+            ocr_text: None,
+            semantic_score: None,
+            hidden: false,
+            caption: None,
+            edit_json: None,
+            edited_preview: None,
+            lat: None,
+            lon: None,
+            place_name: None,
+            is_screenshot: false,
+            is_pet: false,
+            pet_label: None,
+        };
+        // 横图/竖图无关键词：不再按长宽比乱给风景/人像
+        assert!(heuristic_labels(&mk("IMG_0001.jpg", 4000, 2000), &labels).is_empty());
+        assert!(heuristic_labels(&mk("IMG_0002.jpg", 2000, 4000), &labels).is_empty());
+        // 强关键词仍给
+        assert_eq!(heuristic_labels(&mk("Screenshot_1.png", 1080, 2400), &labels), vec!["截图"]);
+        assert_eq!(heuristic_labels(&mk("my-cat.jpg", 100, 100), &labels), vec!["动物"]);
     }
 
     fn test_state(tag: &str) -> AppState {

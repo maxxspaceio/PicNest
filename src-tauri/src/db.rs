@@ -29,6 +29,9 @@ pub struct Asset {
     pub sha256: Option<String>,
     pub phash: Option<String>,
     pub ai_tags: Vec<String>,
+    /// AI 标签来源：zero_shot（模型）/ heuristic_final（启发式）/
+    /// manual（人工纠正，重跑分类不覆盖）/ ''（未分类）
+    pub ai_tag_source: String,
     pub exif: HashMap<String, String>,
     pub thumb_small: Option<String>,
     pub thumb_large: Option<String>,
@@ -968,6 +971,7 @@ pub fn asset_from_row(row: &rusqlite::Row) -> rusqlite::Result<Asset> {
         sha256: row.get("sha256")?,
         phash: row.get("phash")?,
         ai_tags: parse_json_vec(&ai_tags_s),
+        ai_tag_source: row.get::<_, Option<String>>("ai_tag_source").unwrap_or(None).unwrap_or_default(),
         exif: parse_json_map(&exif_s),
         // thumb 路径由调用方（commands）根据库目录补全
         thumb_small: None,
@@ -990,6 +994,7 @@ pub fn asset_from_row(row: &rusqlite::Row) -> rusqlite::Result<Asset> {
 }
 
 pub const ASSET_COLUMNS: &str = "id, path, filename, format, kind, size, width, height, \
+    duration, taken_at, created_at, rating, favorite, color, sha256, phash, ai_tags, exif, missing, deleted_at, ocr_text, hidden, caption, edit_json, lat, lon, ai_tag_source";
 
 /// 批量 upsert：每 500 条一个事务提交。返回每条记录的 asset id（与输入顺序一致）。
 pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlResult<Vec<i64>> {
@@ -1006,7 +1011,7 @@ pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlRes
                  ON CONFLICT(path) DO UPDATE SET filename=excluded.filename, format=excluded.format, \
                  kind=excluded.kind, size=excluded.size, width=excluded.width, height=excluded.height, \
                  duration=excluded.duration, taken_at=CASE WHEN assets.date_edited=1 THEN assets.taken_at ELSE excluded.taken_at END, mtime=excluded.mtime, \
-                 sha256=excluded.sha256, phash=excluded.phash, exif=excluded.exif, lat=excluded.lat, lon=excluded.lon, gps_checked=1, missing=0, orientation_checked=0 /* 缩略图重生成功后由 scanner 置 1，失败则下轮扫描自愈重试 */, ocr_text=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ocr_text ELSE NULL END, faces_checked=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.faces_checked ELSE 0 END, ai_tags=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ai_tags ELSE '[]' END /* 文件已变更，OCR/语义索引失效待重跑（向量由 sha256 变化触发器清 embeddings）；deleted_at 不动：最近删除中的文件重扫不复活 */ \
+                 sha256=excluded.sha256, phash=excluded.phash, exif=excluded.exif, lat=excluded.lat, lon=excluded.lon, gps_checked=1, missing=0, orientation_checked=0 /* 缩略图重生成功后由 scanner 置 1，失败则下轮扫描自愈重试 */, ocr_text=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ocr_text ELSE NULL END, faces_checked=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.faces_checked ELSE 0 END, ai_tags=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ai_tags ELSE '[]' END, ai_tag_source=CASE WHEN assets.sha256 IS excluded.sha256 THEN assets.ai_tag_source ELSE '' END /* 文件已变更，OCR/语义索引失效待重跑（向量由 sha256 变化触发器清 embeddings）；deleted_at 不动：最近删除中的文件重扫不复活 */ \
                  RETURNING id",
             )?;
             for a in &assets[offset..end] {
@@ -1371,7 +1376,7 @@ mod tests {
         init_db(&path).unwrap();
         let conn = connect_path(&path).unwrap();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 7);
+        assert_eq!(n, 11);
         // 性能索引存在
         for idx in ["idx_assets_stats", "idx_assets_ai_tags", "idx_assets_month", "idx_assets_gps_unchecked"] {
             let n: i64 = conn

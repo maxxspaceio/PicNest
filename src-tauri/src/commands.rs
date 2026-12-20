@@ -505,6 +505,38 @@ pub fn set_screenshot_membership_impl(
     Ok(changed)
 }
 
+/// 人工纠正 AI 标签（删除/改/清空）：来源置 manual，
+/// 重跑分类不覆盖；清空后显示未分类且不再被自动回填。
+pub fn set_ai_tags_impl(state: &AppState, id: i64, tags: &[String]) -> Result<bool, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    let clean: Vec<String> = tags
+        .iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty() && t.chars().count() <= 32)
+        .take(8)
+        .collect();
+    let json = serde_json::to_string(&clean).unwrap_or_else(|_| "[]".into());
+    let n = conn
+        .execute(
+            "UPDATE assets SET ai_tags = ?1, ai_tag_source = 'manual' \
+             WHERE id = ?2 AND deleted_at IS NULL",
+            params![json, id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
+#[tauri::command]
+pub async fn set_ai_tags(
+    state: State<'_, AppState>,
+    id: i64,
+    tags: Vec<String>,
+) -> Result<bool, String> {
+    let state = state.inner().clone();
+    blocking(move || set_ai_tags_impl(&state, id, &tags)).await
+}
+
+#[tauri::command]
 pub async fn set_screenshot_membership(
     state: State<'_, AppState>,
     ids: Vec<i64>,
