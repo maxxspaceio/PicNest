@@ -1278,6 +1278,24 @@ export default function App() {
             } catch (err) { setError(`隐藏操作失败：${String(err)}`); }
           },
         },
+        ...(asset.kind === "image"
+          ? [{
+              label: (view.type === "collection" && view.key === "screenshots") || (!multi && asset.is_screenshot)
+                ? `不是截屏（移出）${suffix}`
+                : `标记为截屏${suffix}`,
+              onClick: async () => {
+                const member = !((view.type === "collection" && view.key === "screenshots") || (!multi && asset.is_screenshot));
+                try {
+                  await api.setScreenshotMembership(ids, member);
+                  await refreshGrid();
+                  pushUndo(member ? `已标记为截屏 ${ids.length} 项` : `已移出截屏 ${ids.length} 项`, async () => {
+                    await api.setScreenshotMembership(ids, !member);
+                    await refreshGrid();
+                  });
+                } catch (err) { setError(`截屏标记失败：${String(err)}`); }
+              },
+            }]
+          : []),
         { label: "-" },
         { label: `删除${suffix}`, danger: true, shortcut: "Delete", onClick: () => setMenuDelete({ ids }) },
       ],
@@ -2133,7 +2151,7 @@ export default function App() {
                       ? `没有同时满足全部条件的素材${query ? `（搜索「${query}」` : "（"}${chips.length ? `${query ? " + " : ""}${chips.length} 个筛选条件` : ""}）。试试移除上方某个筛选、换个搜索词，或确认素材已导入并完成自动索引。`
                       : view.type === "collection"
                       ? {
-                          screenshots: "暂无截屏。按文件名/路径的 Screenshot、截屏标记，或无相机信息的较大 PNG 自动归入（启发式，可能误判）。",
+                          screenshots: "暂无截屏。按文件名/路径的 Screenshot、截屏等命名，或无相机信息且尺寸命中常见屏幕分辨率的 PNG 自动归入（启发式，宁可漏判）；误判可在详情或右键「不是截屏」移出，漏判可手动标记。",
                           selfies: "暂无自拍。仅当 EXIF 含前置镜头标识（front/前置/TrueDepth）时自动归入；多数照片不带此信息，所以这里可能一直为空。",
                           portraits: "暂无人像。仅当 EXIF 含人像模式标识（portrait/人像）时自动归入；无此信息的照片不会被猜测归入。",
                           panoramas: "暂无全景。宽高比达到 2.5:1 以上的图片会自动归入。",
@@ -2199,6 +2217,7 @@ export default function App() {
               onUndoable={pushUndo}
               hiddenContext={view.type === "collection" && view.key === "hidden"}
               petsContext={view.type === "collection" && view.key === "pets"}
+              screenshotsContext={view.type === "collection" && view.key === "screenshots"}
               onSlideshow={async (ids) => {
                 try {
                   const loaded = items.filter((a) => ids.includes(a.id));

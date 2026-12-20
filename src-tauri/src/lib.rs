@@ -309,6 +309,7 @@ pub fn run() {
             pets::get_pet_status,
             pets::refresh_pets,
             pets::set_pet_membership,
+            commands::set_screenshot_membership,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PicNest application");

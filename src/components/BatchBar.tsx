@@ -46,6 +46,7 @@ export default function BatchBar({
   onUndoable,
   hiddenContext,
   petsContext,
+  screenshotsContext,
   onSlideshow,
 }: {
   count: number;
@@ -62,6 +63,7 @@ export default function BatchBar({
   onUndoable?: (label: string, undo: () => Promise<void>) => void;
   hiddenContext?: boolean;
   petsContext?: boolean;
+  screenshotsContext?: boolean;
   onSlideshow?: (ids: number[]) => void;
 }) {
   const [tagOpen, setTagOpen] = useState(false);
@@ -176,6 +178,7 @@ export default function BatchBar({
                     });
                   }) },
                 { label: petsContext ? "移出宠物" : "加入宠物", run: () => run(async () => { await api.setPetMembership(ids, !petsContext); }) },
+                { label: screenshotsContext ? "不是截屏（移出）" : "标记为截屏", run: () => run(async () => { await api.setScreenshotMembership(ids, !screenshotsContext); }) },
                 ...(albumContext ? [{ label: "从相簿移除", run: () => setRemoveAlbumOpen(true) }] : []),
                 ...(personContext ? [{ label: "从此人物移除", run: () => setRemovePersonOpen(true) }] : []),
               ] as { label: string; run: () => void }[]).map((item) => (

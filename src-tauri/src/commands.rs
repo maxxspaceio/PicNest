@@ -273,6 +273,21 @@ pub fn get_library_stats_blocking(state: &AppState) -> Result<LibraryStats, Stri
             |r| r.get(0),
         )
         .unwrap_or(0);
+    // 截屏计数含人工纠正（生成列只是启发式）：(启发式 ∪ 手动标记)
+    // − 纠正移出，与 collection_predicate 同口径；生成列缺失的极旧库
+    // 回退上面聚合值（已是谓词口径）。
+    let screenshots: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM assets WHERE deleted_at IS NULL AND hidden = 0 \
+               AND ((is_screenshot = 1 \
+                     OR EXISTS (SELECT 1 FROM screenshot_corrections c \
+                                WHERE c.asset_id = assets.id AND c.action = 'include')) \
+                    AND NOT EXISTS (SELECT 1 FROM screenshot_corrections c \
+                                    WHERE c.asset_id = assets.id AND c.action = 'exclude'))",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(screenshots);
     let favorites: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM assets WHERE deleted_at IS NULL AND hidden = 0 AND favorite = 1",
@@ -431,29 +446,72 @@ pub fn list_asset_ids_impl(state: &AppState, filter: AssetFilter) -> Result<Vec<
 }
 
 /// 媒体类型集合判定（真实可解释的启发式，无可靠依据的集合不做）：
-/// - screenshots：文件名/路径含 Screenshot/截屏 标记，或 PNG 且无相机 Make 且尺寸较大
+/// - screenshots：文件名/路径含 Screenshot/截屏 等截屏命名，或 PNG
+///   无相机 Make 且尺寸命中常见屏幕分辨率；含人工纠正（手动标记
+///   加入、误判移出后重扫不回加），见 db::screenshot_predicate_sql
 /// - selfies：EXIF 含前置镜头标识（front/前置/TrueDepth）
 /// - portraits：EXIF 含人像模式标识（portrait/人像）
 /// - panoramas：宽高比 >= 2.5
 /// - animated：GIF
 /// - recent：按导入时间排序（无额外条件）
 /// - hidden：hidden=1（由调用方处理 hidden 条件）
-pub fn collection_predicate(collection: &str) -> Option<&'static str> {
+pub fn collection_predicate(collection: &str) -> Option<std::borrow::Cow<'static, str>> {
+    use std::borrow::Cow;
     match collection {
-        "screenshots" => Some(
-            "kind='image' AND (lower(filename) LIKE 'screenshot%' OR filename LIKE '截屏%'              OR filename LIKE '屏幕截图%' OR lower(path) LIKE '%screenshot%' OR path LIKE '%截屏%'              OR (format='png' AND exif NOT LIKE '%\"Make\"%' AND width >= 720 AND height >= 720))",
-        ),
-        "selfies" => Some(
+        "screenshots" => Some(Cow::Owned(db::screenshot_predicate_sql())),
+        "selfies" => Some(Cow::Borrowed(
             "kind='image' AND (lower(exif) LIKE '%front%' OR exif LIKE '%前置%' OR lower(exif) LIKE '%truedepth%')",
-        ),
-        "portraits" => Some(
+        )),
+        "portraits" => Some(Cow::Borrowed(
             "kind='image' AND (lower(exif) LIKE '%portrait%' OR exif LIKE '%人像%')",
-        ),
-        "panoramas" => Some("kind='image' AND width > 0 AND height > 0 AND width * 2 >= height * 5"),
-        "animated" => Some("format='gif'"),
-        "pets" => Some(crate::pets::PET_PREDICATE),
+        )),
+        "panoramas" => Some(Cow::Borrowed("kind='image' AND width > 0 AND height > 0 AND width * 2 >= height * 5")),
+        "animated" => Some(Cow::Borrowed("format='gif'")),
+        "pets" => Some(Cow::Borrowed(crate::pets::PET_PREDICATE)),
         _ => None,
     }
+}
+
+/// 手动标记为截屏（member=true）/ 移出误判（member=false），
+/// 持久化纠正（screenshot_corrections），重扫不回加。返回变更数。
+pub fn set_screenshot_membership_impl(
+    state: &AppState,
+    ids: &[i64],
+    member: bool,
+) -> Result<i64, String> {
+    let conn = db::connect(state).map_err(|e| e.to_string())?;
+    let action = if member { "include" } else { "exclude" };
+    let mut changed = 0i64;
+    for id in ids {
+        let exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM assets WHERE id = ?1 AND deleted_at IS NULL AND kind = 'image'",
+                params![id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if !exists {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO screenshot_corrections (asset_id, action) VALUES (?1, ?2) \
+             ON CONFLICT(asset_id) DO UPDATE SET action = excluded.action",
+            params![id, action],
+        )
+        .map_err(|e| e.to_string())?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
+pub async fn set_screenshot_membership(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    member: bool,
+) -> Result<i64, String> {
+    let state = state.inner().clone();
+    blocking(move || set_screenshot_membership_impl(&state, &ids, member)).await
 }
 
 /// 把 AssetFilter 展开为 SQL 条件（智能文件夹规则在此展开）。
@@ -1017,6 +1075,7 @@ pub fn list_assets_impl(
             }
             let mut page_items: Vec<Asset> = with_thumbs_batch(state, page_items);
             crate::pets::fill_pet_info_batch(&conn, &mut page_items);
+            db::fill_screenshot_info_batch(&conn, &mut page_items);
             return Ok(AssetListOut {
                 items: page_items,
                 total: merged_total,
@@ -1026,6 +1085,7 @@ pub fn list_assets_impl(
     }
     let mut items: Vec<Asset> = with_thumbs_batch(state, items);
     crate::pets::fill_pet_info_batch(&conn, &mut items);
+    db::fill_screenshot_info_batch(&conn, &mut items);
     Ok(AssetListOut { items, total, semantic_hidden: 0 })
 }
 
@@ -1103,6 +1163,7 @@ fn get_asset_blocking(state: &AppState, id: i64) -> Result<Asset, String> {
     let asset = get_asset_or_err(&conn, id)?;
     let mut asset = with_thumbs(&state, asset);
     crate::pets::fill_pet_info_batch(&conn, std::slice::from_mut(&mut asset));
+    db::fill_screenshot_info_batch(&conn, std::slice::from_mut(&mut asset));
     Ok(asset)
 }
 

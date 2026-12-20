@@ -39,6 +39,7 @@ export interface Asset {
   lat: number | null; // EXIF GPS 纬度（南为负）
   lon: number | null; // EXIF GPS 经度（西为负）
   place_name: string | null; // 离线粗粒度地点名（内置城市表）
+  is_screenshot: boolean; // 截屏集合成员（启发式判定或手动标记）
   is_pet: boolean; // 宠物集合成员（AI 判定或手动加入）
   pet_label: string | null; // AI 判定标签（猫/狗/…）；手动加入为 null
 }
@@ -501,6 +502,8 @@ export const api = {
   refreshPets: () => invoke<PetStatus>("refresh_pets"),
   setPetMembership: (ids: number[], member: boolean) =>
     invoke<number>("set_pet_membership", { ids, member }),
+  setScreenshotMembership: (ids: number[], member: boolean) =>
+    invoke<number>("set_screenshot_membership", { ids, member }),
 };
 
 export interface ExportOptions {

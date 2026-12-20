@@ -49,6 +49,8 @@ pub struct Asset {
     pub lon: Option<f64>,
     /// 离线粗粒度地点名（with_thumbs 按内置城市表补全）
     pub place_name: Option<String>,
+    /// 是否在截屏集合（启发式判定或手动标记且未被纠正移出）
+    pub is_screenshot: bool,
     /// 是否在宠物集合（AI 判定或手动加入且未被纠正移除）
     pub is_pet: bool,
     /// AI 判定标签（猫/狗/…）；手动加入为 None
@@ -293,6 +295,11 @@ CREATE TABLE IF NOT EXISTS pet_corrections (
     action TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS screenshot_corrections (
+    asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    action TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS folders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     path TEXT NOT NULL UNIQUE
@@ -413,9 +420,102 @@ pub fn search_bigram_match(query: &str) -> Option<String> {
     Some(parts.join(" AND "))
 }
 
+
+/// 截屏启发式判定（assets 表上下文，列名未加别名）。
+/// 强信号：文件名/路径含 Screenshot/截屏/屏幕截图 等截屏命名；
+/// 弱信号：PNG + 无相机 Make + 尺寸命中常见屏幕分辨率
+/// （含状态栏裁剪容差：短边精确、长边在原长 92%–100%）。
+/// 旧规则「PNG 无 Make 且宽高≥720」把设计图/导出图/下载大图
+/// 全误判为截屏，已收紧：宁可漏判不可误判，漏判可手动标记。
+pub fn screenshot_heuristic_sql() -> String {
+    // 常见屏幕分辨率（短边, 长边）：手机/平板竖屏与桌面横屏统一
+    // 按短×长存，横竖屏两种朝向都匹配。
+    const SCREENS: &[(i64, i64)] = &[
+        // 手机
+        (720, 1280), (720, 1520), (720, 1600), (750, 1334),
+        (828, 1792), (1080, 1920), (1080, 2160), (1080, 2280),
+        (1080, 2340), (1080, 2400), (1080, 2520), (1170, 2532),
+        (1179, 2556), (1206, 2622), (1242, 2688), (1284, 2778),
+        (1290, 2796), (1320, 2868), (1440, 2560), (1440, 2960),
+        (1440, 3088), (1440, 3120), (1440, 3200),
+        // 平板
+        (800, 1280), (1200, 1920), (1536, 2048), (1600, 2560),
+        (1668, 2388), (2048, 2732),
+        // 桌面
+        (720, 1280), (768, 1366), (864, 1536), (900, 1440),
+        (900, 1600), (1050, 1680), (1080, 1920), (1080, 2560),
+        (1200, 1920), (1440, 2560), (1440, 3440), (1600, 2560),
+        (1800, 2880), (2160, 3840), (2880, 5120),
+    ];
+    let mut sizes: Vec<String> = Vec::new();
+    for &(short, long) in SCREENS {
+        let min_long = (long as f64 * 0.92).ceil() as i64;
+        // 竖屏：宽=短边精确，高在 [92%长边, 长边]（状态栏裁剪）
+        sizes.push(format!(
+            "(width = {} AND height BETWEEN {} AND {})",
+            short, min_long, long
+        ));
+        // 横屏：高=短边精确，宽在 [92%长边, 长边]
+        sizes.push(format!(
+            "(height = {} AND width BETWEEN {} AND {})",
+            short, min_long, long
+        ));
+    }
+    format!(
+        "kind='image' AND (\
+         lower(filename) LIKE 'screenshot%' OR filename LIKE '截屏%' \
+         OR filename LIKE '屏幕截图%' OR lower(filename) LIKE 'scr\\_%' ESCAPE '\\' \
+         OR lower(filename) LIKE 'screencapture%' OR lower(filename) LIKE 'screen_capture%' \
+         OR lower(filename) LIKE 'screen-capture%' OR lower(filename) LIKE 'capture\\_%' ESCAPE '\\' \
+         OR lower(path) LIKE '%screenshot%' OR path LIKE '%截屏%' \
+         OR (format='png' AND exif NOT LIKE '%\"Make\"%' AND ({})))",
+        sizes.join(" OR ")
+    )
+}
+
+/// 截屏集合成员谓词：(启发式 ∪ 手动标记) − 纠正移出。
+/// 纠正存 screenshot_corrections，重扫/重新判定不回加被移出的误判。
+pub fn screenshot_predicate_sql() -> String {
+    format!(
+        "((({}) OR EXISTS (SELECT 1 FROM screenshot_corrections c \
+             WHERE c.asset_id = assets.id AND c.action = 'include')) \
+         AND NOT EXISTS (SELECT 1 FROM screenshot_corrections c \
+             WHERE c.asset_id = assets.id AND c.action = 'exclude'))",
+        screenshot_heuristic_sql()
+    )
+}
+
+/// 给一批 Asset 补 is_screenshot（成员谓词同口径）。
+pub fn fill_screenshot_info_batch(conn: &rusqlite::Connection, items: &mut [Asset]) {
+    if items.is_empty() {
+        return;
+    }
+    let in_list = items
+        .iter()
+        .map(|a| a.id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT assets.id FROM assets WHERE assets.id IN ({}) AND {}",
+        in_list,
+        screenshot_predicate_sql()
+    );
+    let mut members = std::collections::HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0)) {
+            for id in rows.flatten() {
+                members.insert(id);
+            }
+        }
+    }
+    for a in items.iter_mut() {
+        a.is_screenshot = members.contains(&a.id);
+    }
+}
+
 /// 当前 schema 版本（PRAGMA user_version）。每次 migrate 新增
 /// 列/索引/触发器必须 +1，否则已有库走快速路径跳过迁移。
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// 建库（幂等）：建表 + FTS5 + 触发器 + 索引。
 /// 已有库且 user_version 已达当前版本时走快速路径：旧实现每次启动
@@ -500,7 +600,8 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
         "CREATE TABLE IF NOT EXISTS hidden_memories (key TEXT PRIMARY KEY, hidden_at TEXT NOT NULL DEFAULT '');
          CREATE TABLE IF NOT EXISTS dismissed_person_pairs (person_a INTEGER NOT NULL, person_b INTEGER NOT NULL, PRIMARY KEY (person_a, person_b));
          CREATE TABLE IF NOT EXISTS pet_ai_assets (asset_id INTEGER PRIMARY KEY, label TEXT NOT NULL DEFAULT '', score REAL NOT NULL DEFAULT 0);
-         CREATE TABLE IF NOT EXISTS pet_corrections (asset_id INTEGER PRIMARY KEY, action TEXT NOT NULL);",
+         CREATE TABLE IF NOT EXISTS pet_corrections (asset_id INTEGER PRIMARY KEY, action TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS screenshot_corrections (asset_id INTEGER PRIMARY KEY, action TEXT NOT NULL);",
     )?;
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_assets_hidden ON assets(hidden)",
@@ -585,6 +686,7 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
                  DELETE FROM faces WHERE asset_id = old.id;
                  DELETE FROM pet_ai_assets WHERE asset_id = old.id;
                  DELETE FROM pet_corrections WHERE asset_id = old.id;
+                 DELETE FROM screenshot_corrections WHERE asset_id = old.id;
              END;",
         )?;
     }
@@ -666,12 +768,43 @@ pub fn migrate(conn: &Connection) -> SqlResult<()> {
         .iter()
         .all(|c| has_col(c));
     if collection_cols_ready {
+        // is_screenshot 旧定义（PNG 无 Make 且宽高≥720）误判太多，
+        // 生成列不能 ALTER 改表达式：检测旧定义后删列重建
+        // （先删依赖它的 stats 索引，稍后 perf 索引段会重建）。
+        if has_col("is_screenshot") {
+            let def: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='assets'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            if def.contains("width >= 720") {
+                conn.execute_batch(
+                    "DROP INDEX IF EXISTS idx_assets_stats; \
+                     ALTER TABLE assets DROP COLUMN is_screenshot;",
+                )?;
+            }
+        }
+        let shot_pred = screenshot_heuristic_sql();
         for (col, pred) in [
-            ("is_screenshot", "kind='image' AND (lower(filename) LIKE 'screenshot%' OR filename LIKE '截屏%' OR filename LIKE '屏幕截图%' OR lower(path) LIKE '%screenshot%' OR path LIKE '%截屏%' OR (format='png' AND exif NOT LIKE '%\"Make\"%' AND width >= 720 AND height >= 720))"),
+            ("is_screenshot", shot_pred.as_str()),
             ("is_selfie", "kind='image' AND (lower(exif) LIKE '%front%' OR exif LIKE '%前置%' OR lower(exif) LIKE '%truedepth%')"),
             ("is_portrait", "kind='image' AND (lower(exif) LIKE '%portrait%' OR exif LIKE '%人像%')"),
         ] {
-            if !has_col(col) {
+            // is_screenshot 刚被删时 has_col 仍为旧清单，需实查
+            let exists = if col == "is_screenshot" {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_xinfo('assets') WHERE name='is_screenshot'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|n| n > 0)
+                .unwrap_or(false)
+            } else {
+                has_col(col)
+            };
+            if !exists {
                 conn.execute(
                     &format!(
                         "ALTER TABLE assets ADD COLUMN {} INTEGER GENERATED ALWAYS AS (CASE WHEN {} THEN 1 ELSE 0 END) VIRTUAL",
@@ -850,13 +983,13 @@ pub fn asset_from_row(row: &rusqlite::Row) -> rusqlite::Result<Asset> {
         lat: row.get("lat").unwrap_or(None),
         lon: row.get("lon").unwrap_or(None),
         place_name: None,
+        is_screenshot: false,
         is_pet: false,
         pet_label: None,
     })
 }
 
 pub const ASSET_COLUMNS: &str = "id, path, filename, format, kind, size, width, height, \
-    duration, taken_at, created_at, rating, favorite, color, sha256, phash, ai_tags, exif, missing, deleted_at, ocr_text, hidden, caption, edit_json, lat, lon";
 
 /// 批量 upsert：每 500 条一个事务提交。返回每条记录的 asset id（与输入顺序一致）。
 pub fn insert_assets_batch(conn: &mut Connection, assets: &[NewAsset]) -> SqlResult<Vec<i64>> {
@@ -1201,8 +1334,12 @@ mod tests {
         let assets = vec![
             mk(1, "Screenshot_2026.png", "png", "{}", 1080, 2400),
             mk(2, "截屏2026.png", "png", "{}", 800, 600),
-            mk(3, "IMG_0001.png", "png", "{}", 1920, 1080), // png 无 Make 大图 -> 截屏
+            mk(3, "IMG_0001.png", "png", "{}", 2000, 1500), // 大 PNG 设计图非屏幕尺寸 -> 不是截屏（旧规则误判）
             mk(4, "IMG_0002.png", "png", "{\"Make\":\"Canon\"}", 1920, 1080),
+            mk(8, "IMG_0006.png", "png", "{}", 1170, 2532), // 手机分辨率 PNG 无 Make -> 截屏
+            mk(9, "IMG_0007.png", "png", "{}", 1080, 2300), // 1080 宽、状态栏裁剪容差内 -> 截屏
+            mk(10, "Screenshot_1.jpg", "jpg", "{\"Make\":\"Canon\"}", 800, 600), // 命名强信号（JPG 也算）
+            mk(11, "IMG_0008.png", "png", "{}", 3000, 2000), // 导出大图 -> 不是截屏
             mk(5, "IMG_0003.jpg", "jpg", "{\"Lens\":\"front camera\"}", 100, 100),
             mk(6, "IMG_0004.jpg", "jpg", "{\"Mode\":\"portrait\"}", 100, 100),
             mk(7, "IMG_0005.jpg", "jpg", "{\"Make\":\"Canon\"}", 100, 100),
@@ -1219,7 +1356,10 @@ mod tests {
         };
         assert_eq!(
             rows,
+            // 按插入序（id 自增）：截屏命名/截屏命名/设计图/有Make/
+            // 手机分辨率/裁剪容差/Screenshot JPG/导出大图/自拍/人像/普通
             vec![
+                (1, 0, 0), (1, 0, 0), (0, 0, 0), (0, 0, 0),
                 (1, 0, 0), (1, 0, 0), (1, 0, 0), (0, 0, 0),
                 (0, 1, 0), (0, 0, 1), (0, 0, 0),
             ]
@@ -1239,6 +1379,82 @@ mod tests {
                 .unwrap();
             assert_eq!(n, 1, "missing index {}", idx);
         }
+    }
+
+    #[test]
+    fn screenshot_old_generated_column_migrates_and_corrections_persist() {
+        // 构造旧版库：is_screenshot 为旧宽松定义 + stats 索引 + 旧版本号
+        let dir = std::env::temp_dir().join(format!("picnest-test-db-{}-shotmig", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("library.db");
+        let _ = std::fs::remove_file(&path);
+        init_db(&path).unwrap();
+        {
+            let conn = connect_path(&path).unwrap();
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_assets_stats; \
+                 ALTER TABLE assets DROP COLUMN is_screenshot; \
+                 ALTER TABLE assets ADD COLUMN is_screenshot INTEGER GENERATED ALWAYS AS \
+                   (CASE WHEN kind='image' AND (format='png' AND width >= 720 AND height >= 720) THEN 1 ELSE 0 END) VIRTUAL; \
+                 CREATE INDEX idx_assets_stats ON assets(kind, size, format, width, height, is_screenshot, is_selfie, is_portrait) \
+                   WHERE deleted_at IS NULL AND hidden = 0; \
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        }
+        // 重新 init 走迁移：旧列被新定义替换
+        init_db(&path).unwrap();
+        let mut conn = connect_path(&path).unwrap();
+        let def: String = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='assets'", [], |r| r.get(0))
+            .unwrap();
+        assert!(!def.contains("width >= 720"), "旧定义应被替换: {}", def);
+        // 设计图不再入选、手机分辨率入选
+        let mut design = sample_asset(1);
+        design.path = "/photos/design.png".into();
+        design.filename = "design.png".into();
+        design.format = "png".into();
+        design.width = 2000;
+        design.height = 1500;
+        let mut phone = sample_asset(2);
+        phone.path = "/photos/IMG_1.png".into();
+        phone.filename = "IMG_1.png".into();
+        phone.format = "png".into();
+        phone.width = 1290;
+        phone.height = 2796;
+        let ids = insert_assets_batch(&mut conn, &[design, phone]).unwrap();
+        let member = |conn: &Connection, id: i64| -> i64 {
+            conn.query_row(
+                &format!("SELECT COUNT(*) FROM assets WHERE id = ?1 AND {}", screenshot_predicate_sql()),
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(member(&conn, ids[0]), 0, "设计图误判");
+        assert_eq!(member(&conn, ids[1]), 1, "手机截屏漏判");
+        // 纠正移出后重扫（同 path upsert）不回来；手动标记设计图入选
+        conn.execute(
+            "INSERT INTO screenshot_corrections (asset_id, action) VALUES (?1, 'exclude')",
+            params![ids[1]],
+        )
+        .unwrap();
+        assert_eq!(member(&conn, ids[1]), 0);
+        let mut phone2 = sample_asset(2);
+        phone2.path = "/photos/IMG_1.png".into();
+        phone2.filename = "IMG_1.png".into();
+        phone2.format = "png".into();
+        phone2.width = 1290;
+        phone2.height = 2796;
+        insert_assets_batch(&mut conn, &[phone2]).unwrap();
+        assert_eq!(member(&conn, ids[1]), 0, "重扫不应回加被移出的误判");
+        conn.execute(
+            "INSERT INTO screenshot_corrections (asset_id, action) VALUES (?1, 'include') \
+             ON CONFLICT(asset_id) DO UPDATE SET action = 'include'",
+            params![ids[0]],
+        )
+        .unwrap();
+        assert_eq!(member(&conn, ids[0]), 1, "手动标记应入选");
     }
 
     #[test]

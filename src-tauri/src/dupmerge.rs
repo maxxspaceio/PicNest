@@ -184,6 +184,12 @@ pub fn merge_duplicates_impl(
         )
         .map_err(|e| e.to_string())?;
         tx.execute(
+            "INSERT OR IGNORE INTO screenshot_corrections (asset_id, action) \
+             SELECT ?1, action FROM screenshot_corrections WHERE asset_id = ?2",
+            params![keep_id, other.id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
             "INSERT OR IGNORE INTO embeddings (asset_id, vec) \
              SELECT ?1, vec FROM embeddings WHERE asset_id = ?2",
             params![keep_id, other.id],

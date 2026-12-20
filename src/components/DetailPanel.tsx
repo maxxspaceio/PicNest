@@ -219,6 +219,17 @@ export default function DetailPanel({
           >
             {asset.is_pet ? `宠物${asset.pet_label ? ` · ${asset.pet_label}` : ""}（移出）` : "加入宠物"}
           </Button>
+          {asset.kind === "image" && (
+            <Button
+              size="sm"
+              variant={asset.is_screenshot ? "default" : "ghost"}
+              disabled={busy}
+              title={asset.is_screenshot ? "不是截屏？移出截屏集合（重扫不回加）" : "手动标记为截屏"}
+              onClick={() => mutate(() => api.setScreenshotMembership([asset.id], !asset.is_screenshot))}
+            >
+              {asset.is_screenshot ? "截屏（不是截屏，移出）" : "标记为截屏"}
+            </Button>
+          )}
           <Button
             size="sm"
             variant="outline"
