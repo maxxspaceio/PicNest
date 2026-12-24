@@ -60,8 +60,13 @@ import {
   type ThemeMode,
 } from "./lib/theme";
 import {
+  centerInWorkArea,
+  clampToWorkArea,
+  DEFAULT_WINDOW_HEIGHT,
+  DEFAULT_WINDOW_WIDTH,
   isPositionVisible,
   parseSidebarWidth,
+  pickWorkArea,
   parseWindowState,
   SIDEBAR_WIDTH_KEY,
   WINDOW_STATE_KEY,
@@ -557,26 +562,58 @@ export default function App() {
     let saveTimer: number | null = null;
     (async () => {
       try {
-        const { getCurrentWindow, availableMonitors } = await import("@tauri-apps/api/window");
+        const { getCurrentWindow, availableMonitors, currentMonitor } =
+          await import("@tauri-apps/api/window");
         const { LogicalPosition, LogicalSize } = await import("@tauri-apps/api/dpi");
         const win = getCurrentWindow();
         const saved = parseWindowState(localStorage.getItem(WINDOW_STATE_KEY));
-        if (saved && !cancelled) {
-          if (saved.maximized) {
-            await win.maximize().catch(() => {});
-          } else {
-            await win.setSize(new LogicalSize(saved.width, saved.height)).catch(() => {});
-            const monitors = await availableMonitors().catch(() => []);
-            const logicalMonitors = monitors.map((m) => ({
-              x: m.position.x / m.scaleFactor,
-              y: m.position.y / m.scaleFactor,
-              width: m.size.width / m.scaleFactor,
-              height: m.size.height / m.scaleFactor,
-            }));
-            if (isPositionVisible(saved.x, saved.y, logicalMonitors)) {
-              await win.setPosition(new LogicalPosition(saved.x, saved.y)).catch(() => {});
-            }
+        if (!cancelled && !(saved?.maximized)) {
+          // 工作区（扣除任务栏）钳制：默认尺寸/保存尺寸在高缩放下
+          // 可能超过工作区，底部被任务栏遮挡（LogoStudio 同类问题）。
+          // Monitor.workArea 为物理像素，除以 scaleFactor 转逻辑坐标。
+          const monitors = await availableMonitors().catch(() => []);
+          const logicalMonitors = monitors.map((m) => ({
+            x: m.position.x / m.scaleFactor,
+            y: m.position.y / m.scaleFactor,
+            width: m.size.width / m.scaleFactor,
+            height: m.size.height / m.scaleFactor,
+          }));
+          const workAreas = monitors.map((m) => ({
+            x: m.workArea.position.x / m.scaleFactor,
+            y: m.workArea.position.y / m.scaleFactor,
+            width: m.workArea.size.width / m.scaleFactor,
+            height: m.workArea.size.height / m.scaleFactor,
+          }));
+          const current = await currentMonitor().catch(() => null);
+          const primaryWorkArea = current
+            ? {
+                x: current.workArea.position.x / current.scaleFactor,
+                y: current.workArea.position.y / current.scaleFactor,
+                width: current.workArea.size.width / current.scaleFactor,
+                height: current.workArea.size.height / current.scaleFactor,
+              }
+            : workAreas[0];
+          let rect: { x: number; y: number; width: number; height: number } | null = null;
+          if (saved && isPositionVisible(saved.x, saved.y, logicalMonitors)) {
+            const wa = pickWorkArea(saved, workAreas);
+            rect = wa ? clampToWorkArea(saved, wa) : saved;
+          } else if (primaryWorkArea) {
+            // 首次启动（或旧位置已不在任何显示器上）：尺寸钳制进
+            // 当前显示器工作区并居中；tauri.conf 的 center:true 兜底。
+            rect = centerInWorkArea(
+              saved?.width ?? DEFAULT_WINDOW_WIDTH,
+              saved?.height ?? DEFAULT_WINDOW_HEIGHT,
+              primaryWorkArea,
+            );
+          } else if (saved) {
+            rect = saved;
           }
+          if (rect && !cancelled) {
+            await win.setSize(new LogicalSize(rect.width, rect.height)).catch(() => {});
+            await win.setPosition(new LogicalPosition(rect.x, rect.y)).catch(() => {});
+          }
+        } else if (saved?.maximized && !cancelled) {
+          await win.maximize().catch(() => {});
         }
         const scheduleSave = () => {
           if (saveTimer) window.clearTimeout(saveTimer);

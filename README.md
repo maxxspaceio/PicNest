@@ -5,7 +5,7 @@ Eagle 风格的开源照片 / 视频管理桌面应用：本地优先、不复�
 - **工作名**：PicNest 图巢（Pic=照片，Nest=归巢/收藏），主色 `#4F46E5`
 - **技术栈**：Tauri 2 + React + TypeScript + Tailwind（shadcn 风格手写组件）+ Rust 后端 + SQLite（WAL + FTS5）
 - **License**：MIT（见 `LICENSE`）
-- **版本**：0.1.0（MVP + V1 + V2 功能代码均已实现，见下）
+- **版本**：0.1.1（MVP + V1 + V2 功能代码均已实现，见下）
 
 ## 功能清单
 
