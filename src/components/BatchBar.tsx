@@ -113,33 +113,42 @@ export default function BatchBar({
 
   return (
     <>
-      <div className="absolute bottom-5 left-1/2 z-20 flex w-max max-w-[calc(100%-2rem)] -translate-x-1/2 items-center justify-center gap-1 rounded-full border border-black/[0.06] bg-white/85 py-1.5 pl-4 pr-2 shadow-[0_8px_32px_rgba(0,0,0,0.16)] backdrop-blur-xl [&>button]:shrink-0">
+      <div className="absolute bottom-5 left-1/2 z-20 flex w-max max-w-[calc(100%-2rem)] -translate-x-1/2 items-center justify-start gap-1 overflow-x-auto rounded-full border border-black/[0.06] bg-white/85 py-1.5 pl-4 pr-2 shadow-[0_8px_32px_rgba(0,0,0,0.16)] backdrop-blur-xl [&>button]:shrink-0">
         <span className="shrink-0 text-[13px] tabular-nums text-[#86868B]">已选 {count} 项</span>
         <button onClick={onClear} title="清除选择（Esc）" className="mr-1 shrink-0 rounded-full px-2 py-1 text-[13px] text-[#86868B] transition hover:bg-black/[0.05] hover:text-[#1D1D1F]">清除选择</button>
         <span className="mx-0.5 h-5 w-px shrink-0 bg-black/[0.08]" aria-hidden="true" />
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy}
-          title="将选中项全部设为收藏（可撤销）"
-          onClick={() =>
-            run(async () => {
-              const targetIds = [...ids];
-              const prior = fieldMap(
-                await snapshotAssetFields(snapshotDeps, targetIds, loadedMap(), ["favorite"]),
-                "favorite",
-              );
-              for (const id of targetIds) await api.setFavorite(id, true);
-              onUndoable?.(`已收藏 ${targetIds.length} 项`, async () => {
-                for (const [value, groupIds] of groupRestorePlan(restorePlan(targetIds, prior, true))) {
-                  for (const id of groupIds) await api.setFavorite(id, value);
-                }
-              });
-            })
-          }
-        >
-          收藏
-        </Button>
+        {(() => {
+          // 已加载选中项全部收藏时按钮为「取消收藏」（收藏视图全选场景），
+          // 混合/未收藏时统一收藏；均可撤销。
+          const known = (loadedItems ?? []).filter((a) => ids.includes(a.id));
+          const allFav = known.length > 0 && known.every((a) => a.favorite);
+          const target = !allFav;
+          return (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              title={target ? "将选中项全部设为收藏（可撤销）" : "取消选中项的收藏（可撤销）"}
+              onClick={() =>
+                run(async () => {
+                  const targetIds = [...ids];
+                  const prior = fieldMap(
+                    await snapshotAssetFields(snapshotDeps, targetIds, loadedMap(), ["favorite"]),
+                    "favorite",
+                  );
+                  for (const id of targetIds) await api.setFavorite(id, target);
+                  onUndoable?.(target ? `已收藏 ${targetIds.length} 项` : `已取消收藏 ${targetIds.length} 项`, async () => {
+                    for (const [value, groupIds] of groupRestorePlan(restorePlan(targetIds, prior, target))) {
+                      for (const id of groupIds) await api.setFavorite(id, value);
+                    }
+                  });
+                })
+              }
+            >
+              {target ? "收藏" : "取消收藏"}
+            </Button>
+          );
+        })()}
         <Button size="sm" variant="outline" onClick={() => setTagOpen(true)} disabled={busy}>
           打标签
         </Button>

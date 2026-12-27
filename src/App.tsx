@@ -756,10 +756,13 @@ export default function App() {
     try {
       const r = await api.importFolders(paths);
       await refreshAll();
-      // 导入后回顶部看新素材
+      // 导入后切到「全部」并回顶部，避免停留在收藏/相簿等视图误以为没导入
+      if (r.added > 0 && view.type !== "all") setView({ type: "all" });
       setScrollResetToken((t) => t + 1);
       await loadPage(0, false);
       if (r.errors.length > 0) setError(`导入部分失败：${r.errors.join("; ")}`);
+      else if (r.added === 0 && r.updated === 0)
+        showNotice(`没有新增素材：扫描 ${r.scanned} 项全部跳过（可能已导入过，或文件夹内无支持的图片/视频格式）`);
       else showNotice(`导入完成：新增 ${r.added} 项，更新 ${r.updated} 项，跳过 ${r.skipped} 项`);
     } catch (e) {
       setError(`导入失败：${String(e)}`);
@@ -802,7 +805,10 @@ export default function App() {
   };
 
   const [selectingAll, setSelectingAll] = useState(false);
+  const selectingAllRef = useRef(false);
   const selectAllCurrentView = useCallback(async () => {
+    if (selectingAllRef.current) return;
+    selectingAllRef.current = true;
     setSelectingAll(true);
     const seqAtStart = loadSeqRef.current.current;
     try {
@@ -813,6 +819,7 @@ export default function App() {
     } catch (e) {
       setError(`全选失败：${String(e)}`);
     } finally {
+      selectingAllRef.current = false;
       setSelectingAll(false);
     }
   }, [buildFilter]);
@@ -820,27 +827,27 @@ export default function App() {
   // Ctrl+A / Cmd+A 全选当前视图（输入框/弹窗/查看器内不拦截）
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
-        const scope = gridKeyScope({
-          target: e.target,
-          viewerOpen: viewerIndex !== null,
-          dialogOpen: !!document.querySelector('[role="dialog"]'),
-          menuOpen: !!menu,
-          viewType: view.type,
-          smartManageOpen: view.type === "smart" && view.folderId === -1,
-        });
-        if (e.key === "Escape" && scope === "grid" && selectedIds.size > 0 && !menu) {
+      const scope = gridKeyScope({
+        target: e.target,
+        viewerOpen: viewerIndex !== null,
+        dialogOpen: !!document.querySelector('[role="dialog"]'),
+        menuOpen: !!menu,
+        viewType: view.type,
+        smartManageOpen: view.type === "smart" && view.folderId === -1,
+      });
+      // Esc 清除选择（此前嵌在 Ctrl+A 条件内永不触发，属死代码）
+      if (e.key === "Escape" && scope === "grid" && selectedIds.size > 0 && !menu) {
         setSelectedIds(new Set());
         return;
       }
-      if (scope !== "grid") return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && scope === "grid") {
         e.preventDefault();
         void selectAllCurrentView();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectAllCurrentView, view, viewerIndex, menu]);
+  }, [selectAllCurrentView, view, viewerIndex, menu, selectedIds]);
 
   // 键盘体系：方向键焦点、空格/Enter 查看、F 收藏、Delete 删除、1-5 评分、
   // Ctrl+F 搜索、? 快捷键表、Ctrl+Z 撤销。输入框/查看器打开时不拦截。
@@ -858,8 +865,15 @@ export default function App() {
       if (scope === "ignore") return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
+        // 人物/设置等无页眉视图里搜索框未挂载：先切回「全部」再聚焦，
+        // 避免 Ctrl+F 被拦截成无操作。
+        if (!searchInputRef.current) {
+          setView({ type: "all" });
+          window.setTimeout(() => { searchInputRef.current?.focus(); searchInputRef.current?.select(); }, 60);
+        } else {
+          searchInputRef.current.focus();
+          searchInputRef.current.select();
+        }
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
@@ -914,21 +928,24 @@ export default function App() {
           if (k === "f" && focused) {
             if (selectedIds.size > 1) {
               const ids = [...selectedIds];
+              // 选中集已全部收藏时 F 为取消收藏，混合时统一收藏
+              const known = list.filter((a) => selectedIds.has(a.id));
+              const target = !(known.length > 0 && known.every((a) => a.favorite));
               void (async () => {
                 try {
                   const prior = fieldMap(
                     await snapshotAssetFields(snapshotDeps, ids, new Map(list.map((a) => [a.id, a])), ["favorite"]),
                     "favorite",
                   );
-                  for (const id of ids) await api.setFavorite(id, true);
+                  for (const id of ids) await api.setFavorite(id, target);
                   await refreshGrid();
-                  pushUndo(`已收藏 ${ids.length} 项`, async () => {
-                    for (const { id, value } of restorePlan(ids, prior, true)) {
+                  pushUndo(target ? `已收藏 ${ids.length} 项` : `已取消收藏 ${ids.length} 项`, async () => {
+                    for (const { id, value } of restorePlan(ids, prior, target)) {
                       await api.setFavorite(id, value);
                     }
                     await refreshGrid();
                   });
-                } catch (err) { setError(`收藏失败：${String(err)}`); }
+                } catch (err) { setError(`收藏操作失败：${String(err)}`); }
               })();
             } else {
               const wasFav = focused.favorite;
@@ -1166,7 +1183,7 @@ export default function App() {
         { label: "打开", disabled: multi, shortcut: "Enter", onClick: () => openViewer(asset) },
         { label: "信息", disabled: multi, onClick: () => void openDetail(asset) },
         {
-          label: multi ? `收藏全部${suffix}` : asset.favorite ? "取消收藏" : "收藏",
+          label: multi ? (itemsRef.current.filter((a) => ids.includes(a.id)).every((a) => a.favorite) ? `取消收藏全部${suffix}` : `收藏全部${suffix}`) : asset.favorite ? "取消收藏" : "收藏",
           shortcut: "F",
           onClick: async () => {
             try {
@@ -1175,10 +1192,12 @@ export default function App() {
                   await snapshotAssetFields(snapshotDeps, ids, new Map(itemsRef.current.map((a) => [a.id, a])), ["favorite"]),
                   "favorite",
                 );
-                for (const id of ids) await api.setFavorite(id, true);
+                const knownFav = itemsRef.current.filter((a) => ids.includes(a.id));
+                const targetFav = !(knownFav.length > 0 && knownFav.every((a) => a.favorite));
+                for (const id of ids) await api.setFavorite(id, targetFav);
                 await refreshGrid();
-                pushUndo(`已收藏 ${ids.length} 项`, async () => {
-                  for (const { id: fid, value } of restorePlan(ids, prior, true)) {
+                pushUndo(targetFav ? `已收藏 ${ids.length} 项` : `已取消收藏 ${ids.length} 项`, async () => {
+                  for (const { id: fid, value } of restorePlan(ids, prior, targetFav)) {
                     await api.setFavorite(fid, value);
                   }
                   await refreshGrid();
@@ -1276,9 +1295,10 @@ export default function App() {
         {
           label: multi ? "复制路径（全部）" : "复制路径",
           onClick: async () => {
-            const paths = multi ? await api.getAssetPaths(ids) : [asset.path];
             try {
+              const paths = multi ? await api.getAssetPaths(ids) : [asset.path];
               await navigator.clipboard.writeText(paths.join("\n"));
+              showNotice(multi ? `已复制 ${paths.length} 条路径` : "已复制路径");
             } catch (err) {
               setError(`复制路径失败：${String(err)}`);
             }
