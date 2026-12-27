@@ -55,6 +55,9 @@ export default function Slideshow({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "SELECT" || tag === "INPUT" || tag === "TEXTAREA") return;
+      if (e.key === " " && (tag === "BUTTON" || tag === "A")) return;
       if (e.key === "Escape") { e.preventDefault(); onClose(); }
       else if (e.key === " ") { e.preventDefault(); setPlaying((p) => !p); }
       else if (e.key === "ArrowRight") { e.preventDefault(); go(1); }
@@ -68,7 +71,7 @@ export default function Slideshow({
   const cover = thumbUrl(asset, true);
 
   return (
-    <div className={`fixed inset-0 z-[60] flex flex-col bg-black text-white ${chromeVisible ? "" : "cursor-none"}`} role="dialog" aria-label="幻灯片" onMouseMove={pokeChrome}>
+    <div className={`fixed inset-0 z-[60] flex flex-col bg-black text-white ${chromeVisible ? "" : "cursor-none"}`} role="dialog" aria-modal="true" aria-label="幻灯片" onMouseMove={pokeChrome}>
       <style>{`@keyframes picnest-fade { from { opacity: 0; } to { opacity: 1; } }`}</style>
       <div className="relative min-h-0 flex-1" onClick={() => setPlaying((p) => !p)}>
         {asset.kind === "video" && videoPlaying ? (
@@ -131,7 +134,7 @@ export default function Slideshow({
             {[2, 3, 5, 8, 12].map((s) => <option key={s} value={s}>{s} 秒</option>)}
           </select>
         </label>
-        <button type="button" onClick={() => go(-1)} aria-label="上一张" className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 transition hover:bg-white/20">‹</button>
+        <button type="button" onClick={() => go(-1)} aria-label="上一张" title="上一张（←）" className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 transition hover:bg-white/20">‹</button>
         <button
           type="button"
           onClick={() => { if (ended) { setIndex(0); setEnded(false); setPlaying(true); } else setPlaying((p) => !p); }}
@@ -140,8 +143,8 @@ export default function Slideshow({
         >
           {ended ? "重新播放" : playing ? "暂停" : "继续"}
         </button>
-        <button type="button" onClick={() => go(1)} aria-label="下一张" className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 transition hover:bg-white/20">›</button>
-        <button type="button" onClick={onClose} aria-label="退出幻灯片" className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 transition hover:bg-white/20">
+        <button type="button" onClick={() => go(1)} aria-label="下一张" title="下一张（→）" className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 transition hover:bg-white/20">›</button>
+        <button type="button" onClick={onClose} aria-label="退出幻灯片" title="退出（Esc）" className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 transition hover:bg-white/20">
           <IconX size={15} />
         </button>
       </div>

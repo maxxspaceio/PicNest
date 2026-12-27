@@ -2322,6 +2322,7 @@ export default function App() {
                     setSlideshow({ assets: loaded, index: 0 });
                   } else {
                     const res = await api.listAssets({ ids, limit: Math.min(ids.length, 1000), sort: "taken_at_asc" });
+                    if (ids.length > 1000) showNotice(`选中 ${ids.length.toLocaleString()} 项，幻灯片仅播放前 1000 项`);
                     if (res.items.length > 0) setSlideshow({ assets: res.items, index: 0 });
                     else setError("选中项无法加载，幻灯片未启动");
                   }
@@ -2590,9 +2591,13 @@ export default function App() {
             const r = await api.batchDelete([viewerDeleteTarget.id]);
             if (r.errors.length > 0) setError(`删除部分失败：${r.errors.join("; ")}`);
             const deletedId = viewerDeleteTarget.id;
+            // 删除后停留在下一张（末尾则上一张），连续清理不用反复进查看器
+            const curIdx = itemsRef.current.findIndex((a) => a.id === deletedId);
+            const nextId = itemsRef.current[curIdx + 1]?.id ?? itemsRef.current[curIdx - 1]?.id;
             setViewerDeleteTarget(null);
-            setViewerIndex(null);
             await refreshGrid();
+            const nextIdx = nextId != null ? itemsRef.current.findIndex((a) => a.id === nextId) : -1;
+            setViewerIndex(nextIdx >= 0 ? nextIdx : null);
             pushUndo("已移入最近删除", async () => {
               await api.restoreDeleted([deletedId]);
               await refreshGrid();

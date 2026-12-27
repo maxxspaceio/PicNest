@@ -225,6 +225,9 @@ export default function Viewer({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (isEditableTarget(e.target)) return;
+      // 焦点在按钮上时空格/回车归按钮，不劫持为播放/导航
+      const tag = (e.target as HTMLElement)?.tagName;
+      if ((e.key === " " || e.key === "Enter") && (tag === "BUTTON" || tag === "A")) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === "Escape") {
         // 分层：模态弹窗（编辑/确认等）自己处理；信息面板开着先关面板；否则退出预览。
@@ -330,7 +333,7 @@ export default function Viewer({
   const filmItems = items.slice(filmStart, index + 31);
 
   return (
-    <div className="fixed inset-0 z-40 flex flex-col bg-black/95 text-white backdrop-blur-xl" role="dialog" aria-label="查看器">
+    <div className="fixed inset-0 z-40 flex flex-col bg-black/95 text-white backdrop-blur-xl" role="dialog" aria-modal="true" aria-label="查看器">
       {/* 顶栏 */}
       <div className="flex items-center gap-3 px-5 py-3">
         <div className="min-w-0 flex-1">
@@ -339,6 +342,7 @@ export default function Viewer({
             {viewerGlobalIndex(windowStart, index) + 1} / {total.toLocaleString()}
             {asset.taken_at ? ` · ${formatDate(asset.taken_at)}` : ""}
             {asset.width > 0 ? ` · ${asset.width}×${asset.height}` : ""}
+            {asset.rating > 0 ? ` · ${asset.rating} 星` : ""}
           </p>
         </div>
         <button
@@ -429,7 +433,7 @@ export default function Viewer({
                 </button>
                 <button
                   type="button"
-                  onClick={() => void api.openInFolder(asset.id)}
+                  onClick={async () => { try { const ok = await api.openInFolder(asset.id); if (!ok) onError("打开所在文件夹失败（文件可能已离线）"); } catch (e) { onError(`打开所在文件夹失败：${String(e)}`); } }}
                   className="h-8 rounded-full bg-white/10 px-4 text-[13px] transition hover:bg-white/20"
                 >
                   在资源管理器中显示
