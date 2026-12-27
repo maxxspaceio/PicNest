@@ -116,6 +116,10 @@ export default function SmartFoldersView({
     if (kind) rules.kind = kind;
     if (dateFrom) rules.date_from = dateFrom;
     if (dateTo) rules.date_to = dateTo;
+    if (dateFrom && dateTo && dateFrom > dateTo) {
+      onError("拍摄日期范围倒置：「从」不能晚于「到」，请调整后再保存。");
+      return;
+    }
     if (Object.keys(rules).length === 0) {
       onError("请至少设置一条规则（标签 / AI 标签 / 收藏 / 评分 / 类型 / 日期）。");
       return;
@@ -165,20 +169,20 @@ export default function SmartFoldersView({
         {folders.map((f) => {
           const rules = parseRules(f.rules);
           return (
-            <div key={f.id} className="group cursor-pointer rounded-[10px] bg-white p-4 transition duration-150 hover:shadow-[0_4px_20px_rgba(0,0,0,0.08)]" onClick={() => onOpen(f)}>
+            <div key={f.id} role="button" tabIndex={0} aria-label={`打开智能文件夹 ${f.name}`} className="group cursor-pointer rounded-[10px] bg-white p-4 transition duration-150 hover:shadow-[0_4px_20px_rgba(0,0,0,0.08)]" onClick={() => onOpen(f)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(f); } }}>
               <div className="flex items-start justify-between gap-2">
                 <p className="flex min-w-0 items-center gap-2 text-[15px] font-medium tracking-tight"><span className="shrink-0 text-[#86868B]"><IconFolder size={17} /></span><span className="truncate" title={f.name}>{f.name}</span></p>
                 <span className="flex shrink-0 gap-1">
                   <button
                     type="button"
-                    className="rounded-full px-2 py-0.5 text-xs text-[#86868B] opacity-0 transition hover:text-[#007AFF] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+                    className="rounded-full px-2 py-0.5 text-xs text-[#86868B] opacity-40 transition hover:text-[#007AFF] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
                     onClick={(e) => { e.stopPropagation(); openEdit(f); }}
                   >
                     编辑
                   </button>
                   <button
                     type="button"
-                    className="rounded-full px-2 py-0.5 text-xs text-[#86868B] opacity-0 transition hover:text-[#FF3B30] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+                    className="rounded-full px-2 py-0.5 text-xs text-[#86868B] opacity-40 transition hover:text-[#FF3B30] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
                     onClick={(e) => { e.stopPropagation(); setDeleteTarget(f); }}
                   >
                     删除
@@ -293,7 +297,7 @@ export default function SmartFoldersView({
         </div>
         <div className="mt-4 flex justify-end gap-2">
           <Button variant="outline" onClick={() => setCreateOpen(false)}>取消</Button>
-          <Button disabled={!name.trim() || busy} onClick={create}>
+          <Button disabled={!name.trim() || busy} title={!name.trim() ? "先输入名称" : undefined} onClick={create}>
             {busy ? '处理中…' : editing ? '保存' : '创建'}
           </Button>
         </div>

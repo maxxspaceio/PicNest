@@ -31,6 +31,8 @@ export default function PersonsView({
   const [mergeSugg, setMergeSugg] = useState<PersonSuggestion | null>(null);
   const [coverTarget, setCoverTarget] = useState<Person | null>(null);
   const [coverAssets, setCoverAssets] = useState<Asset[]>([]);
+  const [faceReady, setFaceReady] = useState<boolean | null>(null);
+  useEffect(() => { api.getAiStatus().then((a) => setFaceReady(a.face_available)).catch(() => {}); }, []);
 
   const load = async (silent = false) => {
     if (!silent) setLoading(true);
@@ -104,25 +106,31 @@ export default function PersonsView({
       <div className="flex h-full flex-col items-center justify-center gap-3 bg-white p-6 text-center text-[#86868B]">
         <p className="text-[15px] font-medium text-[#1D1D1F]">还没有人物分组</p>
         <p className="text-xs">
-          先在「设置」中下载人脸模型，再运行人脸检测；检测后会自动聚类为“人物 1 / 2 / 3”，你再改名。
+          {faceReady
+            ? "人脸模型已就绪。运行人脸检测后会自动聚类为“人物 1 / 2 / 3”，你再改名；若仍为空，可能是照片中没有可识别的人脸。"
+            : "先在「设置」中下载人脸模型，再运行人脸检测；检测后会自动聚类为“人物 1 / 2 / 3”，你再改名。"}
         </p>
         <div className="flex gap-2">
-        {onOpenSettings && <Button size="sm" onClick={onOpenSettings}>去设置下载人脸模型</Button>}
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={async () => {
-            try {
-              const r = await api.detectFaces(null);
-              if (!r.used_model) onError("人脸模型未下载：请先在设置页下载模型，或跳过人脸识别。");
-              await load(true);
-            } catch (e) {
-              onError(`人脸检测失败：${String(e)}`);
-            }
-          }}
-        >
-          运行人脸检测
-        </Button>
+        {faceReady ? (
+          <Button
+            size="sm"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                const r = await api.detectFaces(null);
+                if (!r.used_model) onError("人脸模型未下载：请先在设置页下载模型，或跳过人脸识别。");
+                await load(true);
+              } catch (e) {
+                onError(`人脸检测失败：${String(e)}`);
+              } finally { setBusy(false); }
+            }}
+          >
+            {busy ? "检测中…" : "运行人脸检测"}
+          </Button>
+        ) : (
+          onOpenSettings && <Button size="sm" onClick={onOpenSettings}>去设置下载人脸模型</Button>
+        )}
         </div>
       </div>
     );
@@ -191,10 +199,10 @@ export default function PersonsView({
                 </div>
                 <div className="pt-2.5">
                   <p className="truncate text-[13px] font-medium" title={p.name}>{p.name}</p>
-                  <p className="text-xs tabular-nums text-[#86868B]">{p.face_count} 张</p>
+                  <p className="text-xs tabular-nums text-[#86868B]">{p.face_count} 张人脸</p>
                 </div>
               </button>
-              <div className="flex flex-wrap justify-center gap-0.5 pt-1 opacity-0 [&>button]:px-2 transition duration-150 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100">
+              <div className="flex flex-wrap justify-center gap-0.5 pt-1 opacity-40 [&>button]:px-2 transition duration-150 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100">
                 <Button
                   size="sm"
                   variant="ghost"
@@ -208,6 +216,8 @@ export default function PersonsView({
                 <Button
                   size="sm"
                   variant="ghost"
+                  disabled={persons.length < 2}
+                  title={persons.length < 2 ? "只有一位人物，无可合并对象" : undefined}
                   onClick={() => {
                     setMergeSource(p);
                     setMergeTargetId("");
@@ -235,12 +245,14 @@ export default function PersonsView({
         })}
       </div>
 
-      <Dialog open={renameTarget !== null} onClose={() => setRenameTarget(null)} title="重命名人物" closable={!busy}>
+      <Dialog open={renameTarget !== null} onClose={() => setRenameTarget(null)} title="重命名人物" closable={!busy} onEnter={() => { if (newName.trim() && !busy) document.getElementById("person-rename-save")?.click(); }}>
         <Input className="w-full" value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="人物姓名" />
         <div className="mt-4 flex justify-end gap-2">
           <Button variant="outline" onClick={() => setRenameTarget(null)}>取消</Button>
           <Button
+            id="person-rename-save"
             disabled={!newName.trim() || busy}
+            title={!newName.trim() ? "先输入姓名" : undefined}
             onClick={async () => {
               if (!renameTarget) return;
               setBusy(true);

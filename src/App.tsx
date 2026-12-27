@@ -114,7 +114,7 @@ type View =
   | { type: "collection"; key: string; name: string }
   | { type: "places" }
   | { type: "memories" }
-  | { type: "asset_ids"; ids: number[]; name: string }
+  | { type: "asset_ids"; ids: number[]; name: string; returnTo?: "places" | "memories" }
   | { type: "recently_deleted" };
 
 const PAGE_LIMIT = 200;
@@ -132,6 +132,7 @@ export default function App() {
   const [deleteAlbumTarget, setDeleteAlbumTarget] = useState<Album | null>(null);
   const [renameAlbumTarget, setRenameAlbumTarget] = useState<Album | null>(null);
   const [renameAlbumName, setRenameAlbumName] = useState("");
+  const [renameBusy, setRenameBusy] = useState(false);
   const [folders, setFolders] = useState<string[]>([]);
   const [places, setPlaces] = useState<Place[]>([]);
   const [persons, setPersons] = useState<Person[]>([]);
@@ -1793,6 +1794,10 @@ export default function App() {
                 </button>
               ))}
             </div>
+            <button type="button" onClick={() => setShowShortcuts(true)} className="mt-2 flex h-8 items-center gap-2 rounded-lg px-2.5 text-[13px] text-[#86868B] transition duration-150 hover:bg-black/[0.04] hover:text-[#1D1D1F]" title="查看键盘快捷键（?）">
+              <span aria-hidden="true" className="flex h-4 w-4 items-center justify-center rounded border border-black/20 text-[11px] font-semibold">?</span>
+              <span>键盘快捷键</span>
+            </button>
           </div>
         </aside>
 
@@ -1801,6 +1806,11 @@ export default function App() {
           {view.type !== "settings" && view.type !== "duplicates" && view.type !== "persons" && view.type !== "recently_deleted" && view.type !== "places" && view.type !== "memories" && !(view.type === "smart" && view.folderId === -1) && (
             <header className="relative z-20 border-b border-black/[0.08] bg-white/80 px-5 pb-3 pt-4 backdrop-blur-xl">
               <div className="flex items-center gap-3">
+                {view.type === "asset_ids" && view.returnTo && (
+                  <button type="button" onClick={() => setView({ type: view.returnTo! })} className="shrink-0 rounded-full bg-black/[0.05] px-3 py-1.5 text-[13px] text-[#007AFF] transition hover:bg-black/[0.08]" title={view.returnTo === "places" ? "返回地点列表" : "返回回忆列表"}>
+                    ‹ {view.returnTo === "places" ? "地点" : "回忆"}
+                  </button>
+                )}
                 <div className="min-w-0 shrink">
                   {/^(标签|智能文件夹|AI 标签|相簿)：/.test(viewTitle()) && (
                     <p className="text-[11px] leading-3 text-[#86868B]">{viewTitle().split("：")[0]}</p>
@@ -2168,9 +2178,9 @@ export default function App() {
               ) : view.type === "persons" ? (
                 <PersonsView onOpenPerson={(id, name) => setView({ type: "person", personId: id, personName: name })} onError={onError} onOpenSettings={() => setView({ type: "settings" })} onChanged={() => void refreshAll()} />
               ) : view.type === "places" ? (
-                <PlacesView onOpenPlace={(p) => setView({ type: "asset_ids", ids: p.asset_ids, name: p.name })} onError={onError} />
+                <PlacesView onOpenPlace={(p) => { setQuery(""); setChips([]); setView({ type: "asset_ids", ids: p.asset_ids, name: p.name, returnTo: "places" }); }} onError={onError} />
               ) : view.type === "memories" ? (
-                <MemoriesView onOpenMemory={(m) => setView({ type: "asset_ids", ids: m.asset_ids, name: m.title })} onError={onError} onChanged={() => void refreshAll()} />
+                <MemoriesView onOpenMemory={(m) => { setQuery(""); setChips([]); setView({ type: "asset_ids", ids: m.asset_ids, name: m.title, returnTo: "memories" }); }} onError={onError} onChanged={() => void refreshAll()} />
               ) : loading && items.length === 0 ? (
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : stats !== null && stats.total === 0 && view.type === "all" && !query && chips.length === 0 ? (
@@ -2517,22 +2527,25 @@ export default function App() {
           } catch (err) { setError(`移动失败：${String(err)}`); }
         }}
       />
-      <Dialog open={menuRename !== null} onClose={() => setMenuRename(null)} title="重命名">
+      <Dialog open={menuRename !== null} onClose={() => setMenuRename(null)} title="重命名" closable={!renameBusy} onEnter={() => { if (menuRenamePattern.trim() && !renameBusy) document.getElementById("menu-rename-confirm")?.click(); }}>
         <p className="mb-2 text-[13px] text-[#86868B]">
           将重命名选中的 {menuRename?.ids.length} 个真实文件。占位符：{"{n}"} 序号、{"{name}"} 原名、{"{date}"} 拍摄日期。
         </p>
         <Input className="w-full" value={menuRenamePattern} onChange={(e) => setMenuRenamePattern(e.target.value)} placeholder="{date}_{name}_{n}" />
         <div className="mt-4 flex justify-end gap-2">
-          <Button variant="outline" onClick={() => setMenuRename(null)}>取消</Button>
-          <Button disabled={!menuRenamePattern.trim()} onClick={async () => {
-            if (!menuRename) return;
+          <Button variant="outline" disabled={renameBusy} onClick={() => setMenuRename(null)}>取消</Button>
+          <Button id="menu-rename-confirm" disabled={!menuRenamePattern.trim() || renameBusy} title={!menuRenamePattern.trim() ? "先输入命名规则" : undefined} onClick={async () => {
+            if (!menuRename || renameBusy) return;
+            setRenameBusy(true);
             try {
+              const total = menuRename.ids.length;
               const r = await api.batchRename(menuRename.ids, menuRenamePattern);
               if (r.errors.length > 0) setError(`重命名部分失败：${r.errors.join("; ")}`);
+              else showNotice(`已重命名 ${total} 项`);
               setMenuRename(null);
               await refreshGrid();
-            } catch (err) { setError(`重命名失败：${String(err)}`); }
-          }}>确认重命名</Button>
+            } catch (err) { setError(`重命名失败：${String(err)}`); } finally { setRenameBusy(false); }
+          }}>{renameBusy ? "重命名中…" : "确认重命名"}</Button>
         </div>
       </Dialog>
       <ConfirmDialog
@@ -2646,12 +2659,14 @@ export default function App() {
           } catch (err) { setError(`删除相簿失败：${String(err)}`); }
         }}
       />
-      <Dialog open={renameAlbumTarget !== null} onClose={() => setRenameAlbumTarget(null)} title="重命名相簿">
+      <Dialog open={renameAlbumTarget !== null} onClose={() => setRenameAlbumTarget(null)} title="重命名相簿" closable={!renameBusy} onEnter={() => { if (renameAlbumName.trim() && !renameBusy) document.getElementById("album-rename-save")?.click(); }}>
         <Input className="w-full" value={renameAlbumName} onChange={(e) => setRenameAlbumName(e.target.value)} placeholder="相簿名称" />
         <div className="mt-4 flex justify-end gap-2">
-          <Button variant="outline" onClick={() => setRenameAlbumTarget(null)}>取消</Button>
-          <Button disabled={!renameAlbumName.trim()} onClick={async () => {
-            if (!renameAlbumTarget) return;
+          <Button variant="outline" disabled={renameBusy} onClick={() => setRenameAlbumTarget(null)}>取消</Button>
+          <Button id="album-rename-save" disabled={!renameAlbumName.trim() || renameBusy} title={!renameAlbumName.trim() ? "先输入相簿名称" : undefined} onClick={async () => {
+            if (!renameAlbumTarget || renameBusy) return;
+            if (albums.some((a) => a.id !== renameAlbumTarget.id && a.name === renameAlbumName.trim())) { setError("已有同名相簿，请换个名称，避免分不清。"); return; }
+            setRenameBusy(true);
             try {
               await api.renameAlbum(renameAlbumTarget.id, renameAlbumName.trim());
               if (view.type === "album" && view.albumId === renameAlbumTarget.id) {
@@ -2659,8 +2674,8 @@ export default function App() {
               }
               setRenameAlbumTarget(null);
               await refreshAll();
-            } catch (err) { setError(`重命名相簿失败：${String(err)}`); }
-          }}>保存</Button>
+            } catch (err) { setError(`重命名相簿失败：${String(err)}`); } finally { setRenameBusy(false); }
+          }}>{renameBusy ? "保存中…" : "保存"}</Button>
         </div>
       </Dialog>
       <ConfirmDialog
