@@ -71,14 +71,17 @@ export default function RecentlyDeletedView({
     });
   };
 
+  const selectingAllRef = useRef(false);
   const selectAll = useCallback(async () => {
+    if (busy || selectingAllRef.current) return;
+    selectingAllRef.current = true;
     try {
       const ids = await api.listAssetIds({ deleted_only: true });
       setSelectedIds(new Set(ids));
     } catch (e) {
       onError(`全选失败：${String(e)}`);
-    }
-  }, [onError]);
+    } finally { selectingAllRef.current = false; }
+  }, [onError, busy]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

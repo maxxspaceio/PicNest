@@ -34,6 +34,7 @@ export default function DetailPanel({
 }) {
   const [busy, setBusy] = useState(false);
   const [xmpOpen, setXmpOpen] = useState(false);
+  const [xmpDone, setXmpDone] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [restoreOpen, setRestoreOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -561,7 +562,7 @@ export default function DetailPanel({
           disabled={busy}
           onClick={() => setXmpOpen(true)}
         >
-          写回 XMP sidecar
+          {xmpDone ? "已写回 XMP ✓" : "写回 XMP sidecar"}
         </Button>
         <ConfirmDialog
           open={xmpOpen}
@@ -575,6 +576,7 @@ export default function DetailPanel({
             try {
               const r = await api.writeXmp([asset.id]);
               if (r.errors.length > 0) onError(`写 XMP 部分失败：${r.errors.join("; ")}`);
+              else setXmpDone(true);
               setXmpOpen(false);
             } catch (e) {
               onError(`写 XMP 失败：${String(e)}`);

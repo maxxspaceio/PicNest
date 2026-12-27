@@ -158,9 +158,11 @@ export default function App() {
   const [semanticHidden, setSemanticHidden] = useState(0);
   useEffect(() => { setSemanticAll(false); }, [query]);
   const [listening, setListening] = useState(false);
+  const voiceRecRef = useRef<{ stop: () => void } | null>(null);
 
   // 语音搜索：WebView 语音识别（webkitSpeechRecognition），不可用时明确提示
   const startVoiceSearch = () => {
+    if (listening) { voiceRecRef.current?.stop(); return; }
     const w = window as unknown as Record<string, unknown>;
     const Ctor = (w.SpeechRecognition ?? w.webkitSpeechRecognition) as
       | (new () => {
@@ -171,6 +173,7 @@ export default function App() {
           onerror: ((e: { error?: string }) => void) | null;
           onend: (() => void) | null;
           start: () => void;
+          stop: () => void;
         })
       | undefined;
     if (!Ctor) {
@@ -193,7 +196,8 @@ export default function App() {
         setListening(false);
         setError(`语音识别失败${e.error ? `（${e.error}）` : ""}，请打字搜索或用 Windows 语音输入（Win+H）。`);
       };
-      rec.onend = () => setListening(false);
+      rec.onend = () => { setListening(false); voiceRecRef.current = null; };
+      voiceRecRef.current = rec;
       setListening(true);
       rec.start();
     } catch (err) {
@@ -1602,6 +1606,7 @@ export default function App() {
               onKeyDown={async (e) => {
                 if (e.key === "Enter" && newTagName.trim()) {
                   try {
+                    if (tags.some((t) => t.name === newTagName.trim())) { showNotice(`已有标签「${newTagName.trim()}」，直接使用即可`); setNewTagName(""); return; }
                     await api.createTag(newTagName.trim(), TAG_COLORS[tags.length % TAG_COLORS.length]);
                     setNewTagName("");
                     await refreshAll();
@@ -1614,7 +1619,8 @@ export default function App() {
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[#007AFF] transition hover:bg-black/[0.05] disabled:opacity-30"
               onClick={async () => {
                 try {
-                  await api.createTag(newTagName.trim(), TAG_COLORS[tags.length % TAG_COLORS.length]);
+                  if (tags.some((t) => t.name === newTagName.trim())) { showNotice(`已有标签「${newTagName.trim()}」，直接使用即可`); setNewTagName(""); return; }
+                    await api.createTag(newTagName.trim(), TAG_COLORS[tags.length % TAG_COLORS.length]);
                   setNewTagName("");
                   await refreshAll();
                 } catch (err) { setError(`创建标签失败：${String(err)}`); }
@@ -1708,6 +1714,7 @@ export default function App() {
               onKeyDown={async (e) => {
                 if (e.key === "Enter" && newAlbumName.trim()) {
                   try {
+                    if (albums.some((a) => a.name === newAlbumName.trim())) { setError("已有同名相簿，请换个名称，避免分不清。"); return; }
                     const album = await api.createAlbum(newAlbumName.trim());
                     setNewAlbumName("");
                     await refreshAll();
@@ -1721,7 +1728,8 @@ export default function App() {
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[#007AFF] transition hover:bg-black/[0.05] disabled:opacity-30"
               onClick={async () => {
                 try {
-                  const album = await api.createAlbum(newAlbumName.trim());
+                  if (albums.some((a) => a.name === newAlbumName.trim())) { setError("已有同名相簿，请换个名称，避免分不清。"); return; }
+                    const album = await api.createAlbum(newAlbumName.trim());
                   setNewAlbumName("");
                   await refreshAll();
                   setView({ type: "album", albumId: album.id, name: album.name });
@@ -1917,8 +1925,9 @@ export default function App() {
                   <button
                     type="button"
                     onClick={startVoiceSearch}
-                    title={listening ? "正在聆听…" : "语音搜索（说出描述，如「银行卡」）"}
-                    aria-label="语音搜索"
+                    title={listening ? "正在聆听…点击停止" : "语音搜索（说出描述，如「银行卡」）"}
+                    aria-label={listening ? "停止语音搜索" : "语音搜索"}
+                    aria-pressed={listening}
                     className={`absolute right-1.5 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-full transition ${listening ? "bg-[#FF3B30] text-white" : "text-[#86868B] hover:bg-black/[0.06] hover:text-[#1D1D1F]"}`}
                   >
                     <IconMic size={14} />
@@ -2322,6 +2331,7 @@ export default function App() {
               albums={albums}
               albumContext={view.type === "album" ? { albumId: view.albumId, albumName: view.name } : null}
               onUndoable={pushUndo}
+              onNotice={showNotice}
               hiddenContext={view.type === "collection" && view.key === "hidden"}
               petsContext={view.type === "collection" && view.key === "pets"}
               screenshotsContext={view.type === "collection" && view.key === "screenshots"}

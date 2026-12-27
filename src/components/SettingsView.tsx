@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { api, formatSize, loadAiLabels, saveAiLabelsLocal, type AiStatus, type IndexQueueStatus, type LibraryStats, type OcrStatus, type SemanticStatus, type TaskProgress } from "../lib/api";
+import { api, formatSize, DEFAULT_AI_LABELS, loadAiLabels, saveAiLabelsLocal, type AiStatus, type IndexQueueStatus, type LibraryStats, type OcrStatus, type SemanticStatus, type TaskProgress } from "../lib/api";
 import { Badge, Button, ConfirmDialog, Input, Spinner } from "./ui";
 
 export default function SettingsView({ onError, onChanged }: { onError: (msg: string) => void; onChanged?: () => void }) {
@@ -20,6 +20,7 @@ export default function SettingsView({ onError, onChanged }: { onError: (msg: st
   const [clearSemanticOpen, setClearSemanticOpen] = useState(false);
   const [queue, setQueue] = useState<IndexQueueStatus | null>(null);
   const [backupMsg, setBackupMsg] = useState<string | null>(null);
+  const [backupBusy, setBackupBusy] = useState<string | null>(null);
   const [tasks, setTasks] = useState<TaskProgress[]>([]);
 
   useEffect(() => {
@@ -317,8 +318,8 @@ export default function SettingsView({ onError, onChanged }: { onError: (msg: st
             <Button
               size="sm"
               variant="outline"
-              disabled={busy || !ocr?.model_available}
-              title={ocr?.model_available ? "" : "需先下载 OCR 模型"}
+              disabled={busy || !ocr?.model_available || !!taskOf("ocr")}
+              title={taskOf("ocr") ? "OCR 索引运行中" : ocr?.model_available ? undefined : "需先下载 OCR 模型"}
               onClick={async () => {
                 setBusy(true);
                 setOcrMsg(null);
@@ -335,7 +336,7 @@ export default function SettingsView({ onError, onChanged }: { onError: (msg: st
             >
               {taskOf("ocr") ? "OCR 索引运行中…" : "运行 OCR 索引"}
             </Button>
-            <Button size="sm" variant="outline" disabled={busy || !ocr || ocr.indexed === 0} onClick={() => setClearOcrOpen(true)}>
+            <Button size="sm" variant="outline" disabled={busy || !ocr || ocr.indexed === 0} title={!ocr || ocr.indexed === 0 ? "尚无 OCR 索引可清除" : undefined} onClick={() => setClearOcrOpen(true)}>
               清除 OCR 索引
             </Button>
             {taskLine("ocr")}
@@ -391,8 +392,8 @@ export default function SettingsView({ onError, onChanged }: { onError: (msg: st
             <Button
               size="sm"
               variant="outline"
-              disabled={busy || !semantic?.model_available}
-              title={semantic?.model_available ? "" : "需先在上方 AI 模型区下载 Chinese-CLIP"}
+              disabled={busy || !semantic?.model_available || !!taskOf("semantic")}
+              title={taskOf("semantic") ? "语义索引运行中" : semantic?.model_available ? undefined : "需先在上方 AI 模型区下载 Chinese-CLIP"}
               onClick={async () => {
                 setBusy(true);
                 setSemanticMsg(null);
@@ -409,7 +410,7 @@ export default function SettingsView({ onError, onChanged }: { onError: (msg: st
             >
               {taskOf("semantic") ? "语义索引运行中…" : "运行语义索引"}
             </Button>
-            <Button size="sm" variant="outline" disabled={busy || !semantic || semantic.indexed === 0} onClick={() => setClearSemanticOpen(true)}>
+            <Button size="sm" variant="outline" disabled={busy || !semantic || semantic.indexed === 0} title={!semantic || semantic.indexed === 0 ? "尚无语义索引可清除" : undefined} onClick={() => setClearSemanticOpen(true)}>
               清除语义索引
             </Button>
             {taskLine("semantic")}
@@ -472,12 +473,16 @@ export default function SettingsView({ onError, onChanged }: { onError: (msg: st
             <Button
               variant="outline"
               disabled={!newLabel.trim() || labels.includes(newLabel.trim())}
+              title={labels.includes(newLabel.trim()) && newLabel.trim() ? "词表里已有这个标签" : !newLabel.trim() ? "先输入标签" : undefined}
               onClick={() => {
                 persistLabels([...labels, newLabel.trim()]);
                 setNewLabel("");
               }}
             >
               添加
+            </Button>
+            <Button variant="ghost" disabled={labels.join("\u0000") === DEFAULT_AI_LABELS.join("\u0000")} title={labels.join("\u0000") === DEFAULT_AI_LABELS.join("\u0000") ? "已是内置默认词表" : "恢复内置默认词表"} onClick={() => persistLabels([...DEFAULT_AI_LABELS])}>
+              恢复默认
             </Button>
           </div>
         </section></div>
@@ -500,7 +505,10 @@ export default function SettingsView({ onError, onChanged }: { onError: (msg: st
             <Button
               size="sm"
               variant="outline"
+              disabled={backupBusy !== null}
               onClick={async () => {
+                if (backupBusy) return;
+                setBackupBusy("backup");
                 try {
                   const path = await saveDialog({
                     title: "备份库（生成文件夹，用于恢复）",
@@ -512,15 +520,18 @@ export default function SettingsView({ onError, onChanged }: { onError: (msg: st
                   else setBackupMsg(`备份完成：${path}（含数据库与元数据，可用于恢复）`);
                 } catch (e) {
                   onError(`备份失败：${String(e)}`);
-                }
+                } finally { setBackupBusy(null); }
               }}
             >
-              备份库
+              {backupBusy === "backup" ? "备份中…" : "备份库"}
             </Button>
             <Button
               size="sm"
               variant="outline"
+              disabled={backupBusy !== null}
               onClick={async () => {
+                if (backupBusy) return;
+                setBackupBusy("export");
                 try {
                   const path = await saveDialog({
                     title: "导出库（数据库 + 元数据 JSON，用于迁移）",
@@ -532,10 +543,10 @@ export default function SettingsView({ onError, onChanged }: { onError: (msg: st
                   else setBackupMsg(`导出完成：${path}（数据库 + 元数据 JSON，便于迁移或二次处理）`);
                 } catch (e) {
                   onError(`导出失败：${String(e)}`);
-                }
+                } finally { setBackupBusy(null); }
               }}
             >
-              导出库
+              {backupBusy === "export" ? "导出中…" : "导出库"}
             </Button>
             {taskLine("export")}
           </div>

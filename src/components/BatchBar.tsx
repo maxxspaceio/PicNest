@@ -44,6 +44,7 @@ export default function BatchBar({
   albums,
   albumContext,
   onUndoable,
+  onNotice,
   hiddenContext,
   petsContext,
   screenshotsContext,
@@ -61,6 +62,7 @@ export default function BatchBar({
   albums?: Album[];
   albumContext?: { albumId: number; albumName: string } | null;
   onUndoable?: (label: string, undo: () => Promise<void>) => void;
+  onNotice?: (msg: string) => void;
   hiddenContext?: boolean;
   petsContext?: boolean;
   screenshotsContext?: boolean;
@@ -133,7 +135,7 @@ export default function BatchBar({
   return (
     <>
       <div className="absolute bottom-5 left-1/2 z-20 flex w-max max-w-[calc(100%-2rem)] -translate-x-1/2 items-center justify-start gap-1 overflow-x-auto rounded-full border border-black/[0.06] bg-white/85 py-1.5 pl-4 pr-2 shadow-[0_8px_32px_rgba(0,0,0,0.16)] backdrop-blur-xl [&>button]:shrink-0">
-        <span className="shrink-0 text-[13px] tabular-nums text-[#86868B]">已选 {count} 项</span>
+        <span className="shrink-0 text-[13px] tabular-nums text-[#86868B]">{busy ? `处理中…（已选 ${count} 项）` : `已选 ${count} 项`}</span>
         <button onClick={onClear} title="清除选择（Esc）" className="mr-1 shrink-0 rounded-full px-2 py-1 text-[13px] text-[#86868B] transition hover:bg-black/[0.05] hover:text-[#1D1D1F]">清除选择</button>
         <span className="mx-0.5 h-5 w-px shrink-0 bg-black/[0.08]" aria-hidden="true" />
         {(() => {
@@ -552,6 +554,7 @@ export default function BatchBar({
         onConfirm={() => run(async () => {
           const r = await api.writeXmp(ids);
           if (r.errors.length > 0) onError(`写 XMP 部分失败：${r.errors.join("; ")}`);
+          else onNotice?.(`已为 ${ids.length} 项写回 XMP sidecar`);
           setXmpOpen(false);
         })}
       />
