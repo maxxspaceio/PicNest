@@ -3,7 +3,7 @@ import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, formatSize, loadAiLabels, saveAiLabelsLocal, type AiStatus, type IndexQueueStatus, type LibraryStats, type OcrStatus, type SemanticStatus, type TaskProgress } from "../lib/api";
 import { Badge, Button, ConfirmDialog, Input, Spinner } from "./ui";
 
-export default function SettingsView({ onError }: { onError: (msg: string) => void }) {
+export default function SettingsView({ onError, onChanged }: { onError: (msg: string) => void; onChanged?: () => void }) {
   const [ai, setAi] = useState<AiStatus | null>(null);
   const [stats, setStats] = useState<LibraryStats | null>(null);
   const [loading, setLoading] = useState(true);
@@ -43,6 +43,7 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
       setAi(a);
       setStats(s);
       setOcr(o);
+      if (silent) onChanged?.();
     } catch (e) {
       onError(`加载设置失败：${String(e)}`);
     } finally {
@@ -189,12 +190,14 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
             <Button
               size="sm"
               variant="outline"
-              disabled={busy}
+              disabled={busy || !!taskOf("classify")}
+              title={taskOf("classify") ? "分类任务运行中" : undefined}
               onClick={async () => {
                 setBusy(true);
                 setClassifyMsg(null);
                 try {
                   const r = await api.classifyAssets(null);
+                  await load(true);
                   setClassifyMsg(
                     r.fallback
                       ? `粗略分类（未用 AI 模型）：已分类 ${r.classified} 项。${r.message}`
@@ -212,11 +215,12 @@ export default function SettingsView({ onError }: { onError: (msg: string) => vo
             <Button
               size="sm"
               variant="outline"
-              disabled={busy || !ai?.face_available}
+              disabled={busy || !ai?.face_available || !!taskOf("faces")}
               onClick={async () => {
                 setBusy(true);
                 try {
                   const r = await api.detectFaces(null);
+                  await load(true);
                   setClassifyMsg(
                     r.used_model
                       ? `人脸检测完成：${r.faces} 张人脸。${r.message}`

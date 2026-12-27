@@ -7,10 +7,12 @@ export default function PersonsView({
   onOpenPerson,
   onError,
   onOpenSettings,
+  onChanged,
 }: {
   onOpenPerson: (personId: number, personName: string) => void;
   onError: (msg: string) => void;
   onOpenSettings?: () => void;
+  onChanged?: () => void;
 }) {
   const [persons, setPersons] = useState<Person[]>([]);
   const [covers, setCovers] = useState<Map<number, Asset>>(new Map());
@@ -35,6 +37,7 @@ export default function PersonsView({
     try {
       const ps = await api.listPersons();
       setPersons(ps);
+      if (silent) onChanged?.();
       const map = new Map<number, Asset>();
       for (const p of ps) {
         if (p.cover_asset_id != null) {

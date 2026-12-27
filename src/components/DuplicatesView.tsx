@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { api, formatDate, formatSize, thumbUrl, type Asset, type DuplicateGroup } from "../lib/api";
 import { Button, ConfirmDialog, Dialog, Spinner } from "./ui";
 
-export default function DuplicatesView({ onError }: { onError: (msg: string) => void }) {
+export default function DuplicatesView({ onError, onChanged }: { onError: (msg: string) => void; onChanged?: () => void }) {
   const [groups, setGroups] = useState<DuplicateGroup[]>([]);
   const [assetsById, setAssetsById] = useState<Map<number, Asset>>(new Map());
   const [loading, setLoading] = useState(true);
@@ -42,6 +42,7 @@ export default function DuplicatesView({ onError }: { onError: (msg: string) => 
           for (const sc of rec.scores) reasonMap.set(sc.id, sc.reasons);
         } catch { /* 推荐失败回退第一张，仍可手动选 */ }
       }
+      if (silent) onChanged?.();
       setKeepMap(initial);
       setReasons(reasonMap);
       setRecommended(recMap);
@@ -93,7 +94,7 @@ export default function DuplicatesView({ onError }: { onError: (msg: string) => 
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 bg-white text-[#86868B]">
         <p className="text-[15px] font-medium text-[#1D1D1F]">未发现重复文件</p>
-        <Button variant="outline" size="sm" onClick={() => void load()}>重新扫描</Button>
+        <Button variant="outline" size="sm" disabled={busy} title={busy ? "合并进行中，完成后可重新扫描" : undefined} onClick={() => void load()}>重新扫描</Button>
       </div>
     );
   }
@@ -104,7 +105,7 @@ export default function DuplicatesView({ onError }: { onError: (msg: string) => 
         <div><h2 className="text-[22px] font-semibold tracking-tight">重复文件</h2><p className="mt-0.5 text-xs tabular-nums text-[#86868B]">{groups.length} 组 · 全部按推荐合并预计释放 {formatSize(groups.reduce((sum, g) => sum + g.asset_ids.filter((id) => id !== keepMap[g.group_id]).reduce((n, id) => n + (assetsById.get(id)?.size ?? 0), 0), 0))}（副本进最近删除，30 天后才真正释放）</p></div>
         <div className="flex gap-2">
           <Button size="sm" disabled={busy} onClick={() => setMergeAllOpen(true)}>全部按推荐合并</Button>
-          <Button variant="outline" size="sm" onClick={() => void load()}>重新扫描</Button>
+          <Button variant="outline" size="sm" disabled={busy} title={busy ? "合并进行中，完成后可重新扫描" : undefined} onClick={() => void load()}>重新扫描</Button>
         </div>
       </div>
       {lastMerge && (

@@ -138,6 +138,7 @@ export default function App() {
   const [memoriesCount, setMemoriesCount] = useState<number | undefined>(undefined);
   const [petStatus, setPetStatus] = useState<PetStatus | null>(null);
   const [petRefreshing, setPetRefreshing] = useState(false);
+  const [aiReady, setAiReady] = useState<boolean | null>(null);
   const [items, setItems] = useState<Asset[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -368,6 +369,16 @@ export default function App() {
   }
   const stableDescriptor = descriptorRef.current;
 
+  // 数字筛选防抖：逐字输入不逐字刷网格（会连刷并丢选择），停顿 500ms 后应用
+  const [appliedNumeric, setAppliedNumeric] = useState({ minSizeMB: "", maxSizeMB: "", minDuration: "", maxDuration: "" });
+  useEffect(() => {
+    const t = window.setTimeout(
+      () => setAppliedNumeric({ minSizeMB, maxSizeMB, minDuration, maxDuration }),
+      500,
+    );
+    return () => window.clearTimeout(t);
+  }, [minSizeMB, maxSizeMB, minDuration, maxDuration]);
+
   const buildFilter = useCallback(
     (offset: number): AssetFilter =>
       buildAssetFilter({
@@ -379,15 +390,15 @@ export default function App() {
         rating: "",
         dateFrom: "",
         dateTo: "",
-        minSizeMB,
-        maxSizeMB,
-        minDuration,
-        maxDuration,
+        minSizeMB: appliedNumeric.minSizeMB,
+        maxSizeMB: appliedNumeric.maxSizeMB,
+        minDuration: appliedNumeric.minDuration,
+        maxDuration: appliedNumeric.maxDuration,
         color: "",
         chips,
         semanticAll,
       }),
-    [stableDescriptor, query, chips, minSizeMB, maxSizeMB, minDuration, maxDuration, sort, semanticAll],
+    [stableDescriptor, query, chips, appliedNumeric, sort, semanticAll],
   );
 
   /**
@@ -499,6 +510,14 @@ export default function App() {
     setPersons(pe);
   }, []);
 
+  // 欢迎页模型状态：模型不在安装包内，未下载时第 2 步承诺不成立，须明示入口
+  useEffect(() => {
+    if (stats?.total !== 0) return;
+    let alive = true;
+    api.getAiStatus().then((a) => { if (alive) setAiReady(a.clip_available && a.face_available); }).catch(() => {});
+    return () => { alive = false; };
+  }, [stats?.total]);
+
   const refreshAll = useCallback(async () => {
     try {
       const [s, t, sf, fo, al] = await Promise.all([
@@ -520,14 +539,22 @@ export default function App() {
   }, [refreshSecondary]);
 
   // initial load + reload when view / filters change（回顶部）
+  // 仅改排序/数字筛选时保留选择集与详情，避免先选好再收窄范围丢工；
+  // 视图/搜索词/chips 变化才清选择。
+  const prevScopeKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    setSelectedIds(new Set());
-    lastSelectedIndexRef.current = null;
-    setDetailAsset(null);
-    setFocusedIndex(-1);
+    const scopeKey = JSON.stringify([stableDescriptor, query, chips]);
+    if (prevScopeKeyRef.current !== scopeKey) {
+      prevScopeKeyRef.current = scopeKey;
+      setSelectedIds(new Set());
+      lastSelectedIndexRef.current = null;
+      setDetailAsset(null);
+      setFocusedIndex(-1);
+    }
     offsetRef.current = 0;
     setScrollResetToken((t) => t + 1);
     void loadPage(0, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadPage]);
 
   // 首屏：网格 loadPage 先行，侧栏统计等首帧后空闲再拉，
@@ -1828,7 +1855,7 @@ export default function App() {
                         setSuggestIndex(-1);
                       }
                     }}
-                    placeholder="搜索，或输入人物/地点/标签"
+                    placeholder="搜索（回车），或输入人物/地点/标签"
                     className={`h-8 w-full rounded-full bg-black/[0.06] pl-8 text-[13px] outline-none transition duration-150 placeholder:text-[#86868B] focus:bg-white focus:shadow-[0_0_0_3px_rgba(0,122,255,0.25)] ${(queryInput || query) ? "pr-16" : "pr-9"}`}
                   />
                   {suggestOpen && suggestions.length > 0 && (
@@ -1895,7 +1922,7 @@ export default function App() {
                   <option value="size_asc">大小 ↑</option>
                   <option value="name_asc">名称 A–Z</option>
                 </Select>
-                <button type="button" onClick={() => setShowFilters((v) => !v)} title="筛选" aria-label="筛选" className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition duration-150 ${showFilters ? "bg-[#007AFF] text-white" : "bg-black/[0.06] text-[#1D1D1F] hover:bg-black/[0.09]"}`}>
+                <button type="button" onClick={() => setShowFilters((v) => !v)} title="筛选" aria-label="筛选" aria-expanded={showFilters} className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition duration-150 ${showFilters ? "bg-[#007AFF] text-white" : "bg-black/[0.06] text-[#1D1D1F] hover:bg-black/[0.09]"}`}>
                   <IconSliders size={15} />
                   {(chips.length > 0 || minSizeMB || maxSizeMB || minDuration || maxDuration) && (
                     <span className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${showFilters ? "bg-white" : "bg-[#FF3B30]"}`} />
@@ -2107,9 +2134,15 @@ export default function App() {
                   : semanticAll
                     ? `显示全部 ${total.toLocaleString()} 张（按相关度排序，含弱相关）`
                     : total > 0
-                      ? `找到 ${total.toLocaleString()} 张相关照片${semanticHidden > 0 ? `，另有 ${semanticHidden.toLocaleString()} 张弱相关已隐藏` : ""}`
-                      : `没有找到与「${query}」相关的照片${semanticHidden > 0 ? `（${semanticHidden.toLocaleString()} 张弱相关已隐藏）` : ""}`}
+                      ? `找到 ${total.toLocaleString()} 项相关素材${semanticHidden > 0 ? `，另有 ${semanticHidden.toLocaleString()} 张弱相关已隐藏` : ""}`
+                      : `没有找到与「${query}」相关的素材${semanticHidden > 0 ? `（${semanticHidden.toLocaleString()} 张弱相关已隐藏）` : ""}`}
               </span>
+              {view.type !== "all" && (
+                <span className="shrink-0 text-xs text-[#86868B]">
+                  仅在「{viewTitle()}」内搜索
+                  <button type="button" className="ml-1.5 rounded-full bg-black/[0.06] px-2.5 py-1 text-[13px] text-[#1D1D1F] transition hover:bg-black/[0.09]" onClick={() => setView({ type: "all" })}>在全部中搜索</button>
+                </span>
+              )}
               {(semanticAll || semanticHidden > 0) && (
                 <button
                   type="button"
@@ -2127,17 +2160,17 @@ export default function App() {
               {view.type === "recently_deleted" ? (
                 <RecentlyDeletedView onError={onError} onChanged={refreshAll} />
               ) : view.type === "duplicates" ? (
-                <DuplicatesView onError={onError} />
+                <DuplicatesView onError={onError} onChanged={() => void refreshAll()} />
               ) : view.type === "settings" ? (
-                <SettingsView onError={onError} />
+                <SettingsView onError={onError} onChanged={() => void refreshAll()} />
               ) : view.type === "smart" && view.folderId === -1 ? (
                 <SmartFoldersView tags={tags} onOpen={(f) => setView({ type: "smart", folderId: f.id, name: f.name })} onError={onError} onChanged={() => void refreshAll()} />
               ) : view.type === "persons" ? (
-                <PersonsView onOpenPerson={(id, name) => setView({ type: "person", personId: id, personName: name })} onError={onError} onOpenSettings={() => setView({ type: "settings" })} />
+                <PersonsView onOpenPerson={(id, name) => setView({ type: "person", personId: id, personName: name })} onError={onError} onOpenSettings={() => setView({ type: "settings" })} onChanged={() => void refreshAll()} />
               ) : view.type === "places" ? (
                 <PlacesView onOpenPlace={(p) => setView({ type: "asset_ids", ids: p.asset_ids, name: p.name })} onError={onError} />
               ) : view.type === "memories" ? (
-                <MemoriesView onOpenMemory={(m) => setView({ type: "asset_ids", ids: m.asset_ids, name: m.title })} onError={onError} />
+                <MemoriesView onOpenMemory={(m) => setView({ type: "asset_ids", ids: m.asset_ids, name: m.title })} onError={onError} onChanged={() => void refreshAll()} />
               ) : loading && items.length === 0 ? (
                 <div className="flex h-full items-center justify-center"><Spinner label="正在加载素材…" /></div>
               ) : stats !== null && stats.total === 0 && view.type === "all" && !query && chips.length === 0 ? (
@@ -2157,7 +2190,7 @@ export default function App() {
                         type="button"
                         onClick={importFolders}
                         disabled={importing}
-                        className="mt-3 rounded-full bg-[#007AFF] px-4 py-1.5 text-[13px] text-white transition hover:bg-[#0066D6] disabled:opacity-40"
+                        className="mt-3 rounded-full bg-[#0066D6] px-4 py-1.5 text-[13px] text-white transition hover:bg-[#0055B3] disabled:opacity-40"
                       >
                         {importing ? "导入中…" : "导入文件夹"}
                       </button>
@@ -2166,7 +2199,13 @@ export default function App() {
                       <p className="text-xs font-semibold text-[#007AFF]">第 2 步 · 自动索引</p>
                       <p className="mt-1.5 text-[13px] leading-relaxed">
                         导入后自动生成缩略图并排队索引：AI 分类、人物、地点、图片文字与语义搜索在后台完成，可在顶部进度条暂停。
+                        {aiReady === false && "AI 模型不在安装包内，需先在设置中下载（下载后自动补跑索引）。"}
                       </p>
+                      {aiReady === false && (
+                        <button type="button" onClick={() => setView({ type: "settings" })} className="mt-3 rounded-full bg-black/[0.06] px-4 py-1.5 text-[13px] transition hover:bg-black/[0.09]">
+                          去设置下载模型
+                        </button>
+                      )}
                     </li>
                     <li className="rounded-2xl bg-[#F5F5F7] p-4">
                       <p className="text-xs font-semibold text-[#007AFF]">第 3 步 · 搜索</p>
@@ -2178,10 +2217,11 @@ export default function App() {
                           <button
                             key={term}
                             type="button"
-                            className="rounded-full bg-black/[0.06] px-3 py-1 text-xs transition hover:bg-black/[0.09]"
-                            onClick={() => { setQueryInput(term); setQuery(term); }}
+                            disabled
+                            title="导入照片后可这样搜索"
+                            className="cursor-not-allowed rounded-full bg-black/[0.06] px-3 py-1 text-xs opacity-50"
                           >
-                            试试「{term}」
+                            导入后试试「{term}」
                           </button>
                         ))}
                       </div>
@@ -2218,7 +2258,7 @@ export default function App() {
                           pets: "暂无宠物照片。AI 判定需要语义模型（设置中下载 Chinese-CLIP 并运行语义索引）后点上方「重新判定」；也可以在任意照片详情或批量栏手动加入。",
                         }[view.key] ?? "没有找到素材。"
                       : view.type === "favorites"
-                        ? "暂无收藏。悬停照片按 F，或右键选择「收藏」，收藏的照片会汇集在这里。"
+                        ? "暂无收藏。单击选中照片后按 F，或右键选择「收藏」，收藏的照片会汇集在这里。"
                         : view.type === "images"
                           ? "暂无图片。导入文件夹后，图片会自动出现在这里（视频在「视频」中）。"
                           : view.type === "videos"

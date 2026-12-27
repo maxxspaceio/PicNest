@@ -17,9 +17,11 @@ function dateRange(m: Memory): string {
 export default function MemoriesView({
   onOpenMemory,
   onError,
+  onChanged,
 }: {
   onOpenMemory: (memory: Memory) => void;
   onError: (msg: string) => void;
+  onChanged?: () => void;
 }) {
   const [memories, setMemories] = useState<Memory[]>([]);
   const [hiddenCount, setHiddenCount] = useState(0);
@@ -33,6 +35,7 @@ export default function MemoriesView({
       const out = await api.listMemories();
       setMemories(out.memories);
       setHiddenCount(out.hidden_count);
+      if (silent) onChanged?.();
     } catch (e) {
       onError(`加载回忆失败：${String(e)}`);
     } finally {
