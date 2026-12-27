@@ -14,7 +14,7 @@ describe("formatDuration", () => {
   it("分钟补零与长时长", () => {
     expect(formatDuration(5)).toBe("0:05");
     expect(formatDuration(125)).toBe("2:05");
-    expect(formatDuration(3661)).toBe("61:01");
+    expect(formatDuration(3661)).toBe("1:01:01");
   });
 });
 
@@ -26,6 +26,8 @@ describe("formatSize", () => {
     expect(formatSize(1024 * 1024)).toBe("1.0 MB");
     expect(formatSize(1024 * 1024 * 1024)).toBe("1.00 GB");
     expect(formatSize(2.5 * 1024 * 1024 * 1024)).toBe("2.50 GB");
+    expect(formatSize(1024 * 1024 * 1024 * 1024)).toBe("1.00 TB");
+    expect(formatSize(1.5 * 1024 * 1024 * 1024 * 1024)).toBe("1.50 TB");
   });
 });
 

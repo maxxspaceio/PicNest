@@ -5,15 +5,21 @@ export function formatSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024)
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  if (bytes < 1024 * 1024 * 1024 * 1024)
+    return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  // 目标库规模 1TB：无 TB 档会显示「1024.00 GB」，与用户对容量的认知不符。
+  return `${(bytes / 1024 / 1024 / 1024 / 1024).toFixed(2)} TB`;
 }
 
 export function formatDuration(sec: number): string {
   if (!sec || sec <= 0) return "";
   // 先四舍五入到整秒再拆分，避免 59.6 秒显示成 0:60。
   const total = Math.round(sec);
-  const m = Math.floor(total / 60);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
+  // 超 1 小时用 h:mm:ss（Apple Photos 口径），避免「61:01」被误读。
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
