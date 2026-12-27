@@ -88,12 +88,12 @@ export default function MemoriesView({
                   {m.cover_thumb_small && (
                     <img src={convertFileSrc(m.cover_thumb_small)} alt={m.title} className="h-full w-full object-cover" loading="lazy" />
                   )}
-                  <span className="absolute left-3 top-3 rounded-full bg-black/45 px-2.5 py-0.5 text-[11px] font-medium text-white backdrop-blur">
+                  <span className="absolute left-3 top-3 rounded-full bg-black/60 px-2.5 py-0.5 text-[11px] font-medium text-white backdrop-blur">
                     {m.kind === "trip" ? "旅行" : "回忆"}
                   </span>
                 </div>
                 <div className="px-4 py-3">
-                  <p className="truncate text-[15px] font-semibold tracking-tight">{m.title}</p>
+                  <p className="truncate text-[15px] font-semibold tracking-tight" title={m.title}>{m.title}</p>
                   <p className="mt-0.5 text-xs tabular-nums text-[#86868B]">
                     {dateRange(m)} · {m.count.toLocaleString()} 张{m.place_name ? ` · ${m.place_name}` : ""}
                   </p>

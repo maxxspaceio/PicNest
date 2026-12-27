@@ -187,7 +187,7 @@ export default function PersonsView({
                   )}
                 </div>
                 <div className="pt-2.5">
-                  <p className="truncate text-[13px] font-medium">{p.name}</p>
+                  <p className="truncate text-[13px] font-medium" title={p.name}>{p.name}</p>
                   <p className="text-xs tabular-nums text-[#86868B]">{p.face_count} 张</p>
                 </div>
               </button>

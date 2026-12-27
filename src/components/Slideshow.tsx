@@ -117,7 +117,7 @@ export default function Slideshow({
       </div>
 
       <div className={`absolute inset-x-0 bottom-0 flex items-center gap-3 bg-gradient-to-t from-black/70 to-transparent px-5 pb-4 pt-10 text-[13px] transition-opacity duration-300 ${chromeVisible || ended || !playing ? "opacity-100" : "pointer-events-none opacity-0"}`}>
-        <span className="min-w-0 flex-1 truncate text-white/70">
+        <span className="min-w-0 flex-1 truncate text-white/70" title={asset.filename}>
           {asset.filename} · {index + 1} / {assets.length}{ended ? " · 播放完毕" : playing ? "" : " · 已暂停"}
         </span>
         <label className="flex items-center gap-1.5 text-white/70">

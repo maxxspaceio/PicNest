@@ -9,11 +9,11 @@ type ButtonProps = React.ButtonHTMLAttributes<HTMLButtonElement> & {
 
 export function Button({ variant = "default", size = "md", className = "", ...props }: ButtonProps) {
   const variants: Record<string, string> = {
-    default: "bg-[#007AFF] text-white hover:bg-[#0066D6] active:bg-[#0055B8]",
+    default: "bg-[#0066D6] text-white hover:bg-[#0055B3] active:bg-[#004A99]",
     secondary: "bg-black/[0.06] text-[#1D1D1F] hover:bg-black/[0.09]",
     outline: "bg-white text-[#007AFF] shadow-[inset_0_0_0_0.5px_rgba(0,0,0,0.12)] hover:bg-[#F5F5F7]",
     ghost: "text-[#007AFF] hover:bg-black/[0.05]",
-    destructive: "bg-[#FF3B30] text-white hover:bg-[#E0332A]",
+    destructive: "bg-[#D92D20] text-white hover:bg-[#B42318]",
   };
   const sizes: Record<string, string> = {
     sm: "h-7 px-3 text-[13px]",

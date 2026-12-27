@@ -5,14 +5,20 @@
 /* 次要文字 token #86868B 在浅底上约 3.3:1，11–12px 小字不达标；
    浅色统一加深到 #6E6E73（约 4.9:1），深色映射见下方 .dark 段。 */
 .text-\[\#86868B\]{color:#6e6e73}
-.placeholder\:text-\[\#86868B\]::placeholder{color:#86868b}
+.placeholder\:text-\[\#86868B\]::placeholder{color:#6e6e73}
 .dark{color-scheme:dark}
 html,body,#root{height:100%;margin:0}
-body{font-family:-apple-system,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;font-size:13px;background:#fff;color:#1d1d1f;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+body{font-family:-apple-system,"SF Pro Text","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;font-size:13px;background:#fff;color:#1d1d1f;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
 *::-webkit-scrollbar{width:8px;height:8px}
 *::-webkit-scrollbar-thumb{background:rgba(0,0,0,.18);border-radius:4px;border:2px solid transparent;background-clip:padding-box}
 *::-webkit-scrollbar-track{background:transparent}
 :focus-visible{outline:2px solid rgba(0,122,255,.55);outline-offset:1px}
+/* 小字对比度：#007AFF 字/白 4.02、#FF3B30 字/白 3.55，均不达 AA 4.5；
+   文字类统一加深一档（图形/描边/徽标底不受影响）。 */
+.text-\[\#007AFF\]{color:#0066d6}
+.hover\:text-\[\#007AFF\]:hover{color:#0055b3}
+.text-\[\#FF3B30\]{color:#d92d20}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.01ms!important;animation-duration:.01ms!important;animation-iteration-count:1!important}}
 
 /*
  * 深色模式（10d）：全应用只用一组 Apple 调色板 token（bg-white /
@@ -41,8 +47,12 @@ body{font-family:-apple-system,"SF Pro Text","PingFang SC","Microsoft YaHei",san
 .dark .text-\[\#86868B\]{color:#98989f}
 .dark .placeholder\:text-\[\#86868B\]::placeholder{color:#98989f}
 .dark .text-\[\#6E6E73\]{color:#aeaeb2}
-.dark .text-\[\#007AFF\]{color:#0a84ff}
-.dark .hover\:text-\[\#007AFF\]:hover{color:#0a84ff}
+.dark .text-\[\#007AFF\]{color:#409cff}
+.dark .bg-white\/70{background-color:rgba(28,28,30,.7)}
+.dark .text-\[\#FF3B30\]{color:#ff6961}
+.dark .text-\[\#34C759\]{color:#30d158}
+.dark .text-\[\#AF52DE\]{color:#bf5af2}
+.dark .hover\:text-\[\#007AFF\]:hover{color:#64b5ff}
 .dark .text-black{color:#f5f5f7}
 .dark .text-black\/15{color:rgba(255,255,255,.28)}
 .dark .text-black\/20{color:rgba(255,255,255,.32)}
@@ -78,7 +88,7 @@ body{font-family:-apple-system,"SF Pro Text","PingFang SC","Microsoft YaHei",san
 .viewer-info .hover\:text-\[\#1D1D1F\]:hover{color:#fff}
 .viewer-info .text-\[\#86868B\]{color:#98989f}
 .viewer-info .placeholder\:text-\[\#86868B\]::placeholder{color:#98989f}
-.viewer-info .hover\:text-\[\#007AFF\]:hover{color:#0a84ff}
+.viewer-info .hover\:text-\[\#007AFF\]:hover{color:#64b5ff}
 .viewer-info .bg-black\/\[0\.05\]{background-color:rgba(255,255,255,.08)}
 .viewer-info .bg-black\/\[0\.06\]{background-color:rgba(255,255,255,.1)}
 .viewer-info .border-black\/\[0\.05\]{border-color:rgba(255,255,255,.08)}
@@ -88,4 +98,4 @@ body{font-family:-apple-system,"SF Pro Text","PingFang SC","Microsoft YaHei",san
 .viewer-info select{color-scheme:dark}
 .viewer-info input[type="datetime-local"]{color-scheme:dark}
 .viewer-info .hover\:bg-\[\#F5F5F7\]:hover{background-color:#3a3a3c}
-.viewer-info .text-\[\#007AFF\]{color:#0a84ff}
+.viewer-info .text-\[\#007AFF\]{color:#409cff}

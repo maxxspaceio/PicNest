@@ -115,7 +115,7 @@ export default function PlacesView({
               )}
             </div>
             <div className="px-3 py-2.5">
-              <p className="truncate text-[13px] font-medium">{p.name}</p>
+              <p className="truncate text-[13px] font-medium" title={p.name}>{p.name}</p>
               <p className="text-xs tabular-nums text-[#86868B]">
                 {p.count.toLocaleString()} 张 · {p.lat.toFixed(3)}°, {p.lon.toFixed(3)}°
               </p>
