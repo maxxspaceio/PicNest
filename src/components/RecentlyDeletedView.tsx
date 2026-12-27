@@ -214,7 +214,7 @@ export default function RecentlyDeletedView({
         </div>
       )}
 
-      <Dialog open={preview !== null} onClose={() => setPreview(null)} title={preview?.filename ?? "预览"}>
+      <Dialog open={preview !== null} onClose={() => setPreview(null)} title={preview?.filename ?? "预览"} closable={!busy}>
         {preview && (
           <div>
             <div className="flex max-h-[55vh] items-center justify-center overflow-hidden rounded-xl bg-black">

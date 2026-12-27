@@ -220,7 +220,7 @@ export default function SmartFoldersView({
           } finally { setBusy(false); }
         }}
       />
-      <Dialog open={createOpen} onClose={() => setCreateOpen(false)} title={editing ? "编辑智能文件夹" : "新建智能文件夹"}>
+      <Dialog open={createOpen} onClose={() => setCreateOpen(false)} title={editing ? "编辑智能文件夹" : "新建智能文件夹"} closable={!busy}>
         <div className="space-y-3">
           <div>
             <label className="mb-1 block text-xs font-medium text-[#86868B]">名称</label>

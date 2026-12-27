@@ -223,7 +223,7 @@ export default function BatchBar({
         </Button>
       </div>
 
-      <Dialog open={tagOpen} onClose={() => { setTagOpen(false); setSelectedTagIds([]); }} title="批量打标签">
+      <Dialog open={tagOpen} onClose={() => { setTagOpen(false); setSelectedTagIds([]); }} title="批量打标签" closable={!busy}>
         <p className="mb-3 text-[13px] text-[#86868B]">将以下标签添加到全部 {count} 个选中项：</p>
         <div className="mb-4 flex flex-wrap gap-2">
           {tags.length === 0 && <span className="text-[13px] text-[#86868B]">暂无标签，请先在左侧栏新建标签。</span>}
@@ -271,7 +271,7 @@ export default function BatchBar({
         </div>
       </Dialog>
 
-      <Dialog open={albumOpen} onClose={() => setAlbumOpen(false)} title="加入相簿">
+      <Dialog open={albumOpen} onClose={() => setAlbumOpen(false)} title="加入相簿" closable={!busy}>
         <p className="mb-3 text-[13px] text-[#86868B]">将选中的 {count} 项加入相簿（不移动真实文件，一张照片可进多个相簿）：</p>
         <div className="mb-4 space-y-1">
           {(albums ?? []).length === 0 && <span className="text-[13px] text-[#86868B]">暂无相簿，在下方新建。</span>}
@@ -336,7 +336,7 @@ export default function BatchBar({
         })}
       />
 
-      <Dialog open={renameOpen} onClose={() => setRenameOpen(false)} title="批量重命名">
+      <Dialog open={renameOpen} onClose={() => setRenameOpen(false)} title="批量重命名" closable={!busy}>
         <p className="mb-2 text-[13px] text-[#86868B]">
           将重命名选中的 {count} 个真实文件（不是只改库记录）。占位符：{"{n}"} 序号、{"{name}"} 原名、{"{date}"} 拍摄日期。预览：{pattern.split("{n}").join("1").split("{name}").join("原文件名").split("{date}").join("20261210")}
         </p>
@@ -358,7 +358,7 @@ export default function BatchBar({
         </div>
       </Dialog>
 
-      <Dialog open={dateOpen} onClose={() => setDateOpen(false)} title="批量修改拍摄日期">
+      <Dialog open={dateOpen} onClose={() => setDateOpen(false)} title="批量修改拍摄日期" closable={!busy}>
         <p className="mb-3 text-[13px] text-[#86868B]">
           将选中的 {count} 项拍摄日期统一改为下方时间。只改库记录，不动原文件 EXIF；时间分组会随之变化。
         </p>
@@ -387,7 +387,7 @@ export default function BatchBar({
         </div>
       </Dialog>
 
-      <Dialog open={deleteOpen} onClose={() => setDeleteOpen(false)} title="删除选中项">
+      <Dialog open={deleteOpen} onClose={() => setDeleteOpen(false)} title="删除选中项" closable={!busy}>
         <p className="text-[13px]">
           确定删除选中的 <b>{count}</b> 个文件吗？
         </p>
@@ -499,6 +499,7 @@ export default function BatchBar({
       {exportOpen && (
         <ExportDialog
           ids={ids}
+          hasVideo={(loadedItems ?? []).some((a) => ids.includes(a.id) && a.kind === "video")}
           includeHidden={!!hiddenContext}
           onClose={() => setExportOpen(false)}
           onError={onError}

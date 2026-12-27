@@ -232,7 +232,7 @@ export default function PersonsView({
         })}
       </div>
 
-      <Dialog open={renameTarget !== null} onClose={() => setRenameTarget(null)} title="重命名人物">
+      <Dialog open={renameTarget !== null} onClose={() => setRenameTarget(null)} title="重命名人物" closable={!busy}>
         <Input className="w-full" value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="人物姓名" />
         <div className="mt-4 flex justify-end gap-2">
           <Button variant="outline" onClick={() => setRenameTarget(null)}>取消</Button>
@@ -257,7 +257,7 @@ export default function PersonsView({
         </div>
       </Dialog>
 
-      <Dialog open={mergeSource !== null} onClose={() => setMergeSource(null)} title="合并人物">
+      <Dialog open={mergeSource !== null} onClose={() => setMergeSource(null)} title="合并人物" closable={!busy}>
         <p className="mb-3 text-[13px] text-[#86868B]">
           将 <b>{mergeSource?.name}</b>（{mergeSource?.face_count} 张）合并到以下人物：源人物将被删除，其人脸全部归入目标人物。此操作不可自动撤销，照片和视频文件本身不会被修改。
         </p>
@@ -300,7 +300,7 @@ export default function PersonsView({
         </div>
       </Dialog>
 
-      <Dialog open={splitTarget !== null} onClose={() => setSplitTarget(null)} title="拆分人物">
+      <Dialog open={splitTarget !== null} onClose={() => setSplitTarget(null)} title="拆分人物" closable={!busy}>
         <p className="mb-3 text-[13px] text-[#86868B]">
           勾选要拆出去的人脸，它们将成为一个新人物（用于纠正聚类错分）。
         </p>
@@ -392,7 +392,7 @@ export default function PersonsView({
         }}
       />
 
-      <Dialog open={coverTarget !== null} onClose={() => setCoverTarget(null)} title={`选择「${coverTarget?.name ?? ""}」的封面`}>
+      <Dialog open={coverTarget !== null} onClose={() => setCoverTarget(null)} title={`选择「${coverTarget?.name ?? ""}」的封面`} closable={!busy}>
         <p className="mb-3 text-[13px] text-[#86868B]">从该人物的照片中选一张作为封面，人物列表立即生效。</p>
         <div className="grid max-h-80 grid-cols-4 gap-1.5 overflow-y-auto">
           {coverAssets.length === 0 && <p className="col-span-4 text-[13px] text-[#86868B]">该人物暂无可见照片。</p>}

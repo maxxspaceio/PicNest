@@ -510,7 +510,7 @@ export default function DetailPanel({
           }}
         />
         {exportOpen && (
-          <ExportDialog ids={[asset.id]} includeHidden={asset.hidden} onClose={() => setExportOpen(false)} onError={onError} />
+          <ExportDialog ids={[asset.id]} hasVideo={asset.kind === "video"} includeHidden={asset.hidden} onClose={() => setExportOpen(false)} onError={onError} />
         )}
         {editOpen && asset.kind === "image" && (
           <EditDialog asset={asset} onClose={() => setEditOpen(false)} onSaved={() => void refresh()} onError={onError} />

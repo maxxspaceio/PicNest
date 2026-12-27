@@ -71,16 +71,20 @@ export function Badge({ children, color = "slate", onRemove, className = "" }: {
 // 弹窗栈：嵌套弹窗（如编辑器内的放弃确认）时只有最上层响应 Esc/Tab
 const dialogStack: symbol[] = [];
 
-export function Dialog({ open, onClose, title, children, closable = true }: {
+export function Dialog({ open, onClose, title, children, closable = true, onEnter }: {
   open: boolean; onClose: () => void; title: string; children: React.ReactNode;
   /** busy 等状态下禁止 Esc/遮罩/× 关闭，避免操作在后台继续而状态不明 */
   closable?: boolean;
+  /** 输入框内回车提交（与侧栏新建的回车习惯一致） */
+  onEnter?: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const closableRef = useRef(closable);
   closableRef.current = closable;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onEnterRef = useRef(onEnter);
+  onEnterRef.current = onEnter;
   useEffect(() => {
     if (!open) return;
     const token = Symbol("dialog");
@@ -120,6 +124,11 @@ export function Dialog({ open, onClose, title, children, closable = true }: {
         }
         return;
       }
+      if (e.key === "Enter" && (e.target as HTMLElement)?.tagName === "INPUT" && onEnterRef.current) {
+        e.preventDefault();
+        onEnterRef.current();
+        return;
+      }
       // 回车不触发弹窗内的破坏性操作（取消按钮为默认焦点时回车只会取消）
       if (e.key === "Enter" && (e.target as HTMLElement)?.tagName !== "INPUT" && (e.target as HTMLElement)?.tagName !== "TEXTAREA") {
         const el = e.target as HTMLElement;
@@ -154,15 +163,15 @@ export function Dialog({ open, onClose, title, children, closable = true }: {
   );
 }
 
-export function Stars({ value, onChange, size = "md" }: {
-  value: number; onChange?: (v: number) => void; size?: "sm" | "md" | "lg";
+export function Stars({ value, onChange, size = "md", disabled = false }: {
+  value: number; onChange?: (v: number) => void; size?: "sm" | "md" | "lg"; disabled?: boolean;
 }) {
   const px = size === "lg" ? 22 : size === "sm" ? 13 : 16;
   return (
     <div className="flex items-center gap-0.5" aria-label={`评分 ${value} 星`}>
       {[1, 2, 3, 4, 5].map((n) => (
         <button
-          key={n} type="button" disabled={!onChange}
+          key={n} type="button" disabled={!onChange || disabled}
           onClick={() => onChange?.(n === value ? 0 : n)}
           className={`flex items-center justify-center p-1 leading-none transition duration-150 ${n <= value ? "text-[#FF9500]" : "text-black/15"} ${onChange ? "cursor-pointer hover:scale-110" : "cursor-default"}`}
           aria-label={`${n} 星`} aria-pressed={n === value}

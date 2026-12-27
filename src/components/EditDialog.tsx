@@ -33,7 +33,7 @@ export default function EditDialog({
   const [discardOpen, setDiscardOpen] = useState(false);
   const [cropPreset, setCropPreset] = useState<string | null>(null);
   const dirty = JSON.stringify(params) !== JSON.stringify(initialParams);
-  const requestClose = () => { if (dirty && !busy) setDiscardOpen(true); else onClose(); };
+  const requestClose = () => { if (busy) return; if (dirty) setDiscardOpen(true); else onClose(); };
   const [confirming, setConfirming] = useState(false);
   const [imgSrc, setImgSrc] = useState<string | null>(null);
 
@@ -121,7 +121,7 @@ export default function EditDialog({
           <h2 className="text-[15px] font-semibold tracking-tight">
             {batch ? `批量编辑（${ids?.length} 项）` : `编辑 ${asset?.filename ?? ""}`}
           </h2>
-          <button onClick={requestClose} title="关闭（Esc）" className="flex h-7 w-7 items-center justify-center rounded-full bg-black/[0.06] text-[#86868B] transition hover:text-[#1D1D1F]" aria-label="关闭编辑器">
+          <button onClick={requestClose} disabled={busy} title="关闭（Esc）" className="flex h-7 w-7 items-center justify-center rounded-full bg-black/[0.06] text-[#86868B] transition hover:text-[#1D1D1F]" aria-label="关闭编辑器">
             <IconX size={12} />
           </button>
         </div>
