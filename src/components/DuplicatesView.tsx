@@ -37,9 +37,12 @@ export default function DuplicatesView({ onError, onChanged }: { onError: (msg: 
         initial[g.group_id] = g.asset_ids[0];
         try {
           const rec = await api.duplicateRecommendation(g.asset_ids);
-          initial[g.group_id] = rec.keep_id;
-          recMap.set(g.group_id, rec.keep_id);
-          for (const sc of rec.scores) reasonMap.set(sc.id, sc.reasons);
+          // 推荐结果异常（keep 不在本组）时回退第一张，绝不出现全组都标删除
+          if (g.asset_ids.includes(rec.keep_id)) {
+            initial[g.group_id] = rec.keep_id;
+            recMap.set(g.group_id, rec.keep_id);
+          }
+          for (const sc of rec.scores ?? []) reasonMap.set(sc.id, sc.reasons);
         } catch { /* 推荐失败回退第一张，仍可手动选 */ }
       }
       if (silent) onChanged?.();

@@ -276,13 +276,13 @@ export default function SettingsView({ onError, onChanged }: { onError: (msg: st
             }}>
               立即运行自动索引
             </Button>
-            <Button size="sm" variant="outline" disabled={!queue || queue.state === "idle"} onClick={async () => {
+            <Button size="sm" variant="outline" disabled={!queue || queue.state === "idle"} title={!queue || queue.state === "idle" ? "自动索引空闲，无可暂停" : undefined} onClick={async () => {
               try { await api.setIndexQueuePaused(queue?.state !== "paused"); }
               catch (e) { onError(`暂停/恢复失败：${String(e)}`); }
             }}>
               {queue?.state === "paused" ? "恢复" : "暂停"}
             </Button>
-            <Button size="sm" variant="outline" disabled={!queue || queue.state === "idle"} onClick={() => cancel("index_queue")}>
+            <Button size="sm" variant="outline" disabled={!queue || queue.state === "idle"} title={!queue || queue.state === "idle" ? "自动索引空闲，无可取消" : undefined} onClick={() => cancel("index_queue")}>
               取消本轮
             </Button>
           </div>

@@ -202,7 +202,7 @@ export default function PersonsView({
                   <p className="text-xs tabular-nums text-[#86868B]">{p.face_count} 张人脸</p>
                 </div>
               </button>
-              <div className="flex flex-wrap justify-center gap-0.5 pt-1 opacity-40 [&>button]:px-2 transition duration-150 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100">
+              <div className="flex flex-wrap justify-center gap-0.5 pt-1 opacity-70 [&>button]:px-2 transition duration-150 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100">
                 <Button
                   size="sm"
                   variant="ghost"
