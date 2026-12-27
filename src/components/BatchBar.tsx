@@ -79,6 +79,8 @@ export default function BatchBar({
   const [removePersonOpen, setRemovePersonOpen] = useState(false);
   const [albumOpen, setAlbumOpen] = useState(false);
   const [newAlbumName, setNewAlbumName] = useState("");
+  const [newTagName, setNewTagName] = useState("");
+  const [extraTags, setExtraTags] = useState<Tag[]>([]);
   const [removeAlbumOpen, setRemoveAlbumOpen] = useState(false);
   const [dateOpen, setDateOpen] = useState(false);
   const [dateInput, setDateInput] = useState("");
@@ -243,8 +245,8 @@ export default function BatchBar({
       <Dialog open={tagOpen} onClose={() => { setTagOpen(false); setSelectedTagIds([]); }} title="批量打标签" closable={!busy}>
         <p className="mb-3 text-[13px] text-[#86868B]">将以下标签添加到全部 {count} 个选中项：</p>
         <div className="mb-4 flex flex-wrap gap-2">
-          {tags.length === 0 && <span className="text-[13px] text-[#86868B]">暂无标签，请先在左侧栏新建标签。</span>}
-          {tags.map((t) => {
+          {tags.length === 0 && extraTags.length === 0 && <span className="text-[13px] text-[#86868B]">暂无标签，在下方新建。</span>}
+          {[...tags, ...extraTags.filter((t) => !tags.some((x) => x.id === t.id))].map((t) => {
             const on = selectedTagIds.includes(t.id);
             return (
               <button
@@ -255,17 +257,35 @@ export default function BatchBar({
                     on ? prev.filter((x) => x !== t.id) : [...prev, t.id],
                   )
                 }
-                className={`rounded-full px-3 py-1 text-[13px] transition ${on ? "bg-[#007AFF] text-white" : "bg-black/[0.06] text-[#1D1D1F] hover:bg-black/[0.09]"}`}
+                aria-pressed={on}
+                className={`rounded-full px-3 py-1 text-[13px] transition ${on ? "bg-[#0066D6] text-white" : "bg-black/[0.06] text-[#1D1D1F] hover:bg-black/[0.09]"}`}
               >
                 {t.name}
               </button>
             );
           })}
         </div>
+        <div className="mb-4 flex gap-2 border-t border-black/[0.06] pt-3">
+          <Input className="flex-1" value={newTagName} onChange={(e) => setNewTagName(e.target.value)} placeholder="新建标签名称" aria-label="新建标签名称" />
+          <Button variant="outline" disabled={!newTagName.trim() || busy} title={!newTagName.trim() ? "先输入标签名" : undefined}
+            onClick={async () => {
+              const name = newTagName.trim();
+              const existing = [...tags, ...extraTags].find((t) => t.name === name);
+              try {
+                const tag = existing ?? (await api.createTag(name, "indigo"));
+                if (!existing) setExtraTags((prev) => [...prev, tag]);
+                setSelectedTagIds((prev) => [...new Set([...prev, tag.id])]);
+                setNewTagName("");
+              } catch (e) { onError(`新建标签失败：${String(e)}`); }
+            }}>
+            新建并选中
+          </Button>
+        </div>
         <div className="flex justify-end gap-2">
-          <Button variant="outline" onClick={() => { setTagOpen(false); setSelectedTagIds([]); }}>取消</Button>
+          <Button variant="outline" disabled={busy} onClick={() => { setTagOpen(false); setSelectedTagIds([]); }}>取消</Button>
           <Button
             disabled={selectedTagIds.length === 0 || busy}
+            title={selectedTagIds.length === 0 ? "先选择或新建标签" : undefined}
             onClick={() =>
               run(async () => {
                 const tagIds = [...selectedTagIds];

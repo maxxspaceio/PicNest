@@ -459,6 +459,7 @@ export const api = {
     invoke<OcrIndexResult>("run_ocr_index", { ids: ids ?? null }),
   clearOcrIndex: () => invoke<number>("clear_ocr_index"),
   listAlbums: () => invoke<Album[]>("list_albums"),
+  listAssetAlbums: (id: number) => invoke<Album[]>("list_asset_albums", { id }),
   createAlbum: (name: string) => invoke<Album>("create_album", { name }),
   renameAlbum: (id: number, name: string) => invoke<boolean>("rename_album", { id, name }),
   deleteAlbum: (id: number) => invoke<boolean>("delete_album", { id }),

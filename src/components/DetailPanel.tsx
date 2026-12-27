@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { api, formatDate, formatDuration, formatUtcDate, formatSize, thumbUrl, type Asset, type AssetPerson, type Person, type Tag } from "../lib/api";
+import { api, formatDate, formatDuration, formatUtcDate, formatSize, thumbUrl, type Album, type Asset, type AssetPerson, type Person, type Tag } from "../lib/api";
 import { COLOR_MARKS } from "../lib/color";
 import { Badge, Button, ConfirmDialog, Stars } from "./ui";
 import { IconHeart, IconSliders, IconX } from "./icons";
@@ -46,6 +46,17 @@ export default function DetailPanel({
   const [tagsLoaded, setTagsLoaded] = useState(false);
   const [takenAtInput, setTakenAtInput] = useState((asset.taken_at ?? "").slice(0, 16));
   const [newAiTag, setNewAiTag] = useState("");
+  const [newTagName, setNewTagName] = useState("");
+  const [extraTags, setExtraTags] = useState<Tag[]>([]);
+  const [allAlbums, setAllAlbums] = useState<Album[]>([]);
+  const [memberAlbumIds, setMemberAlbumIds] = useState<number[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([api.listAlbums(), api.listAssetAlbums(asset.id)])
+      .then(([all, mine]) => { if (!cancelled) { setAllAlbums(all); setMemberAlbumIds(mine.map((a) => a.id)); } })
+      .catch(() => { if (!cancelled) { setAllAlbums([]); setMemberAlbumIds([]); } });
+    return () => { cancelled = true; };
+  }, [asset.id]);
   useEffect(() => {
     setCaption(asset.caption ?? "");
     setTakenAtInput((asset.taken_at ?? "").slice(0, 16));
@@ -82,7 +93,8 @@ export default function DetailPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [asset.id]);
   const largeUrl = thumbUrl(asset, true);
-  const attached = tags.filter((t) => attachedIds.includes(t.id));
+  const allTags = [...tags, ...extraTags.filter((t) => !tags.some((x) => x.id === t.id))];
+  const attached = allTags.filter((t) => attachedIds.includes(t.id));
 
   const refresh = async () => {
     const forId = asset.id;
@@ -95,6 +107,7 @@ export default function DetailPanel({
   };
 
   const mutate = async (fn: () => Promise<unknown>): Promise<boolean> => {
+    if (busy) return false;
     setBusy(true);
     try {
       await fn();
@@ -143,6 +156,7 @@ export default function DetailPanel({
         <div>
           <p className="mb-1.5 flex items-center gap-2 text-xs font-medium text-[#86868B]">说明
             {captionSaved && <span className="font-normal text-[#34C759]">已保存</span>}
+            {!captionSaved && caption !== (asset.caption ?? "") && <span className="font-normal">未保存（失焦保存）</span>}
           </p>
           <textarea
             value={caption}
@@ -196,7 +210,7 @@ export default function DetailPanel({
             disabled={busy}
             onClick={() => mutate(() => api.setFavorite(asset.id, !asset.favorite))}
           >
-            <IconHeart size={13} filled={asset.favorite} />{asset.favorite ? "已收藏" : "收藏"}
+            <IconHeart size={13} filled={asset.favorite} />{asset.favorite ? "取消收藏" : "收藏"}
           </Button>
           {asset.kind === "image" && (
             <Button size="sm" variant="outline" disabled={busy} onClick={() => setEditOpen(true)}>
@@ -251,6 +265,7 @@ export default function DetailPanel({
         <div>
           <p className="mb-1.5 text-xs font-medium text-[#86868B]">评分</p>
           <Stars
+            disabled={busy}
             value={asset.rating}
             onChange={(v) => mutate(() => api.setRating(asset.id, v))}
           />
@@ -263,9 +278,10 @@ export default function DetailPanel({
               <button
                 key={c.label}
                 type="button"
-                title={`${c.label}色标记`}
+                title={c.value === null ? "无颜色标记" : `${c.label}色标记`}
                 aria-label={`${c.label}色标记`}
                 aria-pressed={asset.color === c.value}
+                disabled={busy}
                 onClick={() => mutate(() => api.setColor(asset.id, c.value))}
                 style={{ backgroundColor: c.hex }}
                 className={`h-7 w-7 rounded-full ${
@@ -296,7 +312,7 @@ export default function DetailPanel({
             ))}
           </div>
           <div className="flex flex-wrap gap-1.5">
-            {tags
+            {allTags
               .filter((t) => !attachedIds.includes(t.id))
               .map((t) => (
                 <button
@@ -307,11 +323,66 @@ export default function DetailPanel({
                     const ok = await mutate(() => api.addTagsToAsset(asset.id, [t.id]));
                     if (!ok) setAttachedIds((prev) => prev.filter((x) => x !== t.id));
                   }}
-                  className="rounded-full bg-black/[0.05] px-2.5 py-1 text-xs text-[#86868B] transition hover:text-[#007AFF]"
+                  disabled={busy}
+                  className="rounded-full bg-black/[0.05] px-2.5 py-1 text-xs text-[#86868B] transition hover:text-[#007AFF] disabled:opacity-40"
                 >
                   {t.name}
                 </button>
               ))}
+          </div>
+        </div>
+
+        <div className="-mt-3 flex items-center gap-1.5">
+          <input
+            value={newTagName}
+            onChange={(e) => setNewTagName(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") (e.currentTarget.nextElementSibling as HTMLButtonElement | null)?.click(); }}
+            placeholder="新建标签并添加"
+            aria-label="新建标签并添加"
+            className="h-7 min-w-0 flex-1 rounded-full bg-black/[0.05] px-3 text-xs outline-none placeholder:text-[#86868B] focus:bg-white focus:shadow-[0_0_0_3px_rgba(0,122,255,0.25)]"
+          />
+          <Button size="sm" variant="outline" disabled={busy || !newTagName.trim()} title={!newTagName.trim() ? "先输入标签名" : undefined}
+            onClick={async () => {
+              const name = newTagName.trim();
+              if (!name) return;
+              const existing = allTags.find((t) => t.name === name);
+              const ok = await mutate(async () => {
+                const tag = existing ?? (await api.createTag(name, "indigo"));
+                if (!existing) setExtraTags((prev) => [...prev, tag]);
+                await api.addTagsToAsset(asset.id, [tag.id]);
+                setAttachedIds((prev) => [...prev, tag.id]);
+              });
+              if (ok) setNewTagName("");
+            }}>
+            添加
+          </Button>
+        </div>
+
+        <div>
+          <p className="mb-1.5 text-xs font-medium text-[#86868B]">相簿</p>
+          <div className="mb-2 flex flex-wrap gap-1.5">
+            {memberAlbumIds.length === 0 && <span className="text-xs text-[#86868B]">未加入任何相簿</span>}
+            {allAlbums.filter((a) => memberAlbumIds.includes(a.id)).map((a) => (
+              <Badge key={a.id} color="blue" onRemove={async () => {
+                setMemberAlbumIds((prev) => prev.filter((x) => x !== a.id));
+                const ok = await mutate(() => api.removeFromAlbum(a.id, [asset.id]));
+                if (!ok) setMemberAlbumIds((prev) => [...prev, a.id]);
+              }}>{a.name}</Badge>
+            ))}
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {allAlbums.filter((a) => !memberAlbumIds.includes(a.id)).map((a) => (
+              <button key={a.id} type="button" disabled={busy} title={`加入相簿「${a.name}」`}
+                onClick={async () => {
+                  setMemberAlbumIds((prev) => [...prev, a.id]);
+                  const ok = await mutate(() => api.addToAlbum(a.id, [asset.id]));
+                  if (!ok) setMemberAlbumIds((prev) => prev.filter((x) => x !== a.id));
+                }}
+                className="rounded-full bg-black/[0.05] px-2.5 py-1 text-xs text-[#86868B] transition hover:text-[#007AFF] disabled:opacity-40">
+                + {a.name}
+              </button>
+            ))}
+            {allAlbums.length === 0 && <span className="text-xs text-[#86868B]">暂无相簿，可在侧栏新建</span>}
           </div>
         </div>
 
@@ -432,11 +503,12 @@ export default function DetailPanel({
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && newAiTag.trim()) {
                       const t = newAiTag.trim();
-                      setNewAiTag("");
-                      void mutate(() => api.setAiTags(asset.id, [...asset.ai_tags, t]));
+                      void mutate(() => api.setAiTags(asset.id, [...asset.ai_tags, t])).then((ok) => { if (ok) setNewAiTag(""); });
                     }
                   }}
-                  placeholder="添加标签"
+                  placeholder="添加 AI 标签"
+                  aria-label="添加 AI 标签（人工纠正）"
+                  disabled={busy}
                   className="w-20 rounded-md border border-black/10 bg-white px-1.5 py-0.5 text-xs outline-none focus:border-[#007AFF]"
                 />
               </span>

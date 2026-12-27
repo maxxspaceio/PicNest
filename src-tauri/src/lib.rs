@@ -281,6 +281,7 @@ pub fn run() {
             commands::run_ocr_index,
             commands::clear_ocr_index,
             commands::list_albums,
+            commands::list_asset_albums,
             commands::create_album,
             commands::rename_album,
             commands::delete_album,

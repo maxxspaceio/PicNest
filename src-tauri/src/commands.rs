@@ -2708,6 +2708,30 @@ pub fn list_albums_impl(state: &AppState) -> Result<Vec<Album>, String> {
     Ok(albums)
 }
 
+/// 某素材所属的相簿（详情面板相簿区：看归属/移出/加入）。
+#[tauri::command]
+pub async fn list_asset_albums(state: State<'_, AppState>, id: i64) -> Result<Vec<Album>, String> {
+    let state = state.inner().clone();
+    blocking(move || list_asset_albums_impl(&state, id)).await
+}
+
+pub fn list_asset_albums_impl(state: &AppState, asset_id: i64) -> Result<Vec<Album>, String> {
+    let member_ids: std::collections::HashSet<i64> = {
+        let conn = db::connect(state).map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT album_id FROM album_assets WHERE asset_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![asset_id], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+    };
+    Ok(list_albums_impl(state)?
+        .into_iter()
+        .filter(|a| member_ids.contains(&a.id))
+        .collect())
+}
+
 #[tauri::command]
 pub fn create_album(state: State<'_, AppState>, name: String) -> Result<Album, String> {
     create_album_impl(&state, name)
@@ -4667,6 +4691,10 @@ mod album_tests {
 
         let albums = list_albums_impl(&state).unwrap();
         assert_eq!(albums.len(), 2);
+        // 详情相簿区：所属相簿查询
+        assert_eq!(list_asset_albums_impl(&state, ids[0]).unwrap().len(), 2);
+        assert_eq!(list_asset_albums_impl(&state, ids[1]).unwrap().len(), 1);
+        assert_eq!(list_asset_albums_impl(&state, ids[2]).unwrap().len(), 0);
         assert_eq!(albums[0].asset_count, 2);
         assert!(albums[0].cover_asset_id.is_some());
 
