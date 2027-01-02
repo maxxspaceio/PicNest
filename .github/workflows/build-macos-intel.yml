@@ -34,21 +34,21 @@ jobs:
         run: pnpm tauri build --target x86_64-apple-darwin --bundles app
       - name: Inspect app bundle
         run: |
-          APP="src-tauri/target/x86_64-apple-darwin/release/bundle/macos/PicNest.app"
+          APP=$(find src-tauri/target/x86_64-apple-darwin/release/bundle/macos -maxdepth 1 -name "*.app" | head -1); echo "APP=$APP"
           ls -laR "$APP/Contents"
-          file "$APP/Contents/MacOS/PicNest"
-          otool -L "$APP/Contents/MacOS/PicNest"
-          otool -l "$APP/Contents/MacOS/PicNest" | grep -A2 LC_RPATH || echo "no LC_RPATH"
+          BIN=$(find "$APP/Contents/MacOS" -maxdepth 1 -type f | head -1); echo "BIN=$BIN"; file "$BIN"
+          otool -L "$BIN"
+          otool -l "$BIN" | grep -A2 LC_RPATH || echo "no LC_RPATH"
       - name: Copy ORT dylib into Frameworks
         run: |
-          APP="src-tauri/target/x86_64-apple-darwin/release/bundle/macos/PicNest.app"
+          APP=$(find src-tauri/target/x86_64-apple-darwin/release/bundle/macos -maxdepth 1 -name "*.app" | head -1); echo "APP=$APP"
           mkdir -p "$APP/Contents/Frameworks"
           cp -L onnxruntime-osx-x86_64-1.23.2/lib/libonnxruntime.1.23.2.dylib "$APP/Contents/Frameworks/"
           ls -lh "$APP/Contents/Frameworks/"
       - name: Add Frameworks rpath if missing
         run: |
-          APP="src-tauri/target/x86_64-apple-darwin/release/bundle/macos/PicNest.app"
-          BIN="$APP/Contents/MacOS/PicNest"
+          APP=$(find src-tauri/target/x86_64-apple-darwin/release/bundle/macos -maxdepth 1 -name "*.app" | head -1); echo "APP=$APP"
+          BIN=$(find "$APP/Contents/MacOS" -maxdepth 1 -type f | head -1); echo "BIN=$BIN"
           if otool -l "$BIN" | grep -q "@executable_path/../Frameworks"; then
             echo "rpath already present"
           else
@@ -57,19 +57,19 @@ jobs:
           fi
           otool -l "$BIN" | grep -A2 LC_RPATH
       - name: Ad-hoc sign dylib
-        run: codesign --force --sign - "src-tauri/target/x86_64-apple-darwin/release/bundle/macos/PicNest.app/Contents/Frameworks/libonnxruntime.1.23.2.dylib"
+        run: APP=$(find src-tauri/target/x86_64-apple-darwin/release/bundle/macos -maxdepth 1 -name "*.app" | head -1); codesign --force --sign - "$APP/Contents/Frameworks/libonnxruntime.1.23.2.dylib"
       - name: Ad-hoc sign app
-        run: codesign --force --deep --sign - "src-tauri/target/x86_64-apple-darwin/release/bundle/macos/PicNest.app"
+        run: APP=$(find src-tauri/target/x86_64-apple-darwin/release/bundle/macos -maxdepth 1 -name "*.app" | head -1); codesign --force --deep --sign - "$APP"
       - name: Verify signature
         run: |
-          APP="src-tauri/target/x86_64-apple-darwin/release/bundle/macos/PicNest.app"
+          APP=$(find src-tauri/target/x86_64-apple-darwin/release/bundle/macos -maxdepth 1 -name "*.app" | head -1); echo "APP=$APP"
           codesign --verify --deep "$APP"
           codesign -dv "$APP"
       - name: Create DMG
         run: |
           set -euo pipefail
           VERSION=$(python3 -c "import json;print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
-          APP="src-tauri/target/x86_64-apple-darwin/release/bundle/macos/PicNest.app"
+          APP=$(find src-tauri/target/x86_64-apple-darwin/release/bundle/macos -maxdepth 1 -name "*.app" | head -1); echo "APP=$APP"
           mkdir -p dmg-staging
           cp -R "$APP" dmg-staging/
           ln -s /Applications dmg-staging/Applications
