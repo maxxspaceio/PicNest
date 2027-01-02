@@ -34,27 +34,26 @@ jobs:
         run: pnpm tauri build --target x86_64-apple-darwin --bundles app
       - name: Embed ONNX Runtime dylib and ad-hoc sign
         run: |
-          set -euxo pipefail
+          set -uxo pipefail
+          fail() { echo "::error::embed step failed: $1"; exit 1; }
           APP="src-tauri/target/x86_64-apple-darwin/release/bundle/macos/PicNest.app"
           BIN="$APP/Contents/MacOS/PicNest"
-          ls -la "$APP/Contents/MacOS/"
-          file "$BIN"
-          file "$BIN" | grep -q "x86_64"
+          ls -laR "$APP/Contents" || fail "app bundle layout"
+          file "$BIN" || fail "binary missing"
+          file "$BIN" | grep -q "x86_64" || fail "binary not x86_64"
           otool -L "$BIN"
-          cp -L onnxruntime-osx-x86_64-1.23.2/lib/libonnxruntime.1.23.2.dylib "$APP/Contents/MacOS/"
-          # 把二进制里记录的 onnxruntime 引用（@rpath/...）改指向同目录
-          REF=$(otool -L "$BIN" | awk '/libonnxruntime/ {print $1; exit}')
-          echo "onnxruntime ref: $REF"
-          if [ -n "$REF" ] && [ "$REF" != "@executable_path/libonnxruntime.1.23.2.dylib" ]; then
-            install_name_tool -change "$REF" @executable_path/libonnxruntime.1.23.2.dylib "$BIN"
+          otool -l "$BIN" | grep -A2 LC_RPATH || true
+          mkdir -p "$APP/Contents/Frameworks"
+          cp -L onnxruntime-osx-x86_64-1.23.2/lib/libonnxruntime.1.23.2.dylib "$APP/Contents/Frameworks/" || fail "copy dylib"
+          # 二进制引用 @rpath/libonnxruntime.1.23.2.dylib；确保 rpath 含 Frameworks
+          if ! otool -l "$BIN" | grep -q "@executable_path/../Frameworks"; then
+            install_name_tool -add_rpath @executable_path/../Frameworks "$BIN" || fail "add_rpath"
           fi
-          install_name_tool -id @executable_path/libonnxruntime.1.23.2.dylib "$APP/Contents/MacOS/libonnxruntime.1.23.2.dylib"
-          otool -L "$BIN"
-          otool -L "$BIN" | grep -q "@executable_path/libonnxruntime.1.23.2.dylib"
+          otool -l "$BIN" | grep -A2 LC_RPATH
           # 无 Apple 开发者证书：ad-hoc 签名（改过二进制必须重签，否则 Intel Mac 上直接被杀）
-          codesign --force --sign - "$APP/Contents/MacOS/libonnxruntime.1.23.2.dylib"
-          codesign --force --deep --sign - "$APP"
-          codesign --verify --deep "$APP"
+          codesign --force --sign - "$APP/Contents/Frameworks/libonnxruntime.1.23.2.dylib" || fail "sign dylib"
+          codesign --force --deep --sign - "$APP" || fail "sign app"
+          codesign --verify --deep "$APP" || fail "verify app"
           codesign -dv "$APP" 2>&1 | head -5
       - name: Create DMG
         run: |
